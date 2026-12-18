@@ -29,7 +29,8 @@
     ".": "./src/index.js",
     "./isolation": "./src/isolation/index.js",
     "./cluster": "./src/cluster.js",
-    "./shield": "./src/shield.js"
+    "./shield": "./src/shield.js",
+    "./vault": "./src/vault.js"
   },
   "bin": {
     "lootless-shield": "bin/lootless-shield.js"

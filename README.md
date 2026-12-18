@@ -189,6 +189,45 @@ The recommended settings are in [`test/os/compose.yaml`](test/os/compose.yaml). 
 
 Every security claim above is backed by a test in [`test/`](test/); the attack scenarios are in [`test/attack-suite.js`](test/attack-suite.js).
 
+## Vault: encrypt fields per user
+
+Isolation limits what a compromised handler can reach. Vault covers data that leaves by another door: a database dump, a leaked backup, a stolen replica credential, an admin console. Declared fields are encrypted with a key per user (AES-256-GCM); user keys are stored wrapped by a deployment key (KEK) that never goes into the database.
+
+```js
+import { createVault } from 'lootless/vault';
+
+const vault = createVault({
+  keys: [{ id: 'k1', key: process.env.VAULT_KEY_K1 }],     // 32 bytes, base64; current key first
+  indexKey: process.env.VAULT_INDEX_KEY,                  // only if a field has index: true
+  store: userKeyStore,                                    // get / create / replace / delete wrapped user keys (your DB)
+  fields: {
+    'users.email': { index: true, normalize: (e) => e.trim().toLowerCase() },
+    'notes.text': { pad: 64 },
+  },
+});
+const iso = createIsolation({ vault });
+
+iso.broker.define('notes.get', { access: 'read', owner: (n) => n.owner, args: { id: s.uuid() } },
+  async (cap, { id }, { vault }) => {                     // scoped to cap.sub
+    const n = await db.get(sql`SELECT * FROM notes WHERE id = ${id} AND owner = ${cap.sub}`);
+    return n && { ...n, text: await vault.open('notes.text', n.id, n.text) };
+  });
+```
+
+| Incident | What the attacker gets |
+|---|---|
+| Database dump, leaked backup | Ciphertext and wrapped keys. Blind indexes reveal which rows share a value |
+| A broker query that returns another user's rows | An error: the vault a broker op receives opens only its capability's user's values |
+| A value copied into another row, column, or user (with write access to the database) | An error: each value is bound to its owner, field, and record id |
+| A deleted user's data in old backups | Nothing: `vault.forget(userId)` deletes the user's key (crypto-shredding) |
+| Compromise of the app process | The deployment key and every user key. Moving keys out of the app process is planned |
+
+- Seal values with a record id that already exists (generate ids, such as UUIDs, before inserting). Only declared fields can be sealed; `null` stays `null`, so it is visible.
+- `pad` rounds the plaintext up to a multiple of that many bytes, so ciphertext length reveals only a bucket.
+- Key rotation: put the new key first and keep the old ones (`keys: [{ id: 'k2', ... }, { id: 'k1', ... }]`). User keys are re-wrapped as they are used, or with `vault.rewrap(userId)`; remove the old key once none is left.
+- Blind indexes (`vault.index('users.email', email)`) allow equality lookups without storing the value. Declare them only where lookup is needed.
+- Cost: about 6µs to seal and 5µs to open a 200-byte value; about 20µs on first use of a user key.
+
 ## Shield: put Lootless in front of an existing app
 
 Shield is a hardening reverse proxy for apps you cannot rewrite, in any language (Express, Next.js, Django, Rails, Laravel, ...). Run your app on localhost and Shield in front of it.
@@ -222,7 +261,7 @@ Limits: Shield is a filter, not isolation. A vulnerability whose request looks n
 ## Running
 
 ```bash
-npm test          # 192 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
+npm test          # 206 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
 npm run test:os   # Docker: attack suite against a network-less sandbox host (network and memory isolation)
 npm run bench     # isolation performance
 npm run bench:per-request   # per-request isolation: wasm vs cell vs process
@@ -236,6 +275,7 @@ Moving an existing app? See [docs/MIGRATION.md](docs/MIGRATION.md) for every kno
 
 - The rate limiter and the example session store are in memory. Multi-instance deployments need a shared store.
 - The cell tier shares a process per shard. V8 engine bugs and Spectre-class side channels are a documented residual risk; use the process tier for high-assurance routes.
+- Vault keys live in the app process: an attacker who controls the app process can decrypt everything. Vault protects data outside the process (dumps, backups, replicas, deleted users).
 - No external security audit yet.
 
 ## Security

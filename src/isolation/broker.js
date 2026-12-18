@@ -20,9 +20,11 @@ export class Broker {
   #verifier;
   #audience;
   #onEvent;
+  #vault;
 
-  constructor({ verifier, audience = 'data-broker', onEvent = () => {} }) {
+  constructor({ verifier, audience = 'data-broker', onEvent = () => {}, vault = null }) {
     this.#verifier = verifier;
+    this.#vault = vault;
     this.#audience = audience;
     this.#onEvent = onEvent;
   }
@@ -31,7 +33,8 @@ export class Broker {
    * broker.define('notes.list', { access: 'read', owner: (row) => row.ownerId },
    *   (cap) => db.notes.where({ ownerId: cap.sub }))
    *
-   * fn receives (cap, args). cap.sub is the user of this call.
+   * fn receives (cap, args, { vault }). cap.sub is the user of this call. With createIsolation({ vault }), vault is
+   * scoped to cap.sub: it opens only that user's values, so a query returning someone else's row cannot leak it.
    * Every op must declare:
    *   access: 'read' | 'write'  GET routes may only be granted read ops (a payload running in a read route
    *                             has no write channel to smuggle data out through).
@@ -85,7 +88,7 @@ export class Broker {
     }
     if (expectSid !== undefined && cap.sid !== expectSid) throw this.#deny('session_mismatch', { op, sub: cap.sub });
     const args = validate(def.args, rawArgs ?? {});
-    const result = await def.fn(cap, args);
+    const result = await def.fn(cap, args, Object.freeze({ vault: this.#vault ? this.#vault.for(cap.sub) : null }));
     if (def.owner) this.#checkOwnership(op, def.owner, cap, result);
     return result;
   }

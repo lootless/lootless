@@ -13,12 +13,13 @@ import { WasmPool } from './wasm.js';
  *   const pool = iso.pool({ module: new URL('./handlers.js', import.meta.url) });
  *   app.get('/notes', { isolate: { pool, handler: 'list', ops: ['notes.list'] } });
  */
-export function createIsolation({ capability = {}, onEvent = () => {}, env = process.env.NODE_ENV ?? 'production' } = {}) {
+export function createIsolation({ capability = {}, onEvent = () => {}, env = process.env.NODE_ENV ?? 'production', vault = null } = {}) {
   // The broker lives in this process (trust zone), so the default is HMAC. Use 'ed25519' if the broker is deployed separately.
   const { mode = 'hmac', ttlMs, rotateMs, clockSkewMs, maxUses } = capability;
   const issuer = new CapabilityIssuer({ mode, ttlMs, rotateMs });
   const verifier = new CapabilityVerifier(() => issuer.verificationKeys(), { mode, clockSkewMs, maxUses });
-  const broker = new Broker({ verifier, onEvent });
+  if (vault !== null && typeof vault?.for !== 'function') throw new TypeError('[lootless] createIsolation: vault must come from createVault()');
+  const broker = new Broker({ verifier, onEvent, vault });
   const pools = new Set();
   // Like the app, production is the default: local (non-remote) isolation must then be acknowledged with unsafeLocal.
   const deps = { issue: (c) => issuer.issue(c), broker, onEvent, production: env === 'production' };
