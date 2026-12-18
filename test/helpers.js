@@ -17,7 +17,7 @@ export async function start(configure, options = {}) {
     /** Low-level request with fully controllable headers (including Host) */
     request(method, path, { headers = {}, body } = {}) {
       return new Promise((resolve, reject) => {
-        const payload = body === undefined ? undefined : typeof body === 'string' ? body : JSON.stringify(body);
+        const payload = body === undefined ? undefined : Buffer.isBuffer(body) || typeof body === 'string' ? body : JSON.stringify(body);
         const h = { host: HOST, ...headers };
         if (payload !== undefined) {
           h['content-type'] ??= 'application/json';

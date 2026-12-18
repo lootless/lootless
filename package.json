@@ -18,7 +18,8 @@
     "bench": "node bench/isolation.bench.js",
     "demo": "node examples/isolation-demo.js",
     "bench:cluster": "node bench/cluster.bench.js",
-    "test:os": "docker compose -f test/os/compose.yaml up --build --abort-on-container-exit --exit-code-from app"
+    "test:os": "docker compose -f test/os/compose.yaml up --build --abort-on-container-exit --exit-code-from app",
+    "bench:per-request": "node bench/per-request.bench.js"
   },
   "license": "Apache-2.0"
 }

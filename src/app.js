@@ -7,6 +7,8 @@ import { validate, toSchema, ValidationError, Schema, s } from './validate.js';
 import { Cookies } from './cookies.js';
 import { applySecurityHeaders, buildCsp, PROTECTED_HEADERS } from './headers.js';
 import { readBody, parseBody, paramsToObject } from './body.js';
+import { parseBoundary, parseMultipart, UPLOAD_TYPES } from './multipart.js';
+import { compileCors, applyCors, isAllowedOrigin } from './cors.js';
 import { RateLimiter, positiveInt, checkKeys } from './ratelimit.js';
 import { serveStatic } from './static.js';
 import { deriveKey, hmac, randomToken, resolveSecret, safeEqual } from './crypto.js';
@@ -15,10 +17,11 @@ const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 const SUPPORTED_METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']);
 const APP_OPTIONS = new Set([
   'env', 'secret', 'allowedHosts', 'authenticate', 'limits', 'rateLimit',
-  'csp', 'cspMode', 'cookieDomain', 'trustProxy', 'redirectHosts', 'logger', 'onSecurityEvent',
+  'csp', 'cspMode', 'cookieDomain', 'cors', 'trustProxy', 'redirectHosts', 'logger', 'onSecurityEvent',
 ]);
 const LIMIT_KEYS = new Set(['body', 'params']);
-const ROUTE_OPTIONS = new Set(['public', 'allow', 'body', 'query', 'params', 'csrf', 'rateLimit', 'bodyLimit', 'isolate']);
+const ROUTE_OPTIONS = new Set(['public', 'allow', 'body', 'query', 'params', 'csrf', 'rateLimit', 'bodyLimit', 'isolate', 'upload']);
+const UPLOAD_KEYS = new Set(['types', 'maxFiles', 'maxFileBytes', 'maxFields']);
 const ISOLATE_KEYS = new Set(['pool', 'handler', 'ops', 'session', 'fresh']);
 const DEFAULT_PARAM = /^[A-Za-z0-9._~-]{1,200}$/;
 const DEV_HOST = /^(localhost|127\.0\.0\.1|\[::1\])(:\d{1,5})?$/;
@@ -91,6 +94,8 @@ class Context {
     this.params = {};
     this.query = {};
     this.body = {};
+    /** Uploaded files (upload routes only): { field, id, type, size, sha256, clientName, data } */
+    this.files = Object.freeze([]);
     this.cookies = new Cookies(req, res, app._keys.cookie, cookieSecure, app._cookieDomain);
     /** Raw, unvalidated input. Dangerous, as the name says. */
     this.unsafe = { rawQuery, rawParams, rawBody: undefined, headers: req.headers, setHeader: (n, v) => res.setHeader(n, v) };
@@ -205,6 +210,7 @@ export class App {
     }
     this._cspReportOnly = options.cspMode === 'report-only';
     if (this._cspReportOnly) this.logger.warn?.('[lootless] CSP is in report-only mode: violations are reported, not blocked. Use only while migrating.');
+    this._cors = compileCors(options.cors, this.dev);
     this._cookieDomain = null;
     if (options.cookieDomain !== undefined) {
       const d = String(options.cookieDomain).toLowerCase();
@@ -246,6 +252,20 @@ export class App {
       );
     }
     if (SAFE_METHODS.has(method) && options.body) throw new Error(`[lootless] ${where} cannot have a body schema`);
+    let upload = null;
+    if (options.upload !== undefined) {
+      if (SAFE_METHODS.has(method)) throw new Error(`[lootless] ${where}: uploads need POST/PUT/PATCH`);
+      checkKeys(`upload (${where})`, options.upload, UPLOAD_KEYS);
+      const { types, maxFiles = 1, maxFileBytes = 5 * 2 ** 20, maxFields = 50 } = options.upload;
+      if (!Array.isArray(types) || types.length === 0) throw new TypeError(`[lootless] upload.types must list allowed file types (${where})`);
+      for (const t of types) if (!UPLOAD_TYPES.has(t)) throw new Error(`[lootless] upload type "${t}" is not supported (${where}); supported: ${[...UPLOAD_TYPES].join(', ')}`);
+      upload = Object.freeze({
+        types: new Set(types),
+        maxFiles: positiveInt(`upload.maxFiles (${where})`, maxFiles),
+        maxFileBytes: positiveInt(`upload.maxFileBytes (${where})`, maxFileBytes),
+        maxFields: positiveInt(`upload.maxFields (${where})`, maxFields),
+      });
+    }
     if (options.csrf !== undefined && options.csrf !== false) throw new Error(`[lootless] "csrf" can only be set to false (${where})`);
     if (options.bodyLimit !== undefined) positiveInt(`bodyLimit (${where})`, options.bodyLimit);
     if (options.rateLimit !== undefined && (typeof options.rateLimit !== 'object' || options.rateLimit === null)) {
@@ -263,7 +283,7 @@ export class App {
       body: options.body ? toSchema(options.body) : null,
     };
     const limiter = options.rateLimit ? new RateLimiter(options.rateLimit) : null;
-    this.#routes.push({ method, pattern, matcher, options, schemas, limiter, handler });
+    this.#routes.push({ method, pattern, matcher, options, schemas, limiter, handler, upload });
     return this;
   }
 
@@ -300,7 +320,13 @@ export class App {
           session,
           handler: iso.handler,
           ops,
-          request: { method: ctx.method, params: ctx.params, query: ctx.query, body: ctx.body },
+          request: {
+            method: ctx.method,
+            params: ctx.params,
+            query: ctx.query,
+            body: ctx.body,
+            files: ctx.files.map(({ data, ...meta }) => ({ ...meta, base64: data.toString('base64') })),
+          },
         });
       } finally {
         if (iso.fresh) iso.pool.release(session);
@@ -371,10 +397,12 @@ export class App {
     };
     // 1) Fetch Metadata: cross-site signal sent by the browser
     const site = req.headers['sec-fetch-site'];
-    if (site && site !== 'same-origin' && site !== 'none') fail('cross_site');
-    // 2) If an Origin header is present, it must be the same host
     const origin = req.headers.origin;
-    if (origin !== undefined) {
+    // An origin explicitly listed in cors.origins may make cross-site requests; the signed token is still required.
+    const corsAllowed = this._cors && !this._cors.any && isAllowedOrigin(this._cors, origin);
+    if (site && site !== 'same-origin' && site !== 'none' && !corsAllowed) fail('cross_site');
+    // 2) If an Origin header is present, it must be the same host
+    if (origin !== undefined && !corsAllowed) {
       let host = null;
       try {
         host = new URL(origin).host.toLowerCase();
@@ -418,6 +446,7 @@ export class App {
       const target = parseTarget(req.url, this._limits.params);
 
       if (this._rateLimiter) this.#limit(this._rateLimiter, ip, req, res);
+      if (applyCors(this._cors, req, res)) return; // preflight answered
 
       const { route, params, allowed } = this.#match(req.method, target.segments);
       if (!route) {
@@ -443,8 +472,17 @@ export class App {
       // 1. Body (size limit + safe parsing)
       let rawBody = {};
       if (unsafeMethod) {
-        const buf = await readBody(req, route.options.bodyLimit ?? this._limits.body);
-        rawBody = parseBody(buf, req.headers['content-type'], this._limits.params);
+        if (route.upload) {
+          const u = route.upload;
+          const boundary = parseBoundary(req.headers['content-type']); // before reading: wrong type → 415 early
+          const buf = await readBody(req, route.options.bodyLimit ?? u.maxFiles * u.maxFileBytes + 64 * 1024);
+          const parsed = parseMultipart(buf, boundary, u);
+          rawBody = parsed.fields;
+          ctx.files = parsed.files;
+        } else {
+          const buf = await readBody(req, route.options.bodyLimit ?? this._limits.body);
+          rawBody = parseBody(buf, req.headers['content-type'], this._limits.params);
+        }
       }
       ctx.unsafe.rawBody = rawBody;
 
@@ -475,7 +513,7 @@ export class App {
       if (route.schemas.body) {
         const body = rawBody && typeof rawBody === 'object' && !Array.isArray(rawBody) ? { ...rawBody } : rawBody;
         if (body && typeof body === 'object') delete body._csrf;
-        const isForm = String(req.headers['content-type'] ?? '').startsWith('application/x-www-form-urlencoded');
+        const isForm = Boolean(route.upload) || String(req.headers['content-type'] ?? '').startsWith('application/x-www-form-urlencoded');
         ctx.body = validate(route.schemas.body, body, { coerce: isForm });
       }
 

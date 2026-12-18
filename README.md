@@ -53,6 +53,8 @@ await app.listen(3000);   // binds to 127.0.0.1 by default
 | **Session theft and tampering** | Cookies default to HttpOnly, Secure, SameSite=Lax, `__Host-` prefix. Signed cookies use HMAC with per-purpose keys derived by HKDF |
 | **DoS** | 100KB body limit, parameter count limit, 1000-character default string limit, global and per-route rate limits, header and request timeouts. Invalid limit values fail at startup instead of disabling the limit |
 | **Information disclosure** | In production, 500 responses contain only a generic message and a requestId. Validation errors never echo input. No `X-Powered-By` |
+| **File uploads** | Opt-in per route (`upload: { types, maxFiles, maxFileBytes, maxFields }`). Strict linear parser with hard caps; malformed input is a 4xx, never a crash. The client Content-Type is ignored and the type comes from magic bytes against an allow-list. Files get a server-generated id; the client file name is sanitized metadata only. Interpret file contents only in a transformer |
+| **CORS** | Off by default (same-origin). `cors: { origins: [...] }` takes exact https origins only: no reflection, no patterns, and `*` cannot be combined with credentials. Allowed origins still need the CSRF token |
 | **Method abuse** | TRACE and similar → 501, other wrong methods → 405 with `Allow` |
 
 Security events (CSRF rejections, bad Host, rate limiting, open redirect attempts, authorization failures) are delivered to `onSecurityEvent`.
@@ -164,7 +166,7 @@ Design and measurements: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md). The res
 ## Running
 
 ```bash
-npm test          # 107 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
+npm test          # 145 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
 npm run test:os   # Docker: attack suite against a network-less sandbox host (network and memory isolation)
 npm run bench     # isolation performance
 npm run example   # guestbook example → http://localhost:3000
@@ -175,7 +177,6 @@ npm run example   # guestbook example → http://localhost:3000
 Moving an existing app? See [docs/MIGRATION.md](docs/MIGRATION.md) for every known friction point (tracking query parameters, CSP, templates, subdomain cookies, paths, Express middleware) and how to handle it.
 
 - The rate limiter and the example session store are in memory. Multi-instance deployments need a shared store.
-- Multipart (file uploads) and CORS are not supported yet. The default policy is same-origin only.
 - The cell tier shares a process per shard. V8 engine bugs and Spectre-class side channels are a documented residual risk; use the process tier for high-assurance routes.
 - No external security audit yet.
 

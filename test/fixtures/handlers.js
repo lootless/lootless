@@ -41,6 +41,11 @@ export default {
     return render(ctx.body, ctx);
   },
 
+  /** Upload metadata as seen inside the sandbox (file bytes arrive base64-encoded) */
+  async fileInfo(ctx) {
+    return ctx.files.map((f) => ({ field: f.field, type: f.type, size: f.size, decoded: Buffer.from(f.base64, 'base64').length, clientName: f.clientName }));
+  },
+
   /** ⚠ Intentional vulnerability: executes the code in the request body as is */
   async rce(ctx) {
     return new AsyncFunction('ctx', ctx.body.code)(ctx);

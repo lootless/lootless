@@ -54,12 +54,12 @@ With `cookieDomain`, cookies use the `__Secure-` prefix and `Domain=example.com`
 
 Paths containing `%2f`, `%5c`, `\`, null bytes, `..`, or `//` are rejected with 400 before routing. This is **kept**: parser differentials in path handling were the most common cause of authorization bypasses in the research behind Lootless (see `reports/web-framework-vulnerabilities-2023-2026.md`). If old URLs depend on encoded slashes, redirect them at your proxy or CDN.
 
-## Missing features
+## Uploads and CORS
 
 | Feature | Status |
 |---|---|
-| File uploads (multipart) | Not yet supported. Planned: a strict parser with limits, server-generated file names, and content parsing only inside capability-less transformers |
-| CORS | Not yet supported; same-origin only. Planned: allow-list only, and no API that combines `*` with credentials |
+| File uploads (multipart) | Supported per route with `upload: { types, ... }`. Use `ctx.files`; never build paths from `clientName`. Parse file contents in a transformer |
+| CORS | Supported with `cors: { origins, credentials }`: exact origins only. A cross-origin SPA fetches the CSRF token from a GET endpoint and sends it in `x-csrf-token` |
 
 ## Express middleware (Passport and others)
 
