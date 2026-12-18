@@ -171,7 +171,7 @@ class Context {
   async authenticate() {
     if (this.user !== null) return this.user;
     const user = this.app._authenticate ? await this.app._authenticate(this) : null;
-    this.user = user === undefined || user === false ? null : user;
+    this.user = user ? user : null; // null, undefined, false, 0, '' are no user
     return this.user;
   }
 
@@ -484,7 +484,7 @@ export class App {
       const authorize = async () => {
         if (route.options.public) return;
         const user = await this._authenticate(ctx);
-        if (user === null || user === undefined || user === false) throw new HttpError(401, 'Authentication required');
+        if (!user) throw new HttpError(401, 'Authentication required'); // null, undefined, false, 0, '' are no user
         ctx.user = user;
         if (route.options.allow && (await route.options.allow(user, ctx)) !== true) {
           this._event('forbidden', ctx, { route: route.pattern });

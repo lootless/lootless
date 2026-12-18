@@ -260,3 +260,39 @@ test('ctx.authenticate() finds the user on a public route, or returns null', asy
     await t.close();
   }
 });
+
+// Found while writing the type declarations (2026-12-19).
+test('configuration typos and fail-open environments are refused', async () => {
+  const { createIsolation } = await import('../src/isolation/index.js');
+  const { createVault, generateVaultKey, memoryKeyStore } = await import('../src/vault.js');
+  const { createShield } = await import('../src/shield.js');
+  const { serveCluster } = await import('../src/cluster.js');
+  const { startSandboxHost } = await import('../src/isolation/remote.js');
+  assert.throws(() => createIsolation({ env: 'test', capabilty: {} }), /unknown option "createIsolation.capabilty"/);
+  assert.throws(() => createIsolation({ env: 'test', capability: { ttl: 5 } }), /unknown option "capability.ttl"/);
+  assert.throws(() => createIsolation({ env: 'test', capability: { clockSkewMs: 86_400_000 } }), /clockSkewMs must be/);
+  assert.throws(() => serveCluster(() => {}, { worker: 2 }), /unknown option "cluster.worker"/);
+  assert.throws(() => startSandboxHost({ socketPath: 'x', appDir: '.', launchr: false }), /unknown sandbox host option "launchr"/);
+  assert.throws(() => createShield({ upstream: 'http://127.0.0.1:1', csp: "default-src 'self'" }), /use shield.headers.csp/);
+  // only development and test relax production safeguards: "staging" is production
+  const local = { keys: [{ id: 'k1', key: generateVaultKey() }], fields: {}, store: memoryKeyStore() };
+  assert.throws(() => createVault({ ...local, env: 'staging' }), /keys in the app process/);
+  const { HANDLERS } = await import('./attack-suite.js');
+  const iso = createIsolation({ env: 'staging' });
+  try {
+    assert.throws(() => iso.cells({ module: HANDLERS }), /not a security boundary in production/);
+  } finally {
+    await iso.close();
+  }
+});
+
+test('authenticate() returning 0 or an empty string is no user', async () => {
+  for (const value of [0, '']) {
+    const t = await start((app) => app.get('/me', (ctx) => ({ user: ctx.user })), { authenticate: () => value });
+    try {
+      assert.equal((await t.request('GET', '/me')).status, 401);
+    } finally {
+      await t.close();
+    }
+  }
+});

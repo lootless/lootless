@@ -880,7 +880,8 @@ export class Vault {
       this.#backend = remoteBackend(options.remote);
     } else {
       const env = options.env ?? process.env.NODE_ENV ?? 'production';
-      if (env === 'production' && options.unsafeLocal !== true) {
+      // anything but development or test (staging, prod, a typo) gets production's safeguards
+      if (env !== 'development' && env !== 'test' && options.unsafeLocal !== true) {
         throw new Error('[lootless] vault: keys in the app process are lost with the app process. In production run a key server (startKeyServer, bin/lootless-keyd.js) and pass remote: { socketPath, token }, or pass unsafeLocal: true to accept the risk');
       }
       const core = new KeyCore({ keys: options.keys, indexKey: options.indexKey, fields: options.fields, cache, signing: options.signing, writeOnlyFields: this.#writeOnly.size ? [...this.#writeOnly.keys()] : undefined });

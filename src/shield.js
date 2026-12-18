@@ -123,6 +123,7 @@ export class Shield {
   #onEvent;
 
   constructor(options = {}) {
+    if (options.csp !== undefined) throw new Error('[lootless] use shield.headers.csp');
     checkKeys('shield', options, KEYS);
     const env = options.env ?? process.env.NODE_ENV ?? 'production'; // fail closed when nothing says otherwise
     const dev = env === 'development' || env === 'test';
@@ -173,7 +174,6 @@ export class Shield {
       requestTimeout: positiveInt('shield.timeouts.request', timeouts.request ?? 30_000),
       upstreamTimeout: positiveInt('shield.timeouts.upstream', timeouts.upstream ?? 30_000),
     };
-    if (options.csp !== undefined) throw new Error('[lootless] use shield.headers.csp');
     if (this.#o.csp !== undefined && (typeof this.#o.csp !== 'string' || /[\r\n]/.test(this.#o.csp))) throw new TypeError('[lootless] shield.headers.csp must be a single-line string');
     this.#limiter = options.rateLimit === false ? null : new RateLimiter(options.rateLimit ?? { max: 600 });
     if (options.onEvent !== undefined && typeof options.onEvent !== 'function') throw new TypeError('[lootless] shield.onEvent must be a function');
@@ -421,7 +421,8 @@ export class Shield {
     return server;
   }
 
-  listen(port, host) {
+  /** Binds to 127.0.0.1 unless a host is given, like the app: exposing Shield is an explicit choice. */
+  listen(port, host = '127.0.0.1') {
     const server = this.createServer();
     return new Promise((resolve, reject) => {
       server.once('error', reject);

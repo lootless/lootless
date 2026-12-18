@@ -92,6 +92,7 @@ export class CapabilityVerifier {
     this.#getKeys = getKeys;
     this.#mode = checkMode(mode);
     this.#prefix = MODES[mode].prefix;
+    if (!Number.isSafeInteger(clockSkewMs) || clockSkewMs < 0 || clockSkewMs > 60_000) throw new TypeError('[lootless] capability.clockSkewMs must be an integer from 0 to 60000');
     this.#skew = clockSkewMs;
     this.#maxUses = positiveInt('capability.maxUses', maxUses);
   }

@@ -25,13 +25,32 @@
   },
   "type": "module",
   "main": "src/index.js",
+  "types": "./types/index.d.ts",
   "exports": {
-    ".": "./src/index.js",
-    "./isolation": "./src/isolation/index.js",
-    "./cluster": "./src/cluster.js",
-    "./shield": "./src/shield.js",
-    "./vault": "./src/vault.js",
-    "./testing": "./src/testing.js"
+    ".": {
+      "types": "./types/index.d.ts",
+      "default": "./src/index.js"
+    },
+    "./isolation": {
+      "types": "./types/isolation.d.ts",
+      "default": "./src/isolation/index.js"
+    },
+    "./cluster": {
+      "types": "./types/cluster.d.ts",
+      "default": "./src/cluster.js"
+    },
+    "./shield": {
+      "types": "./types/shield.d.ts",
+      "default": "./src/shield.js"
+    },
+    "./vault": {
+      "types": "./types/vault.d.ts",
+      "default": "./src/vault.js"
+    },
+    "./testing": {
+      "types": "./types/testing.d.ts",
+      "default": "./src/testing.js"
+    }
   },
   "bin": {
     "lootless-shield": "bin/lootless-shield.js",
@@ -40,6 +59,7 @@
   "files": [
     "bin/",
     "src/",
+    "types/",
     "deploy/",
     "wasm/",
     "docs/MIGRATION.md",

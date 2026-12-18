@@ -39,6 +39,21 @@ jobs:
           node-version: ${{ matrix.node }}
       - run: npm test
 
+  # Type declarations (types/*.d.ts) against test/types/usage.ts. TypeScript is a check-only tool here: installed at
+  # exact versions into a temporary directory with scripts disabled, never a dependency of the package.
+  types:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24.24.0'
+      - run: npm install --no-save --ignore-scripts --no-audit --no-fund --prefix "$RUNNER_TEMP/tsc" typescript@5.9.3 @types/node@24.19.5
+      - run: node "$RUNNER_TEMP/tsc/node_modules/typescript/bin/tsc" -p test/types/tsconfig.json --typeRoots "$RUNNER_TEMP/tsc/node_modules/@types"
+
   # OS-layer isolation: runs the remote sandbox host in a --network none, memory-limited container and runs the attack suite.
   # Network blocking and off-heap memory limits, which are todo in the regular tests, are actually verified here.
   os-isolation:

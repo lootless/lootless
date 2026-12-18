@@ -11,8 +11,9 @@ import { ValidationError } from './validate.js';
 import { BrokerError } from './isolation/broker.js';
 
 /** Call broker ops as `sub`, with a capability for just that op, as a sandbox of that user would. */
-export function asUser(iso, sub, { session = String(sub) } = {}) {
+export function asUser(iso, sub, { session = sub } = {}) {
   const id = String(sub);
+  session = String(session); // the token carries it as a string
   return Object.freeze({
     sub: id,
     call: (op, args = {}) => iso.broker.call(iso.issuer.issue({ sub: id, sid: session, ops: [op], aud: 'data-broker' }), op, args, { expectSid: session }),

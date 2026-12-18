@@ -1,4 +1,10 @@
 import { randomUUID } from 'node:crypto';
+import { checkKeys } from '../ratelimit.js';
+
+/** Only these say "not production": anything else (staging, prod, a typo) gets production's safeguards. */
+const LOCAL_ENVS = new Set(['development', 'test']);
+const ISOLATION_KEYS = new Set(['capability', 'onEvent', 'env', 'vault']);
+const CAPABILITY_KEYS = new Set(['mode', 'ttlMs', 'rotateMs', 'clockSkewMs', 'maxUses']);
 import { CapabilityIssuer, CapabilityVerifier } from './capability.js';
 import { Broker } from './broker.js';
 import { SandboxPool } from './pool.js';
@@ -13,7 +19,10 @@ import { WasmPool } from './wasm.js';
  *   const pool = iso.pool({ module: new URL('./handlers.js', import.meta.url) });
  *   app.get('/notes', { isolate: { pool, handler: 'list', ops: ['notes.list'] } });
  */
-export function createIsolation({ capability = {}, onEvent = () => {}, env = process.env.NODE_ENV ?? 'production', vault = null } = {}) {
+export function createIsolation(options = {}) {
+  checkKeys('createIsolation', options, ISOLATION_KEYS); // a typo in security config is fatal, not ignored
+  const { capability = {}, onEvent = () => {}, env = process.env.NODE_ENV ?? 'production', vault = null } = options;
+  checkKeys('capability', capability, CAPABILITY_KEYS);
   // The broker lives in this process (trust zone), so the default is HMAC. Use 'ed25519' if the broker is deployed separately.
   const { mode = 'hmac', ttlMs, rotateMs, clockSkewMs, maxUses } = capability;
   const issuer = new CapabilityIssuer({ mode, ttlMs, rotateMs });
@@ -22,7 +31,7 @@ export function createIsolation({ capability = {}, onEvent = () => {}, env = pro
   const broker = new Broker({ verifier, onEvent, vault });
   const pools = new Set();
   // Like the app, production is the default: local (non-remote) isolation must then be acknowledged with unsafeLocal.
-  const deps = { issue: (c) => issuer.issue(c), broker, onEvent, production: env === 'production' };
+  const deps = { issue: (c) => issuer.issue(c), broker, onEvent, production: !LOCAL_ENVS.has(env) };
   const pool = (options) => {
     const p = new SandboxPool(options, deps);
     pools.add(p);

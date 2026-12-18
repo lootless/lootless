@@ -9,10 +9,13 @@
 // - Restart a worker when it dies, but stop if it keeps dying within a short time (prevents crash loops).
 import cluster from 'node:cluster';
 import { availableParallelism } from 'node:os';
-import { positiveInt } from './ratelimit.js';
+import { positiveInt, checkKeys } from './ratelimit.js';
 
-export function serveCluster(start, { workers = Math.max(1, Math.floor(availableParallelism() / 2)), maxRestartsPerMinute = 10, logger = console } = {}) {
+export function serveCluster(start, options = {}) {
+  checkKeys('cluster', options, new Set(['workers', 'maxRestartsPerMinute', 'logger']));
+  const { workers = Math.max(1, Math.floor(availableParallelism() / 2)), maxRestartsPerMinute = 10, logger = console } = options;
   positiveInt('cluster.workers', workers);
+  positiveInt('cluster.maxRestartsPerMinute', maxRestartsPerMinute);
   if (!cluster.isPrimary) {
     return Promise.resolve(start()).then(() => process.send?.({ t: 'lootless:ready' }));
   }

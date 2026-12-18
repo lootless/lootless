@@ -10,6 +10,8 @@ The name: *loot* + *-less*. Instead of promising a wall that stops every attack,
 npm install lootless
 ```
 
+Lootless is ESM-only and ships TypeScript declarations: route options infer `ctx.params`, `ctx.query`, and `ctx.body` from their schemas, and the user type comes from `authenticate`. TypeScript projects also need `@types/node`.
+
 Releases are built by GitHub Actions with npm trusted publishing (no long-lived tokens) and provenance, and staged: each version goes live only after a maintainer approves it with 2FA. Verify with `npm audit signatures`.
 
 > The safe way should be the easiest way. The dangerous way should require typing the word `unsafe`.
@@ -71,7 +73,8 @@ Security events (CSRF rejections, bad Host, rate limiting, open redirect attempt
 ```js
 app.get(path, {
   public: true,                        // omit to require authentication
-  allow: (user, ctx) => user.isAdmin,  // authorization (must return true)
+  allow: (user, ctx) => user.isAdmin,  // authorization (must return true); runs before input validation, so check
+                                       // ownership of a specific record in the handler or a broker op, not here
   params: { id: s.int({ min: 1 }) },   // omit to allow only [A-Za-z0-9._~-]{1,200}
   query:  { q: s.string() },
   body:   { ... },                     // POST/PUT/PATCH/DELETE only
@@ -326,7 +329,7 @@ await createShield({
   upstream: 'http://127.0.0.1:3000',   // or { socketPath: '/run/app.sock' }
   allowedHosts: ['example.com'],
   trustProxy: true,                     // behind a load balancer that sets X-Forwarded-*
-}).listen(8080);
+}).listen(8080, '0.0.0.0');           // like the app, Shield binds to 127.0.0.1 unless given a host
 ```
 
 Or without writing code: `npx lootless-shield shield.json` (the file holds the same options plus `listen: { port, host, workers }`).
@@ -348,7 +351,7 @@ Limits: Shield is a filter, not isolation. A vulnerability whose request looks n
 ## Running
 
 ```bash
-npm test          # 258 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
+npm test          # 260 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
 npm run test:os   # Docker: attack suite against a network-less sandbox host (network and memory isolation)
 npm run bench     # isolation performance
 npm run bench:per-request   # per-request isolation: wasm vs cell vs process

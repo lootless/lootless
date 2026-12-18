@@ -86,7 +86,11 @@ export const DEFAULT_LAUNCHER = '/usr/local/bin/lootless-nosocket';
  * this host's control socket. Pass launcher: false only for development and tests.
  * maxChildren must stay below the container's pids_limit, or a compromised app could exhaust PIDs.
  */
-export function startSandboxHost({ socketPath, appDir, allowRead = [], memoryLimitMb = 64, shardMemoryMb = 256, maxChildren = 128, launcher = DEFAULT_LAUNCHER, logger = console }) {
+const HOST_KEYS = new Set(['socketPath', 'appDir', 'allowRead', 'memoryLimitMb', 'shardMemoryMb', 'maxChildren', 'launcher', 'logger']);
+
+export function startSandboxHost(options) {
+  for (const k of Object.keys(options ?? {})) if (!HOST_KEYS.has(k)) throw new Error(`[lootless] unknown sandbox host option "${k}"`);
+  const { socketPath, appDir, allowRead = [], memoryLimitMb = 64, shardMemoryMb = 256, maxChildren = 128, launcher = DEFAULT_LAUNCHER, logger = console } = options;
   if (launcher !== false) {
     if (typeof launcher !== 'string' || !path.isAbsolute(launcher)) throw new TypeError('[lootless] host.launcher must be an absolute path, or false');
     if (!existsSync(launcher)) {
