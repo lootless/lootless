@@ -14,7 +14,7 @@ export async function start(configure, options = {}) {
     app,
     port,
     close: () => new Promise((r) => server.close(r)),
-    /** 헤더(Host 포함)를 자유롭게 지정할 수 있는 저수준 요청 */
+    /** Low-level request with fully controllable headers (including Host) */
     request(method, path, { headers = {}, body } = {}) {
       return new Promise((resolve, reject) => {
         const payload = body === undefined ? undefined : typeof body === 'string' ? body : JSON.stringify(body);
@@ -41,7 +41,7 @@ export async function start(configure, options = {}) {
   };
 }
 
-/** Set-Cookie 응답에서 Cookie 요청 헤더를 만든다 */
+/** Build a Cookie request header from a Set-Cookie response */
 export function cookieHeader(res) {
   return [].concat(res.headers['set-cookie'] ?? []).map((c) => c.split(';')[0]).join('; ');
 }

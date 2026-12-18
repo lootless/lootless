@@ -1,11 +1,11 @@
-# OS 계층 격리 검증: 원격 샌드박스 호스트를 네트워크 없는 컨테이너에서 실행하고, 앱 컨테이너에서 공격 스위트를 돌린다.
-# 실행: npm run test:os   (Docker 필요)
+# OS-layer isolation check: runs the remote sandbox host in a container without network access, and runs the attack suite from the app container.
+# Run: npm run test:os   (requires Docker)
 #
-# 운영 배포도 같은 구조를 쓴다: sandbox-host 서비스의 설정이 곧 권장 격리 설정이다.
+# Production deployments use the same structure: the sandbox-host service settings are the recommended isolation settings.
 name: lootless-os-test
 
 x-hardened: &hardened
-  init: true                  # PID 1로 tini: SIGTERM 정상 처리, 샌드박스 좀비 회수
+  init: true                  # tini as PID 1: proper SIGTERM handling, reaps sandbox zombies
   read_only: true
   cap_drop: [ALL]
   security_opt: ["no-new-privileges:true"]
@@ -16,8 +16,8 @@ services:
     <<: *hardened
     build: { context: ../.., dockerfile: deploy/docker/Dockerfile }
     command: ["node", "test/os/host.js"]
-    network_mode: none        # 외부 인터넷·내부 서비스 모두 차단 (Node 권한 모델에 없는 네트워크 제한)
-    mem_limit: 512m           # 힙 바깥 메모리(Buffer)까지 포함한 상한. 초과 시 OOM killer가 샌드박스부터 종료
+    network_mode: none        # blocks both the internet and internal services (network restriction missing from the Node permission model)
+    mem_limit: 512m           # limit including off-heap memory (Buffer). When exceeded, the OOM killer terminates sandboxes first
     memswap_limit: 512m
     volumes: [sock:/run/lootless]
 

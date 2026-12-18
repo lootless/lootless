@@ -1,5 +1,5 @@
-# 런타임 의존성은 0개이므로 업데이트 대상은 GitHub Actions뿐이다.
-# 공급망 조사 결과(새 버전이 탈취된 경우 노출 시간이 대부분 3시간~하루 이내)에 따라 7일 cooldown을 둔다.
+# There are zero runtime dependencies, so GitHub Actions is the only update target.
+# Based on supply-chain research (compromised new releases were mostly exposed for 3 hours to a day), a 7-day cooldown is applied.
 version: 2
 updates:
   - package-ecosystem: github-actions

@@ -1,7 +1,7 @@
 import { readdirSync } from 'node:fs';
 import path from 'node:path';
 
-/** Windows에서 node.exe 기동에 필요한 최소 변수만. 시크릿이 될 수 있는 값은 넣지 않는다. */
+/** Only the minimal variables node.exe needs to start on Windows. Nothing that could be a secret. */
 export function minimalEnv() {
   if (process.platform !== 'win32') return {};
   const env = {};
@@ -9,7 +9,7 @@ export function minimalEnv() {
   return env;
 }
 
-/** 샌드박스 출력 정화: 제어문자(ANSI 이스케이프, CR, 줄 구분자) 제거 → 가짜 로그 줄·터미널 조작 방지 */
+/** Sanitize sandbox output: strip control characters (ANSI escapes, CR, line separators) -> prevents fake log lines and terminal manipulation */
 export function sanitizeLogText(text) {
   return text.replace(/[\x00-\x08\x0b-\x1f\x7f\u2028\u2029]/g, '');
 }
@@ -27,8 +27,8 @@ const NOT_SECRET = /^\.env\.(example|sample|template)$/i;
 const SECRET_DIRS = new Set(['.git', '.ssh', '.aws', '.gnupg']);
 
 /**
- * 샌드박스가 읽을 수 있는 디렉터리에 시크릿처럼 보이는 파일이 있으면 시작을 거부한다.
- * 권한 모델은 "디렉터리 단위"로 읽기를 허용하므로, 앱 루트에 .env가 있으면 샌드박스가 그대로 읽을 수 있다.
+ * Refuse to start if a directory the sandbox can read contains a file that looks like a secret.
+ * The permission model grants reads "per directory", so a .env in the app root would be readable by the sandbox as-is.
  */
 export function assertNoSecretsReadable(dirs, { maxEntries = 20_000, maxDepth = 6 } = {}) {
   const found = [];

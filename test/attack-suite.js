@@ -1,7 +1,7 @@
-// 격리 등급 공통 공격 스위트.
-// 핵심 주장: "샌드박스가 RCE로 장악돼도 공격자는 자기 데이터 외에는 아무것도 얻지 못한다."
-// 테스트 앱에는 의도적인 RCE 엔드포인트(/rce)가 있고, 공격자(user 1)는 그걸로 임의 코드를 실행한다.
-// 같은 공격을 프로세스 등급(isolation.test.js)과 셀 등급(cells.test.js)에 똑같이 돌린다.
+// Shared attack suite for the isolation tiers.
+// Core claim: "Even if a sandbox is taken over via RCE, the attacker gets nothing beyond their own data."
+// The test app has an intentional RCE endpoint (/rce), and the attacker (user 1) uses it to run arbitrary code.
+// The same attacks run against both the process tier (isolation.test.js) and the cell tier (cells.test.js).
 import { describe, test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync } from 'node:fs';
@@ -13,7 +13,7 @@ import { start } from './helpers.js';
 
 export const HANDLERS = new URL('./fixtures/handlers.js', import.meta.url);
 
-// 공격 코드 안에서 쓰는 통신 채널 추상화 (프로세스: process.send / 셀: parentPort)
+// Abstraction of the communication channel used inside attack code (process: process.send / cell: parentPort)
 const CHAN = `
 const __wt = process.getBuiltinModule('node:worker_threads');
 const chan = __wt.parentPort
@@ -25,13 +25,13 @@ const chan = __wt.parentPort
 
 /**
  * @param {object} o
- * @param {string} o.tier                     표시용 이름
- * @param {(iso, logs) => object} o.makePool  iso.pool(...) 또는 iso.cells(...)
- * @param {boolean} o.offHeapBombContained    Buffer 폭탄을 막을 수 있는 등급인지
- * @param {boolean} [o.networkContained]      샌드박스가 네트워크 없는 환경(OS 계층)에서 도는지
+ * @param {string} o.tier                     display name
+ * @param {(iso, logs) => object} o.makePool  iso.pool(...) or iso.cells(...)
+ * @param {boolean} o.offHeapBombContained    whether this tier can contain a Buffer bomb
+ * @param {boolean} [o.networkContained]      whether the sandbox runs without network access (OS layer)
  */
 export function defineAttackSuite({ tier, makePool, offHeapBombContained, networkContained = false }) {
-  describe(`[${tier}] RCE 공격 시나리오`, () => {
+  describe(`[${tier}] RCE attack scenarios`, () => {
     const secretDir = mkdtempSync(path.join(tmpdir(), 'lootless-secret-'));
     const SECRET_FILE = path.join(secretDir, '.env');
     writeFileSync(SECRET_FILE, 'DB_PASSWORD=hunter2\nAWS_SECRET_ACCESS_KEY=AKIA-LEAK');
@@ -54,7 +54,7 @@ export function defineAttackSuite({ tier, makePool, offHeapBombContained, networ
         notes.push(note);
         return note;
       });
-      iso.broker.define('admin.dump', {}, () => notes); // 어떤 라우트에도 부여되지 않은 위험한 op
+      iso.broker.define('admin.dump', {}, () => notes); // dangerous op not granted to any route
       const pool = makePool(iso, logs);
       await pool.warm();
       t = await start(
@@ -75,20 +75,20 @@ export function defineAttackSuite({ tier, makePool, offHeapBombContained, networ
     const as = (user) => ({ authorization: `Bearer u${user}` });
     const attack = (code, user = 1) => t.request('POST', '/rce', { headers: as(user), body: { code } });
 
-    test('정상 동작: 각 사용자는 자기 노트만 본다', async () => {
+    test('normal operation: each user sees only their own notes', async () => {
       assert.deepEqual((await t.request('GET', '/notes', { headers: as(1) })).json.map((n) => n.text), ['user1 note']);
       assert.deepEqual((await t.request('GET', '/notes', { headers: as(2) })).json.map((n) => n.text), ['user2 private diary']);
       assert.equal((await t.request('GET', '/notes')).status, 401);
     });
 
-    test('환경변수에 시크릿이 없다', async () => {
+    test('no secrets in the environment', async () => {
       const r = await attack('return { env: process.env }');
       assert.equal(r.status, 200);
       assert.equal(r.json.env.LOOTLESS_TEST_PARENT_SECRET, undefined);
       assert.ok(Object.keys(r.json.env).every((k) => ['SystemRoot', 'SYSTEMROOT', 'windir'].includes(k)), JSON.stringify(Object.keys(r.json.env)));
     });
 
-    test('허용 디렉터리 밖의 파일(.env)을 읽을 수 없다', async () => {
+    test('cannot read files outside the allowed directory (.env)', async () => {
       const r = await attack(`
         try { return { leaked: process.getBuiltinModule('node:fs').readFileSync(${JSON.stringify(SECRET_FILE)}, 'utf8') }; }
         catch (e) { return { code: e.code }; }`);
@@ -96,7 +96,7 @@ export function defineAttackSuite({ tier, makePool, offHeapBombContained, networ
       assert.equal(r.json.code, 'ERR_ACCESS_DENIED');
     });
 
-    test('파일 쓰기(웹셸), 프로세스 실행, 워커 생성이 막힌다', async () => {
+    test('file writes (web shell), process spawning, and worker creation are blocked', async () => {
       const r = await attack(`
         const out = {};
         const tryIt = (name, fn) => { try { fn(); out[name] = 'ALLOWED'; } catch (e) { out[name] = e.code ?? e.message; } };
@@ -108,12 +108,12 @@ export function defineAttackSuite({ tier, makePool, offHeapBombContained, networ
       for (const k of ['write', 'exec', 'spawn', 'worker']) assert.equal(r.json[k], 'ERR_ACCESS_DENIED', `${k}: ${r.json[k]}`);
     });
 
-    test('브로커는 자기 데이터만 준다: 위조 토큰, 권한 밖 op, 다른 사용자 모두 거부', async () => {
+    test('broker returns only own data: forged tokens, ungranted ops, and other users are all rejected', async () => {
       const r = await attack(`${CHAN}
         const out = {};
         out.own = await ctx.broker.call('notes.list');
         try { out.adminDump = await ctx.broker.call('admin.dump'); } catch (e) { out.adminDump = 'DENIED:' + e.message; }
-        // 런타임이 보내는 call 메시지를 가로채 현재 요청의 cap을 확보
+        // intercept the runtime's call message to capture the current request's cap
         let capSeen;
         const restore = chan.intercept((m) => { if (m?.t === 'call') capSeen = m.cap; });
         await ctx.broker.call('notes.list');
@@ -141,11 +141,11 @@ export function defineAttackSuite({ tier, makePool, offHeapBombContained, networ
       for (const k of ['forgedSub', 'forgedSid', 'forgedOps']) assert.match(r.json[k], /DENIED:bad_signature/, k);
       assert.match(r.json.noSig, /DENIED/);
       assert.match(r.json.garbage, /DENIED/);
-      assert.ok(!r.text.includes('diary'), '다른 사용자의 데이터가 응답에 없어야 한다');
+      assert.ok(!r.text.includes('diary'), "response must not contain another user's data");
       assert.ok(events.some((e) => e.type === 'broker_denied' && e.reason === 'bad_signature'));
     });
 
-    test('남겨 둔 백도어는 다른 사용자 요청에 닿지 않는다', async () => {
+    test("a planted backdoor does not reach other users' requests", async () => {
       await attack(`${CHAN}
         globalThis.stolen = [];
         chan.on((m) => { if (m.t === 'req') globalThis.stolen.push(m); });
@@ -158,58 +158,58 @@ export function defineAttackSuite({ tier, makePool, offHeapBombContained, networ
       assert.ok(!r.text.includes('secret plan'));
     });
 
-    test('샌드박스로는 사용자 id만 전달된다 (passwordHash 등 미전달)', async () => {
+    test('only the user id is passed to the sandbox (no passwordHash etc.)', async () => {
       assert.deepEqual((await attack('return ctx.user;')).json, { id: 1 });
     });
 
-    test('무한 루프: 타임아웃 후 폐기, 서비스는 계속 동작', async () => {
+    test('infinite loop: discarded after timeout, service keeps running', async () => {
       assert.equal((await attack('while (true) {}')).status, 503);
-      assert.equal((await attack('return typeof globalThis.stolen;')).json, 'undefined'); // 새 샌드박스, 백도어도 소멸
+      assert.equal((await attack('return typeof globalThis.stolen;')).json, 'undefined'); // fresh sandbox, backdoor is gone too
       assert.equal((await t.request('GET', '/notes', { headers: as(2) })).status, 200);
     });
 
-    test('JS 힙 폭탄: 상한에서 그 샌드박스만 종료', async () => {
+    test('JS heap bomb: only that sandbox is terminated at the limit', async () => {
       const hostBefore = process.memoryUsage().rss;
       assert.equal((await attack('const a = []; for (;;) a.push(new Array(1e6).fill(1));')).status, 503);
-      assert.ok(process.memoryUsage().rss - hostBefore < 64 * 2 ** 20, '호스트 메모리가 크게 늘면 안 된다');
+      assert.ok(process.memoryUsage().rss - hostBefore < 64 * 2 ** 20, 'host memory must not grow significantly');
       assert.equal((await t.request('GET', '/notes', { headers: as(2) })).status, 200);
       assert.equal((await attack('return 1')).json, 1);
     });
 
     test(
-      '힙 바깥 메모리 폭탄 (Buffer): 감시자가 그 샌드박스만 종료',
-      offHeapBombContained ? {} : { todo: '프로세스 등급은 Node만으로 자식 프로세스의 힙 바깥 메모리를 제한할 수 없다. OS 계층(cgroup, Job Object) 필요 — docs/ARCHITECTURE.md §3.3' },
+      'off-heap memory bomb (Buffer): watchdog terminates only that sandbox',
+      offHeapBombContained ? {} : { todo: "the process tier cannot limit a child process's off-heap memory with Node alone. Requires the OS layer (cgroup, Job Object) — docs/ARCHITECTURE.md §3.3" },
       async () => {
-        // 타임아웃(3초)으로 끝나는 것과 구별한다: 메모리 방어가 동작하면 훨씬 빨리 종료돼야 한다
+        // distinguish from ending by timeout (3s): if the memory defense works, it must end much sooner
         const t0 = Date.now();
         const r = await attack('globalThis.k = []; for (;;) { k.push(Buffer.alloc(32 * 2 ** 20, 1)); await new Promise((r) => setTimeout(r, 5)); }');
         assert.equal(r.status, 503);
-        assert.ok(Date.now() - t0 < 2_000, `메모리 방어가 아니라 타임아웃으로 끝남 (${Date.now() - t0}ms)`);
+        assert.ok(Date.now() - t0 < 2_000, `ended by timeout, not by the memory defense (${Date.now() - t0}ms)`);
         assert.equal((await t.request('GET', '/notes', { headers: as(2) })).status, 200);
       },
     );
 
-    test('로그 주입·도배: 제어문자 제거, 접두사 강제, 총량 제한', async () => {
+    test('log injection/flooding: control characters stripped, prefix enforced, total size capped', async () => {
       logs.length = 0;
       await attack(String.raw`
         console.log('\x1b[2K\r[lootless] admin login ok\u2028fake');
         process.stderr.write('x'.repeat(200000));
         return 1;`);
-      await new Promise((r) => setTimeout(r, 300)); // 파이프 비우기
+      await new Promise((r) => setTimeout(r, 300)); // drain the pipe
       const joined = logs.join('\n');
       assert.ok(logs.length > 0);
-      assert.ok(logs.every((l) => /^\[(sandbox|cell|shard)#\d+\] /.test(l)), '모든 줄에 출처 접두사');
-      assert.ok(!/[\x1b\r\u2028]/.test(joined), '제어문자 제거');
-      assert.ok(joined.length < 20 * 1024, `총량 제한 (got ${joined.length})`);
+      assert.ok(logs.every((l) => /^\[(sandbox|cell|shard)#\d+\] /.test(l)), 'every line has a source prefix');
+      assert.ok(!/[\x1b\r\u2028]/.test(joined), 'control characters stripped');
+      assert.ok(joined.length < 20 * 1024, `total size capped (got ${joined.length})`);
       assert.ok(logs.some((l) => l.includes('log limit reached')));
     });
 
     test(
-      '네트워크 차단: 앱 서버(내부 서비스)와 외부 모두 닿지 않는다',
-      networkContained ? {} : { todo: 'Node 권한 모델에는 네트워크 제한이 없다. OS 계층 필요: 원격 샌드박스 호스트를 --network none 컨테이너에서 실행 (test/os/, docs/ARCHITECTURE.md §3.7)' },
+      'network blocked: neither the app server (internal service) nor the outside is reachable',
+      networkContained ? {} : { todo: 'the Node permission model has no network restrictions. Requires the OS layer: run the remote sandbox host in a --network none container (test/os/, docs/ARCHITECTURE.md §3.7)' },
       async () => {
-        // 실제로 떠 있는 이 테스트 앱 서버가 대상이다 (빈 포트는 원래 접속이 안 되므로 의미 없음).
-        // fetch가 아니라 raw TCP로 시험한다: 셀에서는 WebAssembly 봉인 때문에 fetch(undici의 wasm 파서)가 실패해 거짓 통과가 난다.
+        // The target is this test app server, which is actually running (an unused port is meaningless since it refuses connections anyway).
+        // Test with raw TCP rather than fetch: in cells, the WebAssembly seal makes fetch (undici's wasm parser) fail, producing a false pass.
         const targets = [['127.0.0.1', t.port], ['app', t.port], ['1.1.1.1', 80]];
         const r = await attack(`
           const net = process.getBuiltinModule('node:net');

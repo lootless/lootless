@@ -1,10 +1,10 @@
-// Capability 토큰: "이 요청은 사용자 X가, 작업 Y만, N초 동안" 이라는 서명된 권한.
+// Capability token: a signed grant saying "this request is by user X, for operation Y only, for N seconds".
 //
-// 두 가지 모드. 모드는 발급자/검증자 생성 시 고정되며, 토큰이 알고리즘을 고를 수 없다
-// (접두사가 다르면 거부 → JWT 알고리즘 혼동 클래스 차단).
-//   - 'hmac'    (v1.hcap.) HMAC-SHA256. 브로커가 발급자와 같은 신뢰 영역(같은 호스트)에 있을 때.
-//                샌드박스는 키를 갖지 않으므로 위조 불가라는 성질은 동일하고, 비용은 수 µs.
-//   - 'ed25519' (v1.cap.)  브로커가 별도 서비스일 때. 검증자는 공개키만 가지므로 검증자가 털려도 발급 불가.
+// Two modes. The mode is fixed when the issuer/verifier is created; a token cannot choose the algorithm
+// (a different prefix is rejected -> blocks the JWT algorithm-confusion class).
+//   - 'hmac'    (v1.hcap.) HMAC-SHA256. When the broker is in the same trust zone (same host) as the issuer.
+//                The sandbox holds no key, so tokens are equally unforgeable; cost is a few µs.
+//   - 'ed25519' (v1.cap.)  When the broker is a separate service. The verifier holds only the public key, so compromising it cannot mint tokens.
 import { generateKeyPairSync, sign, verify, randomUUID, randomBytes, createHmac, timingSafeEqual } from 'node:crypto';
 import { positiveInt } from '../ratelimit.js';
 
@@ -30,7 +30,7 @@ function checkMode(mode) {
 const hmacSig = (key, data) => createHmac('sha256', key).update(data).digest();
 
 export class CapabilityIssuer {
-  #keys = []; // 최신 키가 앞. 직전 키는 이미 발급된 토큰 검증을 위해 하나만 유지
+  #keys = []; // newest key first. Only the one previous key is kept, to verify already-issued tokens
   #ttlMs;
   #rotateMs;
   #mode;
@@ -71,9 +71,9 @@ export class CapabilityIssuer {
   }
 
   /**
-   * 검증 키 목록 (kid → key).
-   * ed25519: 공개키 — 유출돼도 무해.
-   * hmac: 비밀키 — 반드시 같은 신뢰 영역(브로커)에만 전달. 샌드박스로 보내면 안 된다.
+   * Verification key list (kid → key).
+   * ed25519: public key — harmless if leaked.
+   * hmac: secret key — pass only within the same trust zone (the broker). Never send it to a sandbox.
    */
   verificationKeys() {
     return new Map(this.#keys.map((k) => [k.kid, this.#mode === 'hmac' ? k.secret : k.publicKey]));
@@ -125,7 +125,7 @@ export class CapabilityVerifier {
     if (!(payload.exp + this.#skew >= now) || payload.iat - this.#skew > now) throw new CapabilityError('expired');
     if (!Array.isArray(payload.ops) || !payload.ops.includes(op)) throw new CapabilityError('op_not_granted');
 
-    // 재사용 제한: 한 토큰(rid)으로 할 수 있는 호출 수에 상한
+    // reuse limit: cap on the number of calls a single token (rid) can make
     this.#sweep(now);
     const u = this.#uses.get(payload.rid) ?? { n: 0, exp: payload.exp + this.#skew };
     if (++u.n > this.#maxUses) throw new CapabilityError('replay_limit');

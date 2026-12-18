@@ -1,5 +1,5 @@
-// 자동 이스케이프 + 문맥 인식 가드가 있는 HTML 템플릿.
-// 문자열을 그대로 응답에 넣는 경로는 존재하지 않는다: ctx.html()은 SafeHtml만 받는다.
+// HTML templates with auto-escaping and context-aware guards.
+// There is no path that puts a raw string into the response: ctx.html() only accepts SafeHtml.
 
 const TOKEN = Symbol('lootless.safehtml');
 const ESC = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;', '`': '&#96;' };
@@ -21,23 +21,23 @@ export function escapeHtml(value) {
 
 const SAFE_SCHEMES = new Set(['http', 'https', 'mailto', 'tel']);
 
-/** javascript:, data:, vbscript: 등 위험한 스킴을 '#'으로 바꾼다. 상대 URL은 그대로 통과. */
+/** Replace dangerous schemes such as javascript:, data:, vbscript: with '#'. Relative URLs pass through unchanged. */
 export function safeUrl(url) {
   const s = String(url).trim();
   return isSafeUrl(s) ? s : '#';
 }
 
 function isSafeUrl(url) {
-  // 브라우저는 스킴 판별 시 제어문자/공백을 무시하므로 같은 방식으로 정규화해서 검사한다.
+  // Browsers ignore control characters/whitespace when detecting the scheme, so normalize the same way before checking.
   const norm = String(url).replace(/[\u0000-\u0020\u007f-\u009f]/g, '').toLowerCase();
   const m = norm.match(/^([a-z][a-z0-9+.-]*):/);
   return !m || SAFE_SCHEMES.has(m[1]);
 }
 
-// ───────────── 문맥 분석: 작은 HTML 토크나이저 ─────────────
-// 정규식 휴리스틱 대신 토크나이저 상태로 보간 위치를 판단한다.
-// 허용: 텍스트, 따옴표로 감싼 속성값. 그 외 위치(태그·속성 이름, 비인용 값, 주석, script/style 본문)는 전부 거부.
-// 템플릿 정적 문자열은 호출 위치마다 동일한 객체이므로 분석 결과를 캐시한다 (렌더링 비용 0).
+// ───────────── Context analysis: a small HTML tokenizer ─────────────
+// Determine the interpolation position from tokenizer state instead of regex heuristics.
+// Allowed: text and quoted attribute values. Every other position (tag/attribute names, unquoted values, comments, script/style bodies) is rejected.
+// Template static strings are the same object per call site, so the analysis is cached (zero rendering cost).
 
 const S = {
   TEXT: 0, TAG_OPEN: 1, TAG: 2, ATTR_NAME: 3, AFTER_ATTR_NAME: 4, BEFORE_VALUE: 5,
@@ -48,7 +48,7 @@ const URL_ATTRS = new Set([
   'href', 'src', 'action', 'formaction', 'poster', 'cite', 'background', 'xlink:href',
   'data', 'ping', 'manifest', 'codebase', 'longdesc', 'icon', 'usemap', 'archive', 'classid', 'lowsrc', 'dynsrc',
 ]);
-// 값 일부만 검사해서는 안전을 보장할 수 없는 속성: 보간 자체를 금지
+// Attributes whose safety cannot be ensured by checking part of the value: interpolation is forbidden outright
 const FORBIDDEN_ATTRS = new Set(['style', 'srcdoc', 'srcset', 'imagesrcset']);
 const SAFE_URL_PREFIX = /^(?:[/#?]|\.{1,2}\/|https?:\/\/|mailto:|tel:)/i;
 const WS = /[\t\n\f\r ]/;
@@ -177,7 +177,7 @@ function renderUrl(value, ctx) {
     throw new TypeError('html: URL attributes accept strings or URL objects only.');
   }
   const raw = String(value);
-  if (ctx.prefixSafe) return escapeHtml(raw); // 고정 접두사("/", "https://" 등)가 스킴을 이미 결정함
+  if (ctx.prefixSafe) return escapeHtml(raw); // a fixed prefix ("/", "https://", etc.) already determines the scheme
   if (isSafeUrl(ctx.prefix + raw + ctx.suffix)) return escapeHtml(raw);
   if (ctx.prefix === '') return '#';
   throw new TypeError('html: unsafe URL produced by interpolation.');
@@ -206,7 +206,7 @@ export function html(strings, ...values) {
     const ctx = holes[i];
     if (ctx.kind === 'url') out += renderUrl(values[i], ctx);
     else if (ctx.kind === 'attr' && values[i] instanceof SafeHtml) {
-      // 속성값 안에서는 SafeHtml도 다시 이스케이프한다 (마크업이 속성을 깨지 못하게)
+      // Inside attribute values, SafeHtml is escaped again (so markup cannot break out of the attribute)
       out += escapeHtml(values[i].toString());
     } else out += render(values[i], ctx.kind);
     out += strings[i + 1];
@@ -214,12 +214,12 @@ export function html(strings, ...values) {
   return new SafeHtml(TOKEN, out);
 }
 
-/** 신뢰할 수 있는 HTML을 이스케이프 없이 삽입. 이름 그대로 위험하다. */
+/** Insert trusted HTML without escaping. Dangerous, as the name says. */
 export function unsafeRaw(markup) {
   return new SafeHtml(TOKEN, String(markup));
 }
 
-/** JSON을 </script> 탈출 없이 안전하게 직렬화. */
+/** Serialize JSON safely, without </script> breakout. */
 export function safeJsonStringify(data) {
   return JSON.stringify(data)
     .replace(/</g, '\\u003c')
@@ -229,7 +229,7 @@ export function safeJsonStringify(data) {
     .replace(/\u2029/g, '\\u2029');
 }
 
-/** 페이지에 데이터를 넘기는 안전한 방법: <script type="application/json"> (실행되지 않음) */
+/** Safe way to pass data to the page: <script type="application/json"> (not executed) */
 export function jsonScript(id, data) {
   return new SafeHtml(TOKEN, `<script type="application/json" id="${escapeHtml(id)}">${safeJsonStringify(data)}</script>`);
 }

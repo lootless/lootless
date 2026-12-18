@@ -49,7 +49,7 @@ before(async () => {
 });
 after(() => t.close());
 
-test('모든 응답에 보안 헤더 + 요청마다 다른 CSP nonce', async () => {
+test('security headers on every response + a different CSP nonce per request', async () => {
   const a = await t.request('GET', '/hello?name=x');
   const b = await t.request('GET', '/hello?name=x');
   assert.equal(a.status, 200);
@@ -64,12 +64,12 @@ test('모든 응답에 보안 헤더 + 요청마다 다른 CSP nonce', async () 
   assert.equal(a.headers['x-powered-by'], undefined);
 });
 
-test('XSS: 쿼리 값이 이스케이프된다', async () => {
+test('XSS: query values are escaped', async () => {
   const r = await t.request('GET', '/hello?name=' + encodeURIComponent('<script>alert(1)</script>'));
   assert.equal(r.text, '<h1>Hi &lt;script&gt;alert(1)&lt;/script&gt;</h1>');
 });
 
-test('XSS: 핸들러가 생 문자열을 반환/전송하면 500 (내용 노출 없음)', async () => {
+test('XSS: handler returning/sending a raw string yields 500 (content not exposed)', async () => {
   for (const p of ['/raw', '/raw-html']) {
     const r = await t.request('GET', p);
     assert.equal(r.status, 500);
@@ -77,14 +77,14 @@ test('XSS: 핸들러가 생 문자열을 반환/전송하면 500 (내용 노출 
   }
 });
 
-test('인증: 기본 비공개, 인가 규칙', async () => {
+test('auth: private by default, authorization rules', async () => {
   assert.equal((await t.request('GET', '/me')).status, 401);
   assert.equal((await t.request('GET', '/me', { headers: { authorization: 'Bearer user' } })).json.user.id, 1);
   assert.equal((await t.request('GET', '/admin', { headers: { authorization: 'Bearer user' } })).status, 403);
   assert.equal((await t.request('GET', '/admin', { headers: { authorization: 'Bearer admin' } })).status, 200);
 });
 
-test('CSRF: 토큰 없으면 403, 쿠키+헤더 토큰이면 통과', async () => {
+test('CSRF: 403 without token, passes with cookie+header token', async () => {
   assert.equal((await t.request('POST', '/posts', { body: { title: 'a' } })).status, 403);
 
   const issued = await t.request('GET', '/csrf');
@@ -99,18 +99,18 @@ test('CSRF: 토큰 없으면 403, 쿠키+헤더 토큰이면 통과', async () =
   assert.equal(ok.status, 200);
   assert.deepEqual(ok.json.created, { title: 'hello' });
 
-  // 폼 필드로 전달
+  // passed as a form field
   const form = await t.request('POST', '/posts', {
     headers: { cookie, 'content-type': 'application/x-www-form-urlencoded' },
     body: `title=hi&_csrf=${encodeURIComponent(issued.json.token)}`,
   });
   assert.equal(form.status, 200);
 
-  // 위조 토큰 (쿠키와 헤더를 공격자가 둘 다 만든 경우: 서명이 없어 실패)
+  // forged token (attacker crafts both cookie and header: fails without a signature)
   const forged = await t.request('POST', '/posts', { headers: { cookie: '__Host-csrf=abc.def', 'x-csrf-token': 'abc.def' }, body: { title: 'x' } });
   assert.equal(forged.status, 403);
 
-  // 교차 사이트 요청 (Fetch Metadata / Origin)
+  // cross-site requests (Fetch Metadata / Origin)
   const cross = await t.request('POST', '/posts', { headers: { cookie, 'x-csrf-token': issued.json.token, 'sec-fetch-site': 'cross-site' }, body: { title: 'x' } });
   assert.equal(cross.status, 403);
   const origin = await t.request('POST', '/posts', { headers: { cookie, 'x-csrf-token': issued.json.token, origin: 'https://evil.com' }, body: { title: 'x' } });
@@ -118,7 +118,7 @@ test('CSRF: 토큰 없으면 403, 쿠키+헤더 토큰이면 통과', async () =
   assert.ok(events.some((e) => e.type === 'csrf_rejected'));
 });
 
-test('입력 검증: 미정의 필드 / 길이 초과 / 중복 파라미터', async () => {
+test('input validation: undefined fields / excess length / duplicate parameters', async () => {
   const issued = await t.request('GET', '/csrf');
   const headers = { cookie: cookieHeader(issued), 'x-csrf-token': issued.json.token };
   const extra = await t.request('POST', '/posts', { headers, body: { title: 'a', isAdmin: true } });
@@ -130,20 +130,20 @@ test('입력 검증: 미정의 필드 / 길이 초과 / 중복 파라미터', as
   assert.equal((await t.request('GET', '/n/5')).json.id, 5);
 });
 
-test('본문: 크기 제한, 지원하지 않는 타입, 잘못된 JSON', async () => {
+test('body: size limit, unsupported type, malformed JSON', async () => {
   assert.equal((await t.request('POST', '/webhook', { body: { data: 'x'.repeat(100) } })).status, 413);
   assert.equal((await t.request('POST', '/webhook', { headers: { 'content-type': 'text/xml' }, body: '<a/>' })).status, 415);
   assert.equal((await t.request('POST', '/webhook', { body: '{bad' })).status, 400);
 });
 
-test('prototype pollution: __proto__ 키는 파싱 단계에서 제거된다', async () => {
+test('prototype pollution: __proto__ keys are removed during parsing', async () => {
   const r = await t.request('POST', '/merge', { body: '{"a":{"b":1},"__proto__":{"polluted":true}}' });
   assert.equal(r.status, 200);
   assert.equal(r.json.polluted, false);
   assert.equal({}.polluted, undefined);
 });
 
-test('경로 조작 차단', async () => {
+test('path traversal blocked', async () => {
   for (const p of ['/static/../package.json', '/static/%2e%2e/x', '/static/..%2fx', '/static/a%5cb', '/items/a%00b', '//evil', '/static//hello.txt']) {
     const r = await t.request('GET', p);
     assert.ok([400, 404].includes(r.status), `${p} -> ${r.status}`);
@@ -154,12 +154,12 @@ test('경로 조작 차단', async () => {
   assert.equal(ok.text, 'hi');
 });
 
-test('Host 헤더 검증 (DNS rebinding / host header injection)', async () => {
+test('Host header validation (DNS rebinding / host header injection)', async () => {
   assert.equal((await t.request('GET', '/hello?name=a', { headers: { host: 'evil.com' } })).status, 400);
   assert.ok(events.some((e) => e.type === 'invalid_host'));
 });
 
-test('open redirect 차단', async () => {
+test('open redirect blocked', async () => {
   const good = await t.request('GET', '/go?next=' + encodeURIComponent('/dashboard'));
   assert.equal(good.status, 303);
   assert.equal(good.headers.location, '/dashboard');
@@ -168,7 +168,7 @@ test('open redirect 차단', async () => {
   }
 });
 
-test('에러: 운영 모드에서 내부 정보 숨김, HttpError 는 노출', async () => {
+test('errors: internals hidden in production mode, HttpError exposed', async () => {
   const r = await t.request('GET', '/boom');
   assert.equal(r.status, 500);
   assert.ok(!r.text.includes('hunter2'));
@@ -178,7 +178,7 @@ test('에러: 운영 모드에서 내부 정보 숨김, HttpError 는 노출', a
   assert.equal(tea.json.error, 'short and stout');
 });
 
-test('메서드: 405 + Allow, TRACE 거부, HEAD 지원', async () => {
+test('methods: 405 + Allow, TRACE rejected, HEAD supported', async () => {
   const r = await t.request('DELETE', '/hello');
   assert.equal(r.status, 405);
   assert.match(r.headers.allow, /GET/);
@@ -186,7 +186,7 @@ test('메서드: 405 + Allow, TRACE 거부, HEAD 지원', async () => {
   assert.equal((await t.request('HEAD', '/hello?name=a')).status, 200);
 });
 
-test('라우트별 rate limit', async () => {
+test('per-route rate limit', async () => {
   assert.equal((await t.request('GET', '/limited')).status, 200);
   assert.equal((await t.request('GET', '/limited')).status, 200);
   const r = await t.request('GET', '/limited');
@@ -194,7 +194,7 @@ test('라우트별 rate limit', async () => {
   assert.ok(Number(r.headers['retry-after']) > 0);
 });
 
-test('설정 실수는 시작 시점에 실패한다 (fail closed)', () => {
+test('configuration mistakes fail at startup (fail closed)', () => {
   const base = { secret: SECRET, allowedHosts: [HOST], logger: silent, env: 'production' };
   assert.throws(() => createApp({ ...base, secret: 'short' }), /at least 32/);
   assert.throws(() => createApp({ ...base, secret: undefined }), /required/);
@@ -207,7 +207,7 @@ test('설정 실수는 시작 시점에 실패한다 (fail closed)', () => {
   assert.throws(() => app.post('/x', { public: true, csrf: 'off' }, () => 1), /csrf/);
 });
 
-test('서명 쿠키: 변조 감지', async () => {
+test('signed cookies: tampering detected', async () => {
   const t2 = await start((app) => {
     app.get('/set', { public: true }, (ctx) => { ctx.cookies.set('sid', 'user42', { signed: true }); return { ok: true }; });
     app.get('/get', { public: true }, (ctx) => ({ sid: ctx.cookies.getSigned('sid') ?? null }));

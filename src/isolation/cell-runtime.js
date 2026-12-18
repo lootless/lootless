@@ -1,6 +1,6 @@
-// 셀(사용자 전용 워커 스레드 = 별도 V8 isolate) 안에서 실행되는 런타임.
-// 프로토콜은 프로세스 등급의 runtime.js와 같고, 통로만 IPC 대신 parentPort다.
-// 순서가 중요하다: 봉인 → 핸들러 로드. 핸들러 모듈의 최상위 코드도 봉인된 상태에서 실행된다.
+// Runtime that runs inside a cell (per-user worker thread = separate V8 isolate).
+// The protocol is the same as the process tier's runtime.js; only the channel is parentPort instead of IPC.
+// Order matters: seal -> load handlers. Even a handler module's top-level code runs in the sealed state.
 import { sealCell } from './seal.js';
 
 const { parentPort, workerData } = process.getBuiltinModule('node:worker_threads');

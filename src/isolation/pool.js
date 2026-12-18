@@ -1,7 +1,7 @@
-// 사용자 단위 샌드박스 풀.
-// - 미리 데워 둔 프로세스를 사용자에게 배정하고, 한 번 배정된 샌드박스는 다른 사용자에게 절대 재사용하지 않는다.
-// - 장악된 샌드박스가 볼 수 있는 것은 그 사용자의 요청뿐이다 ("뚫려도 자기 데이터뿐").
-// - 요청 수 상한/유휴 시간이 지나면 폐기한다 (지속 침투 방지).
+// Per-user sandbox pool.
+// - Assigns pre-warmed processes to users; a sandbox once assigned is never reused for another user.
+// - A compromised sandbox can see only that user's requests ("if breached, only its own data").
+// - Discarded after a request-count cap or idle timeout (prevents persistence).
 import { fork } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import path from 'node:path';
@@ -15,7 +15,7 @@ const SRC_DIR = fileURLToPath(new URL('..', import.meta.url));
 const POOL_KEYS = new Set(['module', 'allowRead', 'size', 'maxRequests', 'idleMs', 'timeoutMs', 'maxMessageBytes', 'env', 'memoryLimitMb', 'logBytes', 'log', 'remote']);
 let sandboxSeq = 0;
 
-/** Windows에서 node.exe 기동에 필요한 최소 변수만. 시크릿이 될 수 있는 값은 넣지 않는다. */
+/** Only the minimal variables node.exe needs to start on Windows. Nothing that could be a secret. */
 function minimalEnv() {
   if (process.platform !== 'win32') return {};
   const env = {};
@@ -50,13 +50,13 @@ export class SandboxPool {
       timeoutMs: positiveInt('pool.timeoutMs', options.timeoutMs ?? 5_000),
       maxMessageBytes: positiveInt('pool.maxMessageBytes', options.maxMessageBytes ?? 256 * 1024),
       env: { ...minimalEnv(), ...(options.env ?? {}) },
-      // 장악된 샌드박스가 메모리를 무한정 할당해 호스트를 OOM으로 쓰러뜨리지 못하게 힙 상한을 둔다.
+      // Heap cap so a compromised sandbox cannot allocate unbounded memory and OOM the host.
       memoryLimitMb: positiveInt('pool.memoryLimitMb', options.memoryLimitMb ?? 64),
-      // 샌드박스 출력은 공격자가 통제할 수 있다: 샌드박스당 총량 상한 + 제어문자 제거 + 접두사 (로그 주입·도배 방지)
+      // Sandbox output is attacker-controlled: per-sandbox total cap + control-character stripping + prefix (prevents log injection and flooding)
       logBytes: positiveInt('pool.logBytes', options.logBytes ?? 16 * 1024),
       log: options.log ?? ((line) => process.stderr.write(`${line}\n`)),
     };
-    // remote: 원격 샌드박스 호스트의 소켓 경로 (네트워크 없는 컨테이너에서 실행; src/isolation/remote.js)
+    // remote: socket path of the remote sandbox host (runs in a container with no network; src/isolation/remote.js)
     if (options.remote !== undefined && typeof options.remote !== 'string') throw new TypeError('[lootless] pool.remote must be a socket path');
     this.#launch = options.remote ? remoteLauncher(options.remote) : null;
     if (typeof this.#opts.log !== 'function') throw new TypeError('[lootless] pool.log must be a function');
@@ -69,7 +69,7 @@ export class SandboxPool {
     this.#sweeper.unref();
   }
 
-  /** 미리 데워 둔 샌드박스가 모두 준비될 때까지 대기 (벤치마크/테스트용) */
+  /** Wait until all pre-warmed sandboxes are ready (for benchmarks/tests) */
   async warm() {
     await Promise.all(this.#idle.map((sb) => sb.ready));
   }
@@ -84,7 +84,7 @@ export class SandboxPool {
       ...this.#opts.allowRead.map((p) => `--allow-fs-read=${p}`),
       `--max-old-space-size=${this.#opts.memoryLimitMb}`,
     ];
-    // 원격 모드: 실행 플래그는 샌드박스 호스트가 자기 설정으로 만든다 (여기서 계산한 execArgv는 쓰지 않음)
+    // remote mode: execution flags are built by the sandbox host from its own config (execArgv computed here is not used)
     const child = this.#launch
       ? this.#launch('sandbox', this.#opts.modulePath)
       : fork(RUNTIME, [pathToFileURL(this.#opts.modulePath).href], {
@@ -117,7 +117,7 @@ export class SandboxPool {
     if (sb.logLeft <= 0) return;
     const text = chunk.toString('utf8', 0, Math.min(chunk.length, sb.logLeft));
     sb.logLeft -= chunk.length;
-    // 제어문자(ANSI 이스케이프, CR 등)를 지워 가짜 로그 줄이나 터미널 조작을 막는다
+    // strip control characters (ANSI escapes, CR, etc.) to prevent fake log lines or terminal manipulation
     const clean = text.replace(/[\x00-\x08\x0b-\x1f\x7f\u2028\u2029]/g, '');
     for (const line of clean.split('\n')) if (line) this.#opts.log(`[sandbox#${sb.id}] ${line}`);
     if (sb.logLeft <= 0) this.#opts.log(`[sandbox#${sb.id}] (log limit reached; further output dropped)`);
@@ -131,7 +131,7 @@ export class SandboxPool {
   #acquire(session) {
     let sb = this.#bySession.get(session);
     if (sb && !sb.dead) return sb;
-    sb = this.#idle.shift() ?? this.#spawn(); // 풀이 비었으면 콜드 스타트
+    sb = this.#idle.shift() ?? this.#spawn(); // cold start if the pool is empty
     sb.session = session;
     this.#bySession.set(session, sb);
     queueMicrotask(() => this.#refill());
@@ -139,8 +139,8 @@ export class SandboxPool {
   }
 
   /**
-   * 샌드박스에서 핸들러 실행.
-   * user: 인증된 사용자. 샌드박스로는 id만 전달한다 (해시·토큰 등 사용자 객체의 다른 필드는 넘기지 않음).
+   * Run a handler in the sandbox.
+   * user: the authenticated user. Only the id is passed to the sandbox (other user-object fields such as hashes or tokens are not).
    */
   async run({ user, session, handler, ops, request }) {
     if (this.#closed) throw new HttpError(503, 'Service unavailable');
@@ -153,7 +153,7 @@ export class SandboxPool {
 
     const result = await new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
-        // 무한 루프 등으로 응답이 없으면 샌드박스 자체를 폐기
+        // if unresponsive (infinite loop, etc.), discard the sandbox itself
         this.#onEvent({ type: 'sandbox_timeout', session });
         this.#kill(sb);
         reject(new HttpError(503, 'Service unavailable'));
@@ -178,7 +178,7 @@ export class SandboxPool {
       return;
     }
     if (m.t === 'call') {
-      // 샌드박스가 보낸 모든 필드는 신뢰하지 않는다. 범위는 서명된 cap과 이 샌드박스의 배정 세션으로만 결정.
+      // No field sent by the sandbox is trusted. Scope is determined only by the signed cap and this sandbox's assigned session.
       let reply;
       try {
         if (JSON.stringify(m.args ?? null).length > this.#opts.maxMessageBytes) throw Object.assign(new Error('too large'), { status: 413 });

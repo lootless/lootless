@@ -1,9 +1,9 @@
-// 메모리 기반 고정 윈도우 rate limiter. 키 개수 상한이 있어 메모리 고갈 공격에 버틴다.
-// 다중 인스턴스 배포 시에는 Redis 등 공유 저장소 구현으로 교체해야 한다.
+// In-memory fixed-window rate limiter. A cap on the number of keys makes it resist memory exhaustion attacks.
+// For multi-instance deployments, replace it with a shared-store implementation such as Redis.
 
 const KEYS = new Set(['windowMs', 'max', 'maxKeys']);
 
-/** 보안 한도는 fail-closed: 잘못된 값이면 무제한이 되는 대신 즉시 throw (body-parser CVE-2026-12590 클래스) */
+/** Security limits are fail-closed: an invalid value throws immediately instead of becoming unlimited (body-parser CVE-2026-12590 class) */
 export function positiveInt(name, value) {
   if (!Number.isSafeInteger(value) || value <= 0) {
     throw new TypeError(`[lootless] ${name} must be a positive integer (got ${typeof value === 'string' ? JSON.stringify(value) : String(value)})`);

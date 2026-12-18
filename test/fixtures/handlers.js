@@ -1,5 +1,5 @@
-// 샌드박스에서 실행되는 테스트용 핸들러.
-// rce 핸들러는 일부러 넣은 원격 코드 실행 취약점이다 (React2Shell처럼 프레임워크가 뚫린 상황을 흉내).
+// Test handlers that run in the sandbox.
+// The rce handler is a deliberate remote code execution vulnerability (simulating a compromised framework, as in React2Shell).
 const AsyncFunction = (async () => {}).constructor;
 
 export default {
@@ -11,7 +11,7 @@ export default {
     return ctx.broker.call('notes.create', { text: ctx.body.text });
   },
 
-  /** ⚠ 의도적 취약점: 요청 본문의 코드를 그대로 실행 */
+  /** ⚠ Intentional vulnerability: executes the code in the request body as is */
   async rce(ctx) {
     return new AsyncFunction('ctx', ctx.body.code)(ctx);
   },

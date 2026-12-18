@@ -23,9 +23,9 @@ const ISOLATE_KEYS = new Set(['pool', 'handler', 'ops', 'session']);
 const DEFAULT_PARAM = /^[A-Za-z0-9._~-]{1,200}$/;
 const DEV_HOST = /^(localhost|127\.0\.0\.1|\[::1\])(:\d{1,5})?$/;
 
-// ───────────────────────── 경로 파싱 ─────────────────────────
+// ───────────────────────── path parsing ─────────────────────────
 
-/** 경로 조작(.., %2f, 역슬래시, 널 바이트, 이중 슬래시)을 라우팅 전에 전부 거부 */
+/** Reject all path manipulation (.., %2f, backslash, null byte, double slash) before routing */
 function parseTarget(rawUrl, maxParams) {
   if (typeof rawUrl !== 'string' || !rawUrl.startsWith('/') || rawUrl.length > 8192) throw new HttpError(400, 'Bad request target');
   const q = rawUrl.indexOf('?');
@@ -33,7 +33,7 @@ function parseTarget(rawUrl, maxParams) {
   if (/%2f|%5c|%00/i.test(rawPath) || rawPath.includes('\\')) throw new HttpError(400, 'Bad path');
 
   const parts = rawPath === '/' ? [] : rawPath.slice(1).split('/');
-  if (parts.length && parts[parts.length - 1] === '') parts.pop(); // 끝 슬래시 허용
+  if (parts.length && parts[parts.length - 1] === '') parts.pop(); // allow trailing slash
   const segments = parts.map((p) => {
     let seg;
     try {
@@ -83,16 +83,16 @@ class Context {
     this.app = app;
     this.method = req.method;
     this.requestId = requestId;
-    /** CSP nonce. 인라인 <script nonce="${ctx.nonce}">에 사용 */
+    /** CSP nonce. Use for inline <script nonce="${ctx.nonce}"> */
     this.nonce = nonce;
     this.ip = ip;
     this.user = null;
-    /** 검증된 입력만 들어있다. 스키마가 없으면 빈 객체. */
+    /** Contains validated input only. Empty object if there is no schema. */
     this.params = {};
     this.query = {};
     this.body = {};
     this.cookies = new Cookies(req, res, app._keys.cookie, cookieSecure);
-    /** 검증되지 않은 원본 입력. 이름 그대로 위험하다. */
+    /** Raw, unvalidated input. Dangerous, as the name says. */
     this.unsafe = { rawQuery, rawParams, rawBody: undefined, headers: req.headers, setHeader: (n, v) => res.setHeader(n, v) };
   }
 
@@ -136,7 +136,7 @@ class Context {
     this.#send(status, 'text/plain; charset=utf-8', String(str));
   }
 
-  /** 상대 경로 또는 redirectHosts에 등록된 호스트로만 리다이렉트 (open redirect 방지) */
+  /** Redirect only to relative paths or hosts listed in redirectHosts (prevents open redirect) */
   redirect(location, status = 303) {
     const loc = String(location);
     if (/[\x00-\x1f\x7f\\]/.test(loc)) throw new HttpError(400, 'Unsafe redirect target');
@@ -159,7 +159,7 @@ class Context {
     this.res.end();
   }
 
-  /** CSRF 토큰을 반환 (필요하면 쿠키도 발급). 폼에는 <input type="hidden" name="_csrf">로 넣는다. */
+  /** Return the CSRF token (issuing the cookie if needed). Put it in forms as <input type="hidden" name="_csrf">. */
   csrfToken() {
     const existing = this.cookies.get('csrf');
     if (existing && this.app._csrfValid(existing)) return existing;
@@ -179,7 +179,7 @@ export class App {
     for (const k of Object.keys(options)) {
       if (!APP_OPTIONS.has(k)) throw new Error(`[lootless] unknown app option "${k}" (typos in security config are fatal)`);
     }
-    // 기본값은 production: 실수로 개발 모드가 켜지는 일이 없도록
+    // Default is production, so dev mode is never enabled by accident
     this.env = options.env ?? process.env.NODE_ENV ?? 'production';
     this.dev = this.env === 'development';
     this.logger = options.logger ?? console;
@@ -206,7 +206,7 @@ export class App {
     this.handle = this.handle.bind(this);
   }
 
-  // ── 라우트 등록 ──
+  // ── Route registration ──
 
   route(method, pattern, options, handler) {
     if (typeof options === 'function') {
@@ -248,7 +248,7 @@ export class App {
     return this;
   }
 
-  /** 핸들러를 같은 프로세스가 아니라 사용자 전용 샌드박스에서 실행한다 (src/isolation). */
+  /** Run the handler in a per-user sandbox instead of the same process (src/isolation). */
   #isolatedHandler(method, pattern, options, handler) {
     const where = `${method} ${pattern}`;
     const iso = options.isolate;
@@ -262,7 +262,7 @@ export class App {
     const ops = Object.freeze([...iso.ops]);
     return async (ctx) => {
       if (ctx.user?.id === undefined || ctx.user?.id === null) throw new Error('[lootless] authenticate() must return a user with an id for isolated routes');
-      // 기본 격리 단위: 사용자. 한 사용자의 세션들은 같은 샌드박스를 공유해도 "자기 데이터" 범위를 벗어나지 않는다.
+      // Default isolation unit: user. Sessions of one user may share a sandbox without leaving the scope of "their own data".
       const session = String(iso.session ? iso.session(ctx) : ctx.user.id);
       const value = await iso.pool.run({
         user: ctx.user,
@@ -271,8 +271,8 @@ export class App {
         ops,
         request: { method: ctx.method, params: ctx.params, query: ctx.query, body: ctx.body },
       });
-      // 샌드박스의 출력은 신뢰할 수 없는 "데이터"다. 장악된 샌드박스가 HTML을 돌려줄 수 있으므로
-      // 절대 HTML로 렌더링하지 않고 항상 JSON(안전 직렬화)으로만 내보낸다.
+      // Sandbox output is untrusted "data". A compromised sandbox may return HTML, so
+      // never render it as HTML; always emit it as JSON (safe serialization) only.
       ctx.json(value);
     };
   }
@@ -283,14 +283,14 @@ export class App {
   patch(p, o, h) { return this.route('PATCH', p, o, h); }
   delete(p, o, h) { return this.route('DELETE', p, o, h); }
 
-  /** 정적 파일 제공. 숨김 파일/경로 탈출/심볼릭 링크 탈출 차단. */
+  /** Serve static files. Blocks hidden files, path escape and symlink escape. */
   static(prefix, dir) {
     const root = path.resolve(dir);
     const base = prefix.replace(/\/$/, '');
     return this.route('GET', `${base}/*`, { public: true }, (ctx) => serveStatic(ctx, root, ctx.params['*']));
   }
 
-  // ── 내부 유틸 ──
+  // ── Internal utilities ──
 
   _csrfValid(token) {
     const dot = token.indexOf('.');
@@ -302,7 +302,7 @@ export class App {
       const req = ctxOrReq.req ?? ctxOrReq;
       this._onSecurityEvent({ type, method: req.method, url: String(req.url).slice(0, 200), ip: ctxOrReq.ip, ...detail });
     } catch {
-      /* 로깅 실패가 요청을 깨뜨리면 안 됨 */
+      /* a logging failure must not break the request */
     }
   }
 
@@ -314,7 +314,7 @@ export class App {
   #clientIp(req) {
     if (this._trustProxy) {
       const xff = String(req.headers['x-forwarded-for'] ?? '').split(',').map((s) => s.trim()).filter(Boolean);
-      // 가장 오른쪽 값 = 신뢰하는 프록시가 직접 본 주소 (왼쪽은 클라이언트가 위조 가능)
+      // Rightmost value = address seen directly by the trusted proxy (values to the left can be forged by the client)
       if (xff.length) return xff[xff.length - 1];
     }
     return req.socket.remoteAddress ?? 'unknown';
@@ -335,21 +335,21 @@ export class App {
       this._event('csrf_rejected', ctx, { reason });
       throw new HttpError(403, 'CSRF check failed');
     };
-    // 1) Fetch Metadata: 브라우저가 보내주는 교차 사이트 여부
+    // 1) Fetch Metadata: cross-site signal sent by the browser
     const site = req.headers['sec-fetch-site'];
     if (site && site !== 'same-origin' && site !== 'none') fail('cross_site');
-    // 2) Origin 헤더가 있으면 반드시 같은 호스트여야 함
+    // 2) If an Origin header is present, it must be the same host
     const origin = req.headers.origin;
     if (origin !== undefined) {
       let host = null;
       try {
         host = new URL(origin).host.toLowerCase();
       } catch {
-        /* "null" 등 */
+        /* "null", etc. */
       }
       if (host !== String(req.headers.host).toLowerCase()) fail('origin_mismatch');
     }
-    // 3) 서명된 double-submit 토큰
+    // 3) Signed double-submit token
     const cookieToken = ctx.cookies.get('csrf');
     const sent = req.headers['x-csrf-token'] ?? (rawBody && typeof rawBody._csrf === 'string' ? rawBody._csrf : undefined);
     if (!cookieToken || !sent || !this._csrfValid(cookieToken) || !safeEqual(cookieToken, sent)) fail('token');
@@ -368,7 +368,7 @@ export class App {
     return { route: null, allowed: [...allowed] };
   }
 
-  // ── 요청 처리 ──
+  // ── Request handling ──
 
   async handle(req, res) {
     const requestId = randomUUID();
@@ -400,13 +400,13 @@ export class App {
 
       const ctx = new Context({
         app: this, req, res, requestId, nonce, ip,
-        cookieSecure: !this.dev || secure, // 운영에서는 항상 Secure 쿠키
+        cookieSecure: !this.dev || secure, // always Secure cookies in production
         rawQuery: target.query,
         rawParams: params,
       });
       const unsafeMethod = !SAFE_METHODS.has(req.method);
 
-      // 1. 본문 (크기 제한 + 안전한 파싱)
+      // 1. Body (size limit + safe parsing)
       let rawBody = {};
       if (unsafeMethod) {
         const buf = await readBody(req, route.options.bodyLimit ?? this._limits.body);
@@ -414,10 +414,10 @@ export class App {
       }
       ctx.unsafe.rawBody = rawBody;
 
-      // 2. CSRF (상태 변경 메서드는 기본 적용)
+      // 2. CSRF (applied by default to state-changing methods)
       if (unsafeMethod && route.options.csrf !== false) this.#checkCsrf(ctx, rawBody);
 
-      // 3. 인증/인가 (기본 비공개)
+      // 3. Authentication/authorization (private by default)
       if (!route.options.public) {
         const user = await this._authenticate(ctx);
         if (user === null || user === undefined || user === false) throw new HttpError(401, 'Authentication required');
@@ -428,7 +428,7 @@ export class App {
         }
       }
 
-      // 4. 입력 검증 (검증된 값만 ctx에 들어간다)
+      // 4. Input validation (only validated values go into ctx)
       if (route.schemas.params) {
         ctx.params = validate(route.schemas.params, params, { coerce: true });
       } else {
@@ -445,7 +445,7 @@ export class App {
         ctx.body = validate(route.schemas.body, body, { coerce: isForm });
       }
 
-      // 5. 핸들러
+      // 5. Handler
       const result = await route.handler(ctx);
       if (ctx.sent) return;
       if (result instanceof SafeHtml) ctx.html(result);
@@ -480,7 +480,7 @@ export class App {
       body = { error: err.expose ? err.message : http.STATUS_CODES[status] };
     } else {
       this.logger.error?.(`[lootless] unhandled error (request ${requestId})`, err);
-      // 운영 환경에서는 내부 정보(메시지/스택) 절대 노출 금지
+      // Never expose internal details (message/stack) in production
       body = { error: 'Internal Server Error', ...(this.dev ? { detail: String(err?.message ?? err) } : {}) };
     }
     if (res.headersSent) {
@@ -497,9 +497,9 @@ export class App {
     res.end(payload);
   }
 
-  // ── 서버 ──
+  // ── Server ──
 
-  /** 기본 바인딩은 127.0.0.1. 외부 공개는 host를 명시해야 한다. */
+  /** Binds to 127.0.0.1 by default. Exposing externally requires an explicit host. */
   listen(port = 3000, host = '127.0.0.1') {
     const server = http.createServer(
       { requestTimeout: 30_000, headersTimeout: 10_000, maxHeaderSize: 16 * 1024, keepAliveTimeout: 5_000 },

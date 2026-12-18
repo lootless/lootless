@@ -1,9 +1,9 @@
-// 샤드 프로세스: 여러 사용자의 셀(워커 isolate)을 담는 OS 프로세스.
-// 실행 조건 (cells.js 참고): --permission (+ --allow-worker, 코드 디렉터리 읽기만), env 없음, 힙 상한,
-// WebAssembly는 셀 봉인에서 비활성 (옵션으로 허용 가능).
+// Shard process: an OS process hosting cells (worker isolates) for multiple users.
+// Run conditions (see cells.js): --permission (+ --allow-worker, read-only code directories), no env, heap cap,
+// WebAssembly disabled by the cell seal (can be allowed via option).
 //
-// 신뢰 경계: 셀은 신뢰하지 않는다. 샤드는 셀보다 한 단계 안쪽이지만, 호스트도 샤드를 완전히 믿지 않는다
-// (호스트는 샤드가 주장하는 세션이 실제로 그 샤드에 배정된 세션인지 확인한다).
+// Trust boundary: cells are untrusted. The shard is one level further in than cells, but the host does not fully trust the shard either
+// (the host checks that a session the shard claims is actually assigned to that shard).
 import { Worker } from 'node:worker_threads';
 import { sanitizeLogText } from './util.js';
 
@@ -16,9 +16,9 @@ const cfg = JSON.parse(process.argv[3]);
 const CELL_RUNTIME = new URL('./cell-runtime.js', import.meta.url);
 const MB = 2 ** 20;
 
-/** session → cell (배정된 셀) */
+/** session → cell (assigned cell) */
 const cells = new Map();
-/** 미리 만들어 둔 미배정 셀: 봉인과 핸들러 로드까지 끝난 상태. 한 번 배정되면 다른 사용자에게 재사용하지 않는다. */
+/** Pre-warmed unassigned cells: already sealed with handlers loaded. Once assigned, never reused for another user. */
 const warm = [];
 let cellSeq = 0;
 
@@ -46,7 +46,7 @@ function createCell() {
   worker.stdout.on('data', (c) => log(cell, c));
   worker.stderr.on('data', (c) => log(cell, c));
   worker.on('message', (m) => onCellMessage(cell, m));
-  // 처리되지 않은 예외·OOM → 곧 'exit'. 사유는 진단용으로 남긴다 (공격자 통제 문자열이므로 정화·길이 제한)
+  // uncaught exception/OOM -> 'exit' follows. Keep the reason for diagnostics (attacker-controlled string, so sanitize and limit length)
   worker.on('error', (e) => send({ t: 'log', line: `[cell#${cell.id}] crashed: ${sanitizeLogText(String(e?.code ?? '') + ' ' + String(e?.message ?? e)).slice(0, 300)}` }));
   worker.on('exit', () => destroy(cell, 'exited'));
   return cell;
@@ -86,7 +86,7 @@ function onCellMessage(cell, m) {
     send({ t: 'res', id: m.id, ok: m.ok === true, value: m.value, status: m.status, error: m.error });
     if (cell.requests >= cfg.maxRequests && cell.pending.size === 0) destroy(cell, 'max_requests');
   } else if (m.t === 'call') {
-    // 세션은 셀이 주장하는 값이 아니라 샤드가 아는 배정 정보로 붙인다
+    // attach the session from the shard's own assignment info, not from a value the cell claims
     send({ t: 'call', id: m.id, session: cell.session, cap: m.cap, op: m.op, args: m.args });
   }
 }
@@ -121,8 +121,8 @@ process.on('message', (m) => {
   }
 });
 
-// 감시자: 힙 상한(resourceLimits)이 잡지 못하는 힙 바깥 메모리(Buffer/ArrayBuffer)를 셀별로 측정해 초과 셀만 종료.
-// 셀은 이 감시자를 끌 수 없다 (샤드 메인 스레드에서 실행).
+// Watchdog: measures per-cell off-heap memory (Buffer/ArrayBuffer) that the heap cap (resourceLimits) misses, and terminates only cells over the limit.
+// Cells cannot disable this watchdog (it runs on the shard main thread).
 const watchdog = setInterval(async () => {
   const now = Date.now();
   for (const cell of cells.values()) {
@@ -134,7 +134,7 @@ const watchdog = setInterval(async () => {
       const s = await cell.worker.getHeapStatistics();
       if (s.external_memory > cfg.externalMemoryMb * MB) destroy(cell, 'external_memory');
     } catch {
-      /* 이미 종료됨 */
+      /* already terminated */
     }
   }
 }, cfg.watchdogMs);

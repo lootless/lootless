@@ -1,6 +1,6 @@
-// Data broker: 샌드박스가 데이터에 닿는 유일한 통로.
-// 샌드박스는 SQL도, DB 접속 정보도 갖지 않는다. 미리 선언된 좁은 함수만 호출할 수 있고,
-// 범위(누구의 데이터인가)는 샌드박스가 주장하는 값이 아니라 서명된 capability의 sub로 정해진다.
+// Data broker: the only path through which a sandbox reaches data.
+// The sandbox has neither SQL nor DB credentials. It can only call narrow, pre-declared functions,
+// and scope (whose data) is set by the signed capability's sub, not by any value the sandbox claims.
 import { toSchema, validate } from '../validate.js';
 import { CapabilityError } from './capability.js';
 
@@ -28,7 +28,7 @@ export class Broker {
 
   /**
    * broker.define('notes.list', {}, (cap) => db.notes.filter((n) => n.owner === cap.sub))
-   * fn은 (cap, args)를 받는다. cap.sub가 이 호출의 사용자다.
+   * fn receives (cap, args). cap.sub is the user of this call.
    */
   define(name, options, fn) {
     if (!OP_NAME.test(name)) throw new Error(`[lootless] invalid broker op name: ${name}`);
@@ -43,8 +43,8 @@ export class Broker {
   }
 
   /**
-   * expectSid: 이 호출을 보낸 샌드박스에 배정된 세션. 토큰의 sid와 다르면 거부한다
-   * (다른 세션의 토큰을 어떤 경로로든 손에 넣어도 쓸 수 없게).
+   * expectSid: the session assigned to the sandbox that sent this call. Rejected if it differs from the token's sid
+   * (so a token from another session is useless even if obtained by any means).
    */
   async call(token, op, rawArgs, { expectSid } = {}) {
     const def = typeof op === 'string' ? this.#ops.get(op) : undefined;

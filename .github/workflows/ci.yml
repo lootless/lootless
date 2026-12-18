@@ -1,8 +1,8 @@
-# CI 하드닝 원칙 (공급망 조사 근거: tj-actions, Ultralytics, TanStack 사례)
-# - pull_request_target 금지: 외부 PR 코드가 시크릿·쓰기 토큰과 함께 실행되는 것을 막는다
-# - 모든 액션은 커밋 SHA로 고정 (태그는 옮겨질 수 있다)
-# - 토큰 권한은 읽기 전용, checkout 자격증명은 남기지 않는다
-# - 의존성 설치 단계 없음 (런타임 의존성 0개)
+# CI hardening principles (based on supply-chain research: the tj-actions, Ultralytics, and TanStack incidents)
+# - no pull_request_target: prevents external PR code from running with secrets and write tokens
+# - every action is pinned to a commit SHA (tags can be moved)
+# - token permissions are read-only, checkout credentials are not persisted
+# - no dependency install step (zero runtime dependencies)
 name: ci
 
 on:
@@ -25,10 +25,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # macOS: 검토된 셀 API 표면 스냅샷(node-v24-darwin.json)이 생기면 추가한다.
+        # macOS: add once a reviewed cell API surface snapshot (node-v24-darwin.json) exists.
         os: [ubuntu-latest, windows-latest]
-        # Node는 정확한 버전으로 고정한다. 셀 API 표면 감사(test/cells.test.js)가 버전마다 노출 API를 비교하므로
-        # 버전을 올릴 때: 여기 버전 변경 → 감사 실패 목록 검토 → 필요하면 seal.js 반영 → 스냅샷 갱신.
+        # Node is pinned to an exact version, because the cell API surface audit (test/cells.test.js) compares exposed APIs per version.
+        # To upgrade: change the version here → review the audit failure list → update seal.js if needed → refresh the snapshot.
         node: ['24.24.0']
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -39,8 +39,8 @@ jobs:
           node-version: ${{ matrix.node }}
       - run: npm test
 
-  # OS 계층 격리: 원격 샌드박스 호스트를 --network none + 메모리 상한 컨테이너에서 실행하고 공격 스위트를 돌린다.
-  # 일반 테스트에서 todo인 네트워크 차단·힙 바깥 메모리 제한을 여기서 실제로 검증한다.
+  # OS-layer isolation: runs the remote sandbox host in a --network none, memory-limited container and runs the attack suite.
+  # Network blocking and off-heap memory limits, which are todo in the regular tests, are actually verified here.
   os-isolation:
     runs-on: ubuntu-latest
     timeout-minutes: 20

@@ -1,5 +1,5 @@
-// 멀티 프로세스 엣지 처리량 측정. 실행: node bench/cluster.bench.js
-// 주 프로세스는 부하 생성기 역할만 한다. 워커 수(W)를 바꿔 가며 plain/isolated 처리량을 비교.
+// Multi-process edge throughput benchmark. Run: node bench/cluster.bench.js
+// The primary process only generates load. Compares plain/isolated throughput across worker counts (W).
 import cluster from 'node:cluster';
 import http from 'node:http';
 import { performance } from 'node:perf_hooks';
@@ -35,13 +35,13 @@ if (cluster.isPrimary) {
   for (const w of counts) {
     agent = new http.Agent({ keepAlive: true, maxSockets: 128 });
     await serveCluster(() => {}, { workers: w, logger: { warn() {}, error: console.error } });
-    await throughput('/plain', 5, 16); // 워밍업
+    await throughput('/plain', 5, 16); // warm-up
     await throughput('/iso', 50, 16);
     const plain = await throughput('/plain', 50);
     const iso5 = await throughput('/iso', 5);
     const iso50 = await throughput('/iso', 50);
-    rows.push({ 워커: w, 'plain req/s': plain, 'isolated (사용자 5) req/s': iso5, 'isolated (사용자 50) req/s': iso50, 'isolated/plain': `${Math.round((iso50 / plain) * 100)}%` });
-    // 재시작 핸들러를 먼저 떼고 종료 (샌드박스 자식은 IPC 끊김으로 스스로 종료)
+    rows.push({ workers: w, 'plain req/s': plain, 'isolated (5 users) req/s': iso5, 'isolated (50 users) req/s': iso50, 'isolated/plain': `${Math.round((iso50 / plain) * 100)}%` });
+    // detach the restart handler before exiting (sandbox children exit on their own when IPC disconnects)
     cluster.removeAllListeners('exit');
     cluster.removeAllListeners('message');
     agent.destroy();

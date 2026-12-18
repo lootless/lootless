@@ -16,7 +16,7 @@ export async function readBody(req, limit) {
   return Buffer.concat(chunks);
 }
 
-/** 쿼리/폼: 반복된 키는 배열로 모은다 (검증기에서 중복 파라미터로 거부됨) */
+/** Query/form: repeated keys are collected into an array (rejected as duplicate parameters by the validator) */
 export function paramsToObject(params, maxParams) {
   const out = {};
   let n = 0;
@@ -40,7 +40,7 @@ export function parseBody(buf, contentType, maxParams) {
   }
   if (type === 'application/json') {
     try {
-      // prototype pollution 방지: 위험한 키는 파싱 단계에서 제거
+      // Prevent prototype pollution: dangerous keys are dropped at parse time
       return JSON.parse(text, (k, v) => (DANGEROUS_KEYS.has(k) ? undefined : v));
     } catch {
       throw new HttpError(400, 'Malformed JSON');

@@ -1,5 +1,5 @@
-// 원격 샌드박스 호스트: 같은 공격 스위트를 원격 전송으로 두 등급에 돌리고, 호스트의 요청 검증을 시험한다.
-// (네트워크·메모리의 OS 계층 격리 자체는 컨테이너가 필요해서 test/os/ 에서 Docker로 검증한다.)
+// Remote sandbox host: runs the same attack suite against both tiers over the remote transport, and tests the host's request validation.
+// (OS-layer isolation of network and memory itself needs containers, so it is verified with Docker in test/os/.)
 import { describe, test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import net from 'node:net';
@@ -26,7 +26,7 @@ defineAttackSuite({
   offHeapBombContained: true,
 });
 
-/** 원격 호스트에 프레임 하나를 보내고 첫 응답 프레임을 받는다 */
+/** Send one frame to the remote host and receive the first response frame */
 function rawRequest(frame) {
   return new Promise((resolve, reject) => {
     const s = net.connect(SOCK);
@@ -46,32 +46,32 @@ function rawRequest(frame) {
   });
 }
 
-describe('원격 샌드박스 호스트: 요청 검증 (앱이 장악돼도 샌드박스 권한을 넓힐 수 없다)', () => {
-  test('appDir 밖의 모듈은 거부', async () => {
+describe('remote sandbox host: request validation (a compromised app cannot widen sandbox privileges)', () => {
+  test('modules outside appDir are rejected', async () => {
     const r = await rawRequest({ t: 'spawn', kind: 'sandbox', module: fileURLToPath(new URL('../src/index.js', import.meta.url)) });
     assert.equal(r.t, 'x');
     assert.match(r.error, /outside appDir/);
   });
 
-  test('경로 조작으로 appDir 탈출 불가', async () => {
+  test('cannot escape appDir via path traversal', async () => {
     const r = await rawRequest({ t: 'spawn', kind: 'sandbox', module: path.join(FIXTURES, '..', 'helpers.js') });
     assert.match(r.error, /outside appDir/);
   });
 
-  test('실행 플래그·환경변수 주입은 요청 형식 위반으로 거부', async () => {
+  test('injected exec flags/env vars are rejected as malformed requests', async () => {
     for (const extra of [{ execArgv: ['--allow-child-process'] }, { env: { SECRET: 'x' } }, { args: ['--inspect'] }]) {
       const r = await rawRequest({ t: 'spawn', kind: 'sandbox', module: fileURLToPath(HANDLERS), ...extra });
       assert.match(r.error, /bad spawn request/, JSON.stringify(extra));
     }
   });
 
-  test('알 수 없는 종류·샤드 설정 키는 거부', async () => {
+  test('unknown kinds and shard config keys are rejected', async () => {
     assert.match((await rawRequest({ t: 'spawn', kind: 'root-shell', module: fileURLToPath(HANDLERS) })).error, /bad spawn request/);
     const r = await rawRequest({ t: 'spawn', kind: 'shard', module: fileURLToPath(HANDLERS), config: { execArgv: ['--allow-child-process'] } });
     assert.match(r.error, /bad shard config/);
   });
 
-  test('첫 프레임이 spawn이 아니면 거부', async () => {
+  test('rejected if the first frame is not spawn', async () => {
     assert.match((await rawRequest({ t: 'm', d: { t: 'req' } })).error, /bad spawn request/);
   });
 });

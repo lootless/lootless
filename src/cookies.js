@@ -4,8 +4,8 @@ const NAME_RE = /^[A-Za-z0-9!#$%&'*+\-.^_`|~]{1,64}$/;
 const MAX_COOKIES = 100;
 
 /**
- * 기본값: HttpOnly, Secure, SameSite=Lax, Path=/, __Host- 접두사 (HTTPS일 때).
- * __Host- 접두사는 하위 도메인에서 쿠키를 덮어쓰는 공격(cookie tossing)을 막는다.
+ * Defaults: HttpOnly, Secure, SameSite=Lax, Path=/, __Host- prefix (over HTTPS).
+ * The __Host- prefix prevents subdomains from overwriting the cookie (cookie tossing).
  */
 export class Cookies {
   #req;
@@ -34,11 +34,11 @@ export class Cookies {
       const eq = part.indexOf('=');
       if (eq < 1) continue;
       const k = part.slice(0, eq).trim();
-      if (this.#parsed.has(k)) continue; // 첫 번째 값 우선
+      if (this.#parsed.has(k)) continue; // first value wins
       try {
         this.#parsed.set(k, decodeURIComponent(part.slice(eq + 1).trim()));
       } catch {
-        /* 잘못된 인코딩은 무시 */
+        /* ignore invalid encoding */
       }
     }
     return this.#parsed;
@@ -48,7 +48,7 @@ export class Cookies {
     return this.#all().get(this.#name(name));
   }
 
-  /** 서명된 쿠키를 읽는다. 위조/변조되었으면 undefined. */
+  /** Read a signed cookie. undefined if forged or tampered with. */
   getSigned(name) {
     const full = this.#name(name);
     const raw = this.#all().get(full);

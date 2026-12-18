@@ -1,5 +1,5 @@
-// SQL 인젝션 방지용 태그드 템플릿. 보간값은 항상 바인딩 파라미터가 된다.
-// sql(userString) 같은 일반 함수 호출은 막혀 있다.
+// Tagged template for preventing SQL injection. Interpolated values always become bound parameters.
+// Plain function calls such as sql(userString) are blocked.
 
 const IDENT = /^[A-Za-z_][A-Za-z0-9_]{0,62}(\.[A-Za-z_][A-Za-z0-9_]{0,62})?$/;
 
@@ -12,9 +12,9 @@ class Identifier {
 }
 
 /**
- * 바인딩 값은 스칼라만 허용한다. 객체·배열을 그대로 넘기면 일부 드라이버(mysqljs 등)가
- * `{a: 1}` → `a = 1` 처럼 SQL 구조로 펼쳐 구조 주입이 된다 (Django CVE-2025-64459와 같은 클래스).
- * 목록은 sql.in([...])을 명시적으로 사용한다.
+ * Only scalars are allowed as bound values. Passing objects/arrays directly lets some drivers (mysqljs, etc.)
+ * expand them into SQL structure, e.g. `{a: 1}` → `a = 1`, causing structure injection (same class as Django CVE-2025-64459).
+ * For lists, use sql.in([...]) explicitly.
  */
 function checkValue(v) {
   const t = typeof v;
@@ -27,21 +27,21 @@ function checkValue(v) {
     if (Number.isNaN(v.getTime())) throw new TypeError('sql: invalid Date cannot be bound');
     return v;
   }
-  if (v instanceof Uint8Array) return v; // Buffer 포함
+  if (v instanceof Uint8Array) return v; // includes Buffer
   if (v === undefined) throw new TypeError('sql: undefined cannot be bound (use null explicitly)');
   throw new TypeError(`sql: values of type ${Array.isArray(v) ? 'array' : t} cannot be bound; use sql.in() for lists`);
 }
 
 export class Sql {
   constructor(chunks, params) {
-    this.chunks = chunks; // 길이 = params.length + 1
+    this.chunks = chunks; // length = params.length + 1
     this.params = params;
   }
-  /** PostgreSQL 스타일 ($1, $2, ...) */
+  /** PostgreSQL style ($1, $2, ...) */
   get text() {
     return this.chunks.reduce((acc, chunk, i) => `${acc}$${i}${chunk}`);
   }
-  /** MySQL/SQLite 스타일 (?) */
+  /** MySQL/SQLite style (?) */
   get mysql() {
     return this.chunks.join('?');
   }
@@ -75,12 +75,12 @@ export function sql(strings, ...values) {
 }
 
 /**
- * 테이블/컬럼명. 사용자 입력에서 온다면 allowed 목록을 반드시 넘긴다:
+ * Table/column name. If it comes from user input, always pass the allowed list:
  * sql.ident(ctx.query.sort, ['created_at', 'title'])
  */
 sql.ident = (name, allowed) => new Identifier(name, allowed);
 
-/** IN (...) 목록 */
+/** IN (...) list */
 sql.in = (list) => {
   if (!Array.isArray(list) || list.length === 0) throw new TypeError('sql.in: expected a non-empty array');
   if (list.length > 1000) throw new TypeError('sql.in: too many items (max 1000)');

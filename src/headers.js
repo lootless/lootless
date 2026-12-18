@@ -1,4 +1,4 @@
-// 모든 응답에 붙는 보안 헤더. 끄려면 명시적으로 설정해야 한다.
+// Security headers added to every response. Disabling them requires explicit configuration.
 
 export function buildCsp(nonce, overrides, secure) {
   const directives = {

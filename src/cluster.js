@@ -1,12 +1,12 @@
-// 엣지(호스트)를 여러 프로세스로 실행한다. 격리 모드에서 호스트 프로세스 하나가 병목이 되기 때문.
+// Run the edge (host) as multiple processes, because a single host process becomes a bottleneck in isolation mode.
 //
 //   import { serveCluster } from 'lootless/cluster';
 //   serveCluster(async () => { const app = createApp(...); ...; return app.listen(3000); }, { workers: 4 });
 //
-// 보안 메모:
-// - 워커마다 capability 키와 샌드박스 풀을 따로 가진다. 키는 프로세스 밖으로 나가지 않는다.
-// - 한 사용자가 여러 워커에 걸쳐 샌드박스를 여러 개 가질 수 있지만, 각 샌드박스는 여전히 그 사용자 전용이다.
-// - 워커가 죽으면 다시 띄우되, 짧은 시간에 반복되면 중단한다 (크래시 루프 방지).
+// Security notes:
+// - Each worker has its own capability key and sandbox pool. Keys never leave the process.
+// - One user may have several sandboxes across workers, but each sandbox is still dedicated to that user.
+// - Restart a worker when it dies, but stop if it keeps dying within a short time (prevents crash loops).
 import cluster from 'node:cluster';
 import { availableParallelism } from 'node:os';
 import { positiveInt } from './ratelimit.js';

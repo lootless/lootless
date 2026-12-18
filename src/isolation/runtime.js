@@ -1,12 +1,12 @@
-// 샌드박스 프로세스 안에서 실행되는 런타임.
-// 이 프로세스는 다음 상태로 시작된다 (pool.js 참고):
-//   - Node 권한 모델: 파일 읽기는 허용된 코드 디렉터리만, 쓰기·프로세스 생성·워커·애드온 금지
-//   - 환경변수 비어 있음 (시크릿 없음)
-//   - 바깥과의 통로는 부모와의 IPC 채널 하나
-// 여기 있는 코드는 언젠가 공격자에게 장악된다고 가정한다. 그래서 이 파일은 신뢰 경계 "안쪽"이다.
+// Runtime that runs inside a sandbox process.
+// This process starts in the following state (see pool.js):
+//   - Node permission model: file reads only from allowed code directories; no writes, process spawning, workers, or addons
+//   - empty environment (no secrets)
+//   - the only channel to the outside is one IPC channel to the parent
+// Code here is assumed to be taken over by an attacker eventually. So this file is "inside" the trust boundary.
 
-// Windows에서는 env를 비워서 넘겨도 libuv가 PATH, USERNAME, USERPROFILE 등 "필수" 변수를
-// 부모에게서 복사해 넣는다. 핸들러 코드가 로드되기 전에 지운다 (기동에 필요한 SystemRoot류만 유지).
+// On Windows, even when env is passed empty, libuv copies "required" variables such as PATH, USERNAME, USERPROFILE
+// from the parent. Delete them before handler code loads (keep only SystemRoot-like ones needed to start).
 const KEEP_ENV = new Set(['SystemRoot', 'SYSTEMROOT', 'windir']);
 for (const k of Object.keys(process.env)) if (!KEEP_ENV.has(k)) delete process.env[k];
 
@@ -49,8 +49,8 @@ process.on('message', async (m) => {
   }
 });
 
-// 부모(호스트)가 죽으면 IPC가 끊긴다. 고아 샌드박스로 남지 않도록 즉시 종료.
-// (Windows는 부모를 죽여도 자식 프로세스가 함께 죽지 않는다.)
+// If the parent (host) dies, IPC disconnects. Exit immediately so no orphan sandbox remains.
+// (On Windows, killing the parent does not kill child processes.)
 process.on('disconnect', () => process.exit(0));
 
 process.send({ t: 'ready' });

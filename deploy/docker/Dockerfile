@@ -1,11 +1,11 @@
-# Lootless 런타임 이미지. 앱과 샌드박스 호스트가 같은 이미지를 쓰고, 역할은 command와 compose 설정으로 나눈다.
-# 베이스 이미지는 태그가 아니라 다이제스트로 고정한다 (태그는 옮겨질 수 있다).
+# Lootless runtime image. The app and the sandbox host share this image; roles are split by command and compose settings.
+# The base image is pinned by digest, not tag (tags can be moved).
 FROM node:24.24.0-bookworm-slim@sha256:115c0283a4266dd3efe6c0cd3841738842d8fd66fb8b4fd2eebbaee2ff7d27b8
 
 WORKDIR /app
-# 코드는 root 소유 → 실행 사용자(node)는 읽기만 가능. 웹셸 설치나 코드 변조를 막는다.
+# Code is owned by root → the runtime user (node) can only read it. Prevents web shell installation and code tampering.
 COPY --chown=root:root . /app
-# 샌드박스 호스트 소켓 디렉터리 (공유 볼륨이 이 소유권을 이어받는다)
+# Sandbox host socket directory (the shared volume inherits this ownership)
 RUN mkdir -p /run/lootless && chown node:node /run/lootless
 
 USER node

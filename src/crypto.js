@@ -1,6 +1,6 @@
 import { createHmac, hkdfSync, randomBytes, timingSafeEqual } from 'node:crypto';
 
-/** 마스터 시크릿에서 용도별 하위 키를 분리 (키 재사용 방지) */
+/** Derive per-purpose subkeys from the master secret (prevents key reuse) */
 export function deriveKey(secret, purpose) {
   return Buffer.from(hkdfSync('sha256', secret, Buffer.alloc(0), `lootless:${purpose}`, 32));
 }

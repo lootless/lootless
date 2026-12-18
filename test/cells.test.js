@@ -1,5 +1,5 @@
-// 셀 등급 격리: 공통 공격 스위트 + 셀 탈출 경로 + API 표면 감사 + 시작 시 안전 점검.
-// 셀 테스트는 샤드 1개로 돌린다: 공격자와 피해자가 같은 프로세스에 있는 가장 불리한 조건.
+// Cell tier isolation: shared attack suite + cell escape paths + API surface audit + startup safety checks.
+// Cell tests run with a single shard: the worst case, where attacker and victim share a process.
 import { describe, test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, readFileSync, mkdirSync, existsSync, copyFileSync, rmSync } from 'node:fs';
@@ -15,7 +15,7 @@ defineAttackSuite({
   offHeapBombContained: true,
 });
 
-describe('[cell] 셀 → 호스트 탈출 경로', () => {
+describe('[cell] cell → host escape paths', () => {
   let iso;
   let cells;
   const run = (code, user = 1) =>
@@ -28,7 +28,7 @@ describe('[cell] 셀 → 호스트 탈출 경로', () => {
   });
   after(() => iso.close());
 
-  test('프로세스 전역 API와 새 realm 생성이 모두 막힌다', async () => {
+  test('process-global APIs and new realm creation are all blocked', async () => {
     const r = await run(`
       const out = {};
       const t = async (k, f) => { try { out[k] = await f(); } catch (e) { out[k] = e.code ?? e.message; } };
@@ -58,9 +58,9 @@ describe('[cell] 셀 → 호스트 탈출 경로', () => {
     }
   });
 
-  // API 표면 검토에서 발견한 경로들 (2026-12-18). 피해자 셀의 상태가 그대로인지로 판정한다:
-  // 샤드가 죽었다 재시작돼도 새 셀이 응답하므로, 단순 응답 여부로는 DoS를 놓친다.
-  test('같은 샤드의 다른 사용자 셀을 죽이거나 우회할 수 없다 (피해자 상태 보존으로 판정)', async () => {
+  // Paths found in the API surface review (2026-12-18). Judged by whether the victim cell's state is intact:
+  // a new cell responds even if the shard dies and restarts, so checking for a response alone would miss DoS.
+  test("cannot kill or bypass another user's cell in the same shard (judged by victim state preservation)", async () => {
     await run(`globalThis.marker = 'victim-alive'; return 1`, 2);
     const vectors = {
       kill: `process.kill(process.pid, 'SIGTERM')`,
@@ -73,20 +73,20 @@ describe('[cell] 셀 → 호스트 탈출 경로', () => {
       exitOwnCell: `process.exit(1)`,
     };
     for (const [name, code] of Object.entries(vectors)) {
-      await run(code).catch(() => {}); // 공격 결과는 거부(throw) 또는 공격자 셀 종료
-      assert.equal(await run('return globalThis.marker', 2), 'victim-alive', `${name}: 피해자 셀이 영향을 받음`);
+      await run(code).catch(() => {}); // the attack ends in rejection (throw) or the attacker's cell terminating
+      assert.equal(await run('return globalThis.marker', 2), 'victim-alive', `${name}: victim cell was affected`);
     }
   });
 
-  test('셀이 process.exit()해도 샤드와 다른 사용자 셀은 살아 있다', async () => {
+  test("shard and other users' cells survive a cell calling process.exit()", async () => {
     await run('return 2', 2);
-    // reallyExit 봉인으로 셀은 스스로 종료하지 못하고 오류(500)를 받거나, 종료되면 503
+    // with reallyExit sealed, the cell cannot exit itself and gets an error (500), or 503 if it does exit
     await assert.rejects(run('process.exit(1)'), (e) => e.status === 503 || e.status === 500);
     assert.equal(await run('return 2', 2), 2);
     assert.equal(await run('return 1'), 1);
   });
 
-  test('wasm 옵션: 명시적으로 허용할 때만 WebAssembly 사용 가능', async () => {
+  test('wasm option: WebAssembly is available only when explicitly allowed', async () => {
     const iso2 = createIsolation();
     const withWasm = iso2.cells({ module: HANDLERS, shards: 1, wasm: true, log: () => {} });
     try {
@@ -96,11 +96,11 @@ describe('[cell] 셀 → 호스트 탈출 경로', () => {
     }
   });
 
-  // ── API 표면 감사 ──
-  // 봉인은 차단 목록이라, Node가 새 API를 추가하면 구멍이 된다. 그래서 셀 안에서 보이는 API 전체를
-  // "검토된 스냅샷"과 비교해 새 항목이 나타나면 실패시킨다. 새 항목을 검토한 뒤(필요하면 seal.js에 추가)
-  // `LOOTLESS_UPDATE_SURFACE=1 npm test`로 스냅샷을 갱신하고, 그 diff를 리뷰에서 확인한다.
-  test('API 표면 감사: 검토되지 않은 새 API가 셀에 노출되지 않았다', async () => {
+  // ── API surface audit ──
+  // The seal is a blocklist, so any new API Node adds becomes a hole. So the full set of APIs visible inside a cell
+  // is compared against a "reviewed snapshot", failing if new entries appear. After reviewing new entries (adding them to seal.js if needed),
+  // update the snapshot with `LOOTLESS_UPDATE_SURFACE=1 npm test` and check the diff in review.
+  test('API surface audit: no unreviewed new APIs are exposed to cells', async () => {
     const surface = await run(`
       const mod = process.getBuiltinModule('node:module');
       const keys = (o) => [...new Set([...Object.getOwnPropertyNames(o), ...Object.getOwnPropertyNames(Object.getPrototypeOf(o) ?? {})])].sort();
@@ -113,33 +113,33 @@ describe('[cell] 셀 → 호스트 탈출 경로', () => {
       return out;`);
     const major = process.versions.node.split('.')[0];
     const dir = fileURLToPath(new URL('./fixtures/cell-surface/', import.meta.url));
-    // 플랫폼마다 보이는 API가 다르다 (POSIX 전용 API·상수). CI는 Node 정확한 버전을 고정하고, 버전을 올릴 때 이 감사가 검토를 강제한다.
+    // Visible APIs differ per platform (POSIX-only APIs and constants). CI pins the exact Node version, and this audit forces a review on upgrade.
     const file = path.join(dir, `node-v${major}-${process.platform}.json`);
     if (process.env.LOOTLESS_UPDATE_SURFACE === '1') {
       mkdirSync(dir, { recursive: true });
       writeFileSync(file, `${JSON.stringify({ node: process.version, ...surface }, null, 2)}\n`);
       return;
     }
-    assert.ok(existsSync(file), `Node ${major}용 검토된 셀 API 스냅샷이 없습니다. 셀 표면을 검토한 뒤 LOOTLESS_UPDATE_SURFACE=1 npm test 로 생성하세요.`);
+    assert.ok(existsSync(file), `No reviewed cell API snapshot for Node ${major}. Review the cell surface, then generate it with LOOTLESS_UPDATE_SURFACE=1 npm test.`);
     const reviewed = JSON.parse(readFileSync(file, 'utf8'));
     const added = [];
     for (const k of surface.process) if (!reviewed.process.includes(k)) added.push(`process.${k}`);
     for (const k of surface.globals) if (!reviewed.globals.includes(k)) added.push(`globalThis.${k}`);
     for (const [m, ks] of Object.entries(surface.modules)) {
       const prev = reviewed.modules[m];
-      if (prev === undefined) added.push(`${m} (새 모듈)`);
+      if (prev === undefined) added.push(`${m} (new module)`);
       else if (Array.isArray(ks)) for (const k of ks) if (!Array.isArray(prev) || !prev.includes(k)) added.push(`${m}.${k}`);
     }
-    assert.deepEqual(added, [], `검토되지 않은 API가 셀에 노출됨: ${added.join(', ')}`);
+    assert.deepEqual(added, [], `unreviewed APIs exposed to cells: ${added.join(', ')}`);
   });
 });
 
-describe('시작 시 안전 점검: 샌드박스가 시크릿 파일을 읽을 수 있는 구성은 거부', () => {
+describe('startup safety check: configurations where the sandbox can read secret files are rejected', () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'lootless-app-'));
   copyFileSync(fileURLToPath(HANDLERS), path.join(dir, 'handlers.js'));
 
-  for (const [name, file] of [['.env', '.env'], ['개인키', 'server.key'], ['클라우드 자격증명', 'service-account-prod.json']]) {
-    test(`핸들러 디렉터리에 ${name}가 있으면 두 등급 모두 시작 거부`, () => {
+  for (const [name, file] of [['.env', '.env'], ['private key', 'server.key'], ['cloud credentials', 'service-account-prod.json']]) {
+    test(`both tiers refuse to start if the handler directory contains ${name}`, () => {
       const p = path.join(dir, file);
       writeFileSync(p, 'secret');
       const iso = createIsolation();
@@ -152,7 +152,7 @@ describe('시작 시 안전 점검: 샌드박스가 시크릿 파일을 읽을 �
     });
   }
 
-  test('.env.example 은 허용', async () => {
+  test('.env.example is allowed', async () => {
     writeFileSync(path.join(dir, '.env.example'), 'KEY=');
     const iso = createIsolation();
     const p = iso.pool({ module: path.join(dir, 'handlers.js'), size: 0 });

@@ -39,6 +39,3 @@ Lootless makes specific claims. Breaking any of them is in scope:
 
 Lootless is pre-1.0. Only the latest release receives security fixes.
 
----
-
-**한국어:** 보안 취약점은 공개 이슈로 올리지 말고, 이 저장소의 **Security → Advisories → Report a vulnerability**(GitHub 비공개 제보)로 알려 주세요. 범위와 대응 기준은 위와 같습니다.

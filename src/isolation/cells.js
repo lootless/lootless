@@ -1,11 +1,11 @@
-// 셀 등급 격리: 샤드 프로세스 N개 × 사용자별 셀(워커 isolate).
+// Cell tier isolation: N shard processes × per-user cells (worker isolates).
 //
-//   프로세스 등급(pool.js): 사용자당 OS 프로세스. 가장 강하지만 사용자당 약 38MB.
-//   셀 등급(이 파일):       사용자당 V8 isolate. 약 9MB, 생성 약 3ms, 왕복 약 0.05ms.
+//   Process tier (pool.js): one OS process per user. Strongest, but about 38MB per user.
+//   Cell tier (this file):  one V8 isolate per user. About 9MB, ~3ms to create, ~0.05ms round trip.
 //
-// 셀 탈출(V8 버그 등)이 일어나면 피해는 그 샤드 프로세스로 한정된다: 그 샤드에 지금 배정된 사용자들,
-// 그리고 그들의 수명 짧은 capability뿐. 샤드 수를 늘리면 피해 범위가 줄고, 샤드당 사용자 1명이면
-// 프로세스 등급과 같은 경계가 된다.
+// If a cell escape (V8 bug, etc.) happens, the damage is confined to that shard process: the users currently assigned to that shard,
+// and their short-lived capabilities only. More shards shrink the blast radius; with 1 user per shard
+// the boundary equals the process tier.
 import { fork } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import path from 'node:path';
@@ -22,7 +22,7 @@ const KEYS = new Set([
   'idleMs', 'maxRequests', 'timeoutMs', 'maxMessageBytes', 'logBytes', 'log', 'wasm', 'watchdogMs', 'warmCells', 'remote',
 ]);
 
-/** djb2: 세션 → 샤드 배정 (사용자는 세션 값을 고를 수 없다: 세션 = 인증된 사용자 id) */
+/** djb2: session -> shard assignment (users cannot choose the session value: session = authenticated user id) */
 function hash(s) {
   let h = 5381;
   for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) >>> 0;
@@ -87,7 +87,7 @@ export class CellPool {
       cellMemoryMb: o.cellMemoryMb, externalMemoryMb: o.externalMemoryMb, maxCells: o.maxCellsPerShard,
       idleMs: o.idleMs, maxRequests: o.maxRequests, logBytes: o.logBytes, watchdogMs: o.watchdogMs, wasm: o.wasm, warmCells: o.warmCells,
     };
-    // 원격 모드: 실행 플래그는 샌드박스 호스트가 자기 설정으로 만든다
+    // remote mode: execution flags are built by the sandbox host from its own config
     const child = this.#launch ? this.#launch('shard', o.modulePath, shardConfig) : fork(SHARD_RUNTIME, [pathToFileURL(o.modulePath).href, JSON.stringify(shardConfig)], {
       env: minimalEnv(),
       execArgv: [
@@ -97,7 +97,7 @@ export class CellPool {
         `--allow-fs-read=${ISOLATION_DIR}`,
         `--max-old-space-size=${o.shardMemoryMb}`,
         '--disable-warning=SecurityWarning',
-        '--disable-warning=ExperimentalWarning', // node:wasi 봉인 시 경고(PID 포함) 방지
+        '--disable-warning=ExperimentalWarning', // suppress the warning (which includes the PID) when sealing node:wasi
       ],
       serialization: 'json',
       stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
@@ -126,7 +126,7 @@ export class CellPool {
     return shard;
   }
 
-  /** 샤드 단위 로그 한도 (분당 logBytes × 8). 셀별 한도를 우회하는 경로가 생겨도 호스트 로그를 지킨다. */
+  /** Per-shard log limit (logBytes × 8 per minute). Protects host logs even if a path around the per-cell limit appears. */
   #allowLog(shard, bytes) {
     const now = Date.now();
     if (now - shard.logWindow >= 60_000) {
@@ -160,7 +160,7 @@ export class CellPool {
     shard.sessions.add(session);
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
-        // 무한 루프: 그 셀만 종료 (worker.terminate는 실행 중인 JS도 중단시킨다)
+        // infinite loop: terminate only that cell (worker.terminate also stops running JS)
         shard.pending.delete(id);
         this.#onEvent({ type: 'cell_timeout', session });
         this.#send(shard, { t: 'kill', session, reason: 'timeout' });
@@ -195,7 +195,7 @@ export class CellPool {
       if (m.ok === true) p.resolve(m.value ?? null);
       else p.reject(new HttpError(m.status ?? 500, m.status && m.status < 500 ? 'Request failed' : undefined));
     } else if (m.t === 'call') {
-      // 샤드도 완전히 믿지 않는다: 주장한 세션이 실제로 이 샤드에 배정된 세션이어야 하고, cap.sid와 같아야 한다.
+      // The shard is not fully trusted either: the claimed session must actually be assigned to this shard and must equal cap.sid.
       let reply;
       try {
         if (typeof m.session !== 'string' || !shard.sessions.has(m.session)) throw Object.assign(new Error('session'), { status: 403, reason: 'session_not_on_shard' });
@@ -211,7 +211,7 @@ export class CellPool {
       shard.sessions.delete(m.session);
       if (m.reason === 'external_memory') this.#onEvent({ type: 'cell_memory_exceeded', session: m.session });
     } else if (m.t === 'log' && typeof m.line === 'string') {
-      // 샤드가 이미 정화·제한했지만, 샤드가 장악된 경우를 대비해 한 번 더 (정화 + 샤드 단위 분당 한도)
+      // the shard already sanitized and limited this, but do it again in case the shard is compromised (sanitize + per-shard per-minute limit)
       if (this.#allowLog(shard, m.line.length)) this.#o.log(sanitizeLogText(m.line.slice(0, 2000)));
     }
   }

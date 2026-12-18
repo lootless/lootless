@@ -1,14 +1,14 @@
-// 원격 샌드박스 호스트: 샌드박스(프로세스 등급)와 샤드(셀 등급)를 앱과 다른 컨테이너에서 실행한다.
+// Remote sandbox host: runs sandboxes (process tier) and shards (cell tier) in a container separate from the app.
 //
-//   [앱 컨테이너: 네트워크 O]  ──Unix 소켓(공유 볼륨)──  [샌드박스 호스트 컨테이너: --network none, 메모리 상한]
+//   [app container: network on]  ──Unix socket (shared volume)──  [sandbox host container: --network none, memory cap]
 //
-// 왜: Node 권한 모델에는 네트워크 제한이 없고, 힙 바깥 메모리(Buffer)도 제한하지 못한다.
-// 샌드박스를 네트워크가 없는 별도 컨테이너에서 띄우면 외부 인터넷과 내부 서비스(localhost DB 등) 모두에 닿지 못하고,
-// 컨테이너 메모리 상한 + OOM 점수 조정으로 메모리 폭탄을 그 샌드박스에 가둔다.
-// seccomp를 완화해 사용자 네임스페이스를 여는 방식은 커널 공격 표면을 공격자에게 주므로 쓰지 않는다.
+// Why: the Node permission model has no network restriction and cannot limit off-heap memory (Buffer).
+// Running sandboxes in a separate container with no network keeps them from reaching both the internet and internal services (localhost DB, etc.),
+// and the container memory cap + OOM score adjustment confine a memory bomb to that sandbox.
+// Relaxing seccomp to enable user namespaces is not used, since it hands the kernel attack surface to the attacker.
 //
-// 신뢰 방향: 앱(호스트 쪽 브로커·키 보유)이 샌드박스 호스트에 "무엇을 띄울지"만 요청한다.
-// 샌드박스 호스트는 실행 플래그(권한·읽기 허용 경로)를 요청에서 받지 않고 자기 설정으로 만든다.
+// Trust direction: the app (which holds the host-side broker and keys) only asks the sandbox host "what to launch".
+// The sandbox host does not take execution flags (permissions, allowed read paths) from the request; it builds them from its own config.
 import net from 'node:net';
 import { fork } from 'node:child_process';
 import { EventEmitter } from 'node:events';
@@ -27,7 +27,7 @@ const RUNTIMES = {
   shard: fileURLToPath(new URL('./shard-runtime.js', import.meta.url)),
 };
 
-// ───────── 프레이밍: 4바이트 길이 + JSON ─────────
+// ───────── Framing: 4-byte length + JSON ─────────
 
 function writeFrame(socket, obj) {
   if (socket.destroyed) return false;
@@ -62,19 +62,19 @@ function onFrames(socket, handler) {
   });
 }
 
-// ───────── 샌드박스 호스트 (네트워크 없는 컨테이너에서 실행) ─────────
+// ───────── Sandbox host (runs in a container with no network) ─────────
 
 const SPAWN_KEYS = new Set(['t', 'kind', 'module', 'config']);
 const SHARD_CONFIG_KEYS = new Set(['cellMemoryMb', 'externalMemoryMb', 'maxCells', 'idleMs', 'maxRequests', 'logBytes', 'watchdogMs', 'wasm', 'warmCells']);
 
 /**
  * @param {object} o
- * @param {string} o.socketPath   Unix 소켓 경로 (Windows는 \\.\pipe\name)
- * @param {string} o.appDir       핸들러 모듈이 있어야 하는 디렉터리 (이 밖의 모듈은 거부)
- * @param {string[]} [o.allowRead] 샌드박스가 추가로 읽을 수 있는 디렉터리
- * @param {number} [o.memoryLimitMb] 프로세스 등급 샌드박스의 V8 힙 상한
- * @param {number} [o.shardMemoryMb] 샤드 메인 스레드 힙 상한
- * @param {number} [o.maxChildren] 동시에 띄울 수 있는 샌드박스·샤드 수 상한
+ * @param {string} o.socketPath   Unix socket path (on Windows, \\.\pipe\name)
+ * @param {string} o.appDir       directory handler modules must live in (modules outside it are rejected)
+ * @param {string[]} [o.allowRead] additional directories the sandbox may read
+ * @param {number} [o.memoryLimitMb] V8 heap cap for process tier sandboxes
+ * @param {number} [o.shardMemoryMb] heap cap for the shard main thread
+ * @param {number} [o.maxChildren] cap on the number of sandboxes/shards running at once
  */
 export function startSandboxHost({ socketPath, appDir, allowRead = [], memoryLimitMb = 64, shardMemoryMb = 256, maxChildren = 512, logger = console }) {
   const root = realpathSync(path.resolve(appDir));
@@ -93,7 +93,7 @@ export function startSandboxHost({ socketPath, appDir, allowRead = [], memoryLim
     };
     onFrames(socket, (msg) => {
       if (!child) {
-        // 첫 프레임은 반드시 spawn 요청
+        // the first frame must be a spawn request
         if (msg?.t !== 'spawn' || Object.keys(msg).some((k) => !SPAWN_KEYS.has(k)) || !Object.hasOwn(RUNTIMES, msg.kind)) return fail('bad spawn request');
         let modulePath;
         try {
@@ -104,7 +104,7 @@ export function startSandboxHost({ socketPath, appDir, allowRead = [], memoryLim
         if (!modulePath.startsWith(root + path.sep)) return fail('module outside appDir');
         if (children >= maxChildren) return fail('too many sandboxes');
 
-        // 실행 플래그는 요청이 아니라 이 호스트의 설정으로 만든다
+        // execution flags come from this host's config, not from the request
         const reads = [SRC_DIR, path.dirname(modulePath), ...extra];
         const execArgv = ['--permission', ...reads.map((p) => `--allow-fs-read=${p}`)];
         const args = [pathToFileURL(modulePath).href];
@@ -119,12 +119,12 @@ export function startSandboxHost({ socketPath, appDir, allowRead = [], memoryLim
         }
         child = fork(RUNTIMES[msg.kind], args, { env: minimalEnv(), execArgv, serialization: 'json', stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
         children++;
-        // 컨테이너 메모리가 부족하면 커널 OOM killer가 호스트 데몬보다 샌드박스를 먼저 죽이게 한다 (Linux)
+        // if container memory runs low, make the kernel OOM killer kill the sandbox before the host daemon (Linux)
         if (process.platform === 'linux' && child.pid) {
           try {
             writeFileSync(`/proc/${child.pid}/oom_score_adj`, '1000');
           } catch {
-            /* 권한 없음 → 무시 */
+            /* no permission -> ignore */
           }
         }
         child.on('message', (d) => writeFrame(socket, { t: 'm', d }));
@@ -149,14 +149,14 @@ export function startSandboxHost({ socketPath, appDir, allowRead = [], memoryLim
     if (process.platform !== 'win32') rmSync(socketPath, { force: true });
     server.once('error', reject);
     server.listen(socketPath, () => {
-      if (process.platform !== 'win32') chmodSync(socketPath, 0o600); // 같은 사용자만 연결
+      if (process.platform !== 'win32') chmodSync(socketPath, 0o600); // same user only may connect
       logger.info?.(`[lootless] sandbox host listening on ${socketPath}`);
       resolve(server);
     });
   });
 }
 
-// ───────── 앱 쪽: 원격 fork (ChildProcess와 같은 모양) ─────────
+// ───────── App side: remote fork (same shape as ChildProcess) ─────────
 
 class RemoteChild extends EventEmitter {
   #socket;
@@ -205,7 +205,7 @@ class RemoteChild extends EventEmitter {
   }
 }
 
-/** 풀이 쓰는 실행기: kind는 'sandbox'(프로세스 등급) 또는 'shard'(셀 등급) */
+/** Launcher used by the pool: kind is 'sandbox' (process tier) or 'shard' (cell tier) */
 export function remoteLauncher(socketPath) {
   return (kind, modulePath, config) => new RemoteChild(socketPath, { kind, module: modulePath, config });
 }

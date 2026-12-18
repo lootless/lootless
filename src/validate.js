@@ -1,8 +1,8 @@
-// 최소한의 스키마 검증기. 원칙:
-//  - 정의되지 않은 필드는 기본적으로 거부 (mass assignment 방지)
-//  - 문자열은 기본 최대 길이 1000 (무제한 입력 금지)
-//  - 같은 쿼리 파라미터 중복은 거부 (HTTP parameter pollution 방지)
-//  - 에러 메시지에 입력값을 절대 되돌려주지 않음
+// Minimal schema validator. Principles:
+//  - Undefined fields are rejected by default (prevents mass assignment)
+//  - Strings have a default max length of 1000 (no unbounded input)
+//  - Duplicate query parameters are rejected (prevents HTTP parameter pollution)
+//  - Error messages never echo input values
 
 export class ValidationError extends Error {
   constructor(issues) {
@@ -154,7 +154,7 @@ export const s = {
   uuid: () => string({ max: 36, pattern: UUID }),
 };
 
-/** Schema 또는 { key: Schema } 형태의 단축 표기를 모두 받는다. */
+/** Accepts either a Schema or the shorthand { key: Schema }. */
 export function toSchema(x) {
   if (x instanceof Schema) return x;
   if (x && typeof x === 'object') return object(x);
