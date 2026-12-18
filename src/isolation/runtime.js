@@ -49,4 +49,8 @@ process.on('message', async (m) => {
   }
 });
 
+// 부모(호스트)가 죽으면 IPC가 끊긴다. 고아 샌드박스로 남지 않도록 즉시 종료.
+// (Windows는 부모를 죽여도 자식 프로세스가 함께 죽지 않는다.)
+process.on('disconnect', () => process.exit(0));
+
 process.send({ t: 'ready' });

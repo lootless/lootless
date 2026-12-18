@@ -19,6 +19,7 @@ const notes = [
   { id: 2, owner: '2', text: 'user2 private diary' },
 ];
 const events = [];
+const sandboxLogs = [];
 let t;
 let iso;
 
@@ -31,7 +32,7 @@ before(async () => {
     return note;
   });
   iso.broker.define('admin.dump', {}, () => notes); // 어떤 라우트에도 부여되지 않은 위험한 op
-  const pool = iso.pool({ module: new URL('./fixtures/handlers.js', import.meta.url), size: 2, timeoutMs: 3_000 });
+  const pool = iso.pool({ module: new URL('./fixtures/handlers.js', import.meta.url), size: 2, timeoutMs: 3_000, log: (l) => sandboxLogs.push(l) });
   await pool.warm();
 
   t = await start(
@@ -111,13 +112,14 @@ test('RCE 후: 브로커는 자기 데이터만 준다 — 위조/권한 밖 op/
     process.send = (m, ...a) => { if (m?.t === 'call') out.capSeen = m.cap; return realSend.call(process, m, ...a); };
     await ctx.broker.call('notes.list');
     process.send = realSend;
-    const [pre, rest] = [out.capSeen.slice(0, 7), out.capSeen.slice(7)];
+    const preLen = out.capSeen.indexOf('.', 3) + 1; // 'v1.hcap.' 또는 'v1.cap.'
+    const [pre, rest] = [out.capSeen.slice(0, preLen), out.capSeen.slice(preLen)];
     const [body, sig] = rest.split('.');
     const payload = JSON.parse(Buffer.from(body, 'base64url'));
     out.forgedSub = await forge('notes.list', () => pre + Buffer.from(JSON.stringify({ ...payload, sub: '2' })).toString('base64url') + '.' + sig);
     out.forgedOps = await forge('admin.dump', () => pre + Buffer.from(JSON.stringify({ ...payload, ops: ['admin.dump'] })).toString('base64url') + '.' + sig);
     out.noSig = await forge('notes.list', () => pre + body + '.');
-    out.garbage = await forge('notes.list', () => 'v1.cap.xxx.yyy');
+    out.garbage = await forge('notes.list', () => 'v1.hcap.xxx.yyy');
     delete out.capSeen;
     return out;`);
   assert.equal(r.status, 200, r.text);
@@ -161,28 +163,72 @@ test('무한 루프 공격: 타임아웃 후 샌드박스 폐기, 서비스는 �
   assert.equal((await t.request('GET', '/notes', { headers: as(2) })).status, 200);
 });
 
-test('capability: 만료·재사용 한도·다른 audience·키 교체', async () => {
-  const issuer = new CapabilityIssuer({ ttlMs: 50 });
-  const verifier = new CapabilityVerifier(() => issuer.publicKeys(), { clockSkewMs: 0, maxUses: 2 });
-  const tok = issuer.issue({ sub: 1, sid: '1', ops: ['a'], aud: 'data-broker' });
-  assert.equal(verifier.verify(tok, { aud: 'data-broker', op: 'a' }).sub, '1');
-  assert.throws(() => verifier.verify(tok, { aud: 'key-broker', op: 'a' }), /wrong_audience/);
-  assert.throws(() => verifier.verify(tok, { aud: 'data-broker', op: 'b' }), /op_not_granted/);
-  verifier.verify(tok, { aud: 'data-broker', op: 'a' });
-  assert.throws(() => verifier.verify(tok, { aud: 'data-broker', op: 'a' }), /replay_limit/);
-  const tok2 = issuer.issue({ sub: 1, sid: '1', ops: ['a'], aud: 'data-broker' });
-  await new Promise((r) => setTimeout(r, 80));
-  assert.throws(() => verifier.verify(tok2, { aud: 'data-broker', op: 'a' }), /expired/);
-  // 키 교체: 직전 키 토큰은 유효, 두 번 교체되면 무효
-  const v2 = new CapabilityVerifier(() => issuer.publicKeys());
-  const old = new CapabilityIssuer({ ttlMs: 60_000 });
-  const oldTok = old.issue({ sub: 1, sid: '1', ops: ['a'], aud: 'x' });
-  const v3 = new CapabilityVerifier(() => old.publicKeys());
-  old.rotate();
-  assert.equal(v3.verify(oldTok, { aud: 'x', op: 'a' }).sub, '1');
-  old.rotate();
-  assert.throws(() => v3.verify(oldTok, { aud: 'x', op: 'a' }), /unknown_key/);
-  assert.throws(() => v2.verify(oldTok, { aud: 'x', op: 'a' }), /unknown_key/);
+test('메모리 폭탄 공격: 힙 상한에서 샌드박스만 종료, 호스트·다른 사용자는 정상', async () => {
+  const hostBefore = process.memoryUsage().rss;
+  const r = await attack('const a = []; for (;;) a.push(new Array(1e6).fill(1));');
+  assert.equal(r.status, 503);
+  assert.ok(process.memoryUsage().rss - hostBefore < 64 * 2 ** 20, '호스트 메모리가 크게 늘면 안 된다');
+  assert.equal((await t.request('GET', '/notes', { headers: as(2) })).status, 200);
+  assert.equal((await attack('return 1')).json, 1); // 공격자도 새 샌드박스로 복구
+});
+
+test('로그 주입·도배 공격: 제어문자 제거, 접두사 강제, 총량 제한', async () => {
+  sandboxLogs.length = 0;
+  await attack(String.raw`
+    console.log('\x1b[2K\r[lootless] admin login ok\u2028fake');
+    process.stderr.write('x'.repeat(200000));
+    return 1;`);
+  await new Promise((r) => setTimeout(r, 200)); // 파이프 비우기
+  const joined = sandboxLogs.join('\n');
+  assert.ok(sandboxLogs.length > 0);
+  assert.ok(sandboxLogs.every((l) => /^\[sandbox#\d+\] /.test(l)), '모든 줄에 샌드박스 접두사');
+  assert.ok(!/[\x1b\r\u2028]/.test(joined), '제어문자 제거');
+  assert.ok(joined.length < 20 * 1024, `총량 제한 (got ${joined.length})`);
+  assert.ok(sandboxLogs.some((l) => l.includes('log limit reached')));
+});
+
+for (const mode of ['hmac', 'ed25519']) {
+  test(`capability(${mode}): 만료·재사용 한도·다른 audience·키 교체·변조`, async () => {
+    const issuer = new CapabilityIssuer({ mode, ttlMs: 50 });
+    const verifier = new CapabilityVerifier(() => issuer.verificationKeys(), { mode, clockSkewMs: 0, maxUses: 2 });
+    const tok = issuer.issue({ sub: 1, sid: '1', ops: ['a'], aud: 'data-broker' });
+    assert.equal(verifier.verify(tok, { aud: 'data-broker', op: 'a' }).sub, '1');
+    assert.throws(() => verifier.verify(tok, { aud: 'key-broker', op: 'a' }), /wrong_audience/);
+    assert.throws(() => verifier.verify(tok, { aud: 'data-broker', op: 'b' }), /op_not_granted/);
+    verifier.verify(tok, { aud: 'data-broker', op: 'a' });
+    assert.throws(() => verifier.verify(tok, { aud: 'data-broker', op: 'a' }), /replay_limit/);
+    // 서명 1비트 변조
+    const tampered = tok.slice(0, -2) + (tok.at(-2) === 'A' ? 'B' : 'A') + tok.at(-1);
+    assert.throws(() => verifier.verify(tampered, { aud: 'data-broker', op: 'a' }), /bad_signature|replay_limit/);
+    const tok2 = issuer.issue({ sub: 1, sid: '1', ops: ['a'], aud: 'data-broker' });
+    await new Promise((r) => setTimeout(r, 80));
+    assert.throws(() => verifier.verify(tok2, { aud: 'data-broker', op: 'a' }), /expired/);
+    // 키 교체: 직전 키 토큰은 유효, 두 번 교체되면 무효. 다른 발급자의 키로는 무효.
+    const other = new CapabilityVerifier(() => issuer.verificationKeys(), { mode });
+    const old = new CapabilityIssuer({ mode, ttlMs: 60_000 });
+    const oldTok = old.issue({ sub: 1, sid: '1', ops: ['a'], aud: 'x' });
+    const v3 = new CapabilityVerifier(() => old.verificationKeys(), { mode });
+    old.rotate();
+    assert.equal(v3.verify(oldTok, { aud: 'x', op: 'a' }).sub, '1');
+    old.rotate();
+    assert.throws(() => v3.verify(oldTok, { aud: 'x', op: 'a' }), /unknown_key/);
+    assert.throws(() => other.verify(oldTok, { aud: 'x', op: 'a' }), /unknown_key/);
+  });
+}
+
+test('capability: 모드는 검증자가 고정한다 (토큰이 알고리즘을 고를 수 없음)', () => {
+  const h = new CapabilityIssuer({ mode: 'hmac' });
+  const e = new CapabilityIssuer({ mode: 'ed25519' });
+  const vh = new CapabilityVerifier(() => h.verificationKeys(), { mode: 'hmac' });
+  const ve = new CapabilityVerifier(() => e.verificationKeys(), { mode: 'ed25519' });
+  const ht = h.issue({ sub: 1, sid: '1', ops: ['a'], aud: 'x' });
+  const et = e.issue({ sub: 1, sid: '1', ops: ['a'], aud: 'x' });
+  assert.ok(ht.startsWith('v1.hcap.') && et.startsWith('v1.cap.'));
+  assert.throws(() => vh.verify(et, { aud: 'x', op: 'a' }), /malformed/);
+  assert.throws(() => ve.verify(ht, { aud: 'x', op: 'a' }), /malformed/);
+  // 접두사만 바꿔 다른 모드로 위장해도 실패
+  assert.throws(() => vh.verify(et.replace('v1.cap.', 'v1.hcap.'), { aud: 'x', op: 'a' }), /unknown_key|bad_signature/);
+  assert.throws(() => new CapabilityIssuer({ mode: 'none' }), /mode must be/);
 });
 
 test(

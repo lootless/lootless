@@ -11,8 +11,10 @@ import { SandboxPool } from './pool.js';
  *   app.get('/notes', { isolate: { pool, handler: 'list', ops: ['notes.list'] } });
  */
 export function createIsolation({ capability = {}, onEvent = () => {} } = {}) {
-  const issuer = new CapabilityIssuer(capability);
-  const verifier = new CapabilityVerifier(() => issuer.publicKeys(), capability.verify);
+  // 브로커가 이 프로세스(신뢰 영역) 안에 있으므로 기본은 HMAC. 브로커를 분리 배포하면 'ed25519'.
+  const { mode = 'hmac', ttlMs, rotateMs, clockSkewMs, maxUses } = capability;
+  const issuer = new CapabilityIssuer({ mode, ttlMs, rotateMs });
+  const verifier = new CapabilityVerifier(() => issuer.verificationKeys(), { mode, clockSkewMs, maxUses });
   const broker = new Broker({ verifier, onEvent });
   const pools = new Set();
   return {

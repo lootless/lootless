@@ -48,9 +48,9 @@ async function throughput(port, path, n, concurrency, userOf) {
 }
 
 // ── 1. capability 마이크로벤치 ──
-{
-  const issuer = new CapabilityIssuer();
-  const verifier = new CapabilityVerifier(() => issuer.publicKeys(), { maxUses: 10 });
+for (const mode of ['hmac', 'ed25519']) {
+  const issuer = new CapabilityIssuer({ mode });
+  const verifier = new CapabilityVerifier(() => issuer.verificationKeys(), { mode, maxUses: 10 });
   const M = 5000;
   let t0 = performance.now();
   const toks = [];
@@ -59,7 +59,7 @@ async function throughput(port, path, n, concurrency, userOf) {
   t0 = performance.now();
   for (const tk of toks) verifier.verify(tk, { aud: 'data-broker', op: 'a' });
   const verifyUs = ((performance.now() - t0) / M) * 1000;
-  console.log(`capability: issue ${issueUs.toFixed(1)}µs, verify ${verifyUs.toFixed(1)}µs (Ed25519)`);
+  console.log(`capability(${mode}): issue ${issueUs.toFixed(1)}µs, verify ${verifyUs.toFixed(1)}µs`);
 }
 
 // ── 2. HTTP 경로 ──

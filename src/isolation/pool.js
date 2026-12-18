@@ -10,7 +10,8 @@ import { positiveInt } from '../ratelimit.js';
 
 const RUNTIME = fileURLToPath(new URL('./runtime.js', import.meta.url));
 const SRC_DIR = fileURLToPath(new URL('..', import.meta.url));
-const POOL_KEYS = new Set(['module', 'allowRead', 'size', 'maxRequests', 'idleMs', 'timeoutMs', 'maxMessageBytes', 'env']);
+const POOL_KEYS = new Set(['module', 'allowRead', 'size', 'maxRequests', 'idleMs', 'timeoutMs', 'maxMessageBytes', 'env', 'memoryLimitMb', 'logBytes', 'log']);
+let sandboxSeq = 0;
 
 /** Windows에서 node.exe 기동에 필요한 최소 변수만. 시크릿이 될 수 있는 값은 넣지 않는다. */
 function minimalEnv() {
@@ -44,7 +45,13 @@ export class SandboxPool {
       timeoutMs: positiveInt('pool.timeoutMs', options.timeoutMs ?? 5_000),
       maxMessageBytes: positiveInt('pool.maxMessageBytes', options.maxMessageBytes ?? 256 * 1024),
       env: { ...minimalEnv(), ...(options.env ?? {}) },
+      // 장악된 샌드박스가 메모리를 무한정 할당해 호스트를 OOM으로 쓰러뜨리지 못하게 힙 상한을 둔다.
+      memoryLimitMb: positiveInt('pool.memoryLimitMb', options.memoryLimitMb ?? 64),
+      // 샌드박스 출력은 공격자가 통제할 수 있다: 샌드박스당 총량 상한 + 제어문자 제거 + 접두사 (로그 주입·도배 방지)
+      logBytes: positiveInt('pool.logBytes', options.logBytes ?? 16 * 1024),
+      log: options.log ?? ((line) => process.stderr.write(`${line}\n`)),
     };
+    if (typeof this.#opts.log !== 'function') throw new TypeError('[lootless] pool.log must be a function');
     if (!Number.isSafeInteger(this.#opts.size) || this.#opts.size < 0) throw new TypeError('[lootless] pool.size must be a non-negative integer');
     this.#issue = issue;
     this.#broker = broker;
@@ -64,14 +71,19 @@ export class SandboxPool {
   }
 
   #spawn() {
-    const execArgv = ['--permission', ...this.#opts.allowRead.map((p) => `--allow-fs-read=${p}`)];
+    const execArgv = [
+      '--permission',
+      ...this.#opts.allowRead.map((p) => `--allow-fs-read=${p}`),
+      `--max-old-space-size=${this.#opts.memoryLimitMb}`,
+    ];
     const child = fork(RUNTIME, [pathToFileURL(this.#opts.modulePath).href], {
       env: this.#opts.env,
       execArgv,
       serialization: 'json',
-      stdio: ['ignore', 'inherit', 'inherit', 'ipc'],
+      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
     });
-    const sb = { child, session: null, requests: 0, lastUsed: Date.now(), pending: new Map(), dead: false };
+    const sb = { id: ++sandboxSeq, child, session: null, requests: 0, lastUsed: Date.now(), pending: new Map(), dead: false, logLeft: this.#opts.logBytes };
+    for (const stream of [child.stdout, child.stderr]) stream.on('data', (chunk) => this.#log(sb, chunk));
     sb.ready = new Promise((resolve, reject) => {
       const onMsg = (m) => {
         if (m?.t === 'ready') {
@@ -88,6 +100,16 @@ export class SandboxPool {
     child.on('error', () => this.#kill(sb));
     this.#all.add(sb);
     return sb;
+  }
+
+  #log(sb, chunk) {
+    if (sb.logLeft <= 0) return;
+    const text = chunk.toString('utf8', 0, Math.min(chunk.length, sb.logLeft));
+    sb.logLeft -= chunk.length;
+    // 제어문자(ANSI 이스케이프, CR 등)를 지워 가짜 로그 줄이나 터미널 조작을 막는다
+    const clean = text.replace(/[\x00-\x08\x0b-\x1f\x7f\u2028\u2029]/g, '');
+    for (const line of clean.split('\n')) if (line) this.#opts.log(`[sandbox#${sb.id}] ${line}`);
+    if (sb.logLeft <= 0) this.#opts.log(`[sandbox#${sb.id}] (log limit reached; further output dropped)`);
   }
 
   #refill() {

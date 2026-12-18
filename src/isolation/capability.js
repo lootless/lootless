@@ -1,10 +1,17 @@
 // Capability 토큰: "이 요청은 사용자 X가, 작업 Y만, N초 동안" 이라는 서명된 권한.
-// 알고리즘은 Ed25519 하나로 고정한다 (토큰이 알고리즘을 고르지 않음 → JWT 알고리즘 혼동 클래스 차단).
-// 개인키는 발급자(엣지)만 가진다. 샌드박스와 브로커는 공개키로 검증만 한다.
-import { generateKeyPairSync, sign, verify, randomUUID } from 'node:crypto';
+//
+// 두 가지 모드. 모드는 발급자/검증자 생성 시 고정되며, 토큰이 알고리즘을 고를 수 없다
+// (접두사가 다르면 거부 → JWT 알고리즘 혼동 클래스 차단).
+//   - 'hmac'    (v1.hcap.) HMAC-SHA256. 브로커가 발급자와 같은 신뢰 영역(같은 호스트)에 있을 때.
+//                샌드박스는 키를 갖지 않으므로 위조 불가라는 성질은 동일하고, 비용은 수 µs.
+//   - 'ed25519' (v1.cap.)  브로커가 별도 서비스일 때. 검증자는 공개키만 가지므로 검증자가 털려도 발급 불가.
+import { generateKeyPairSync, sign, verify, randomUUID, randomBytes, createHmac, timingSafeEqual } from 'node:crypto';
 import { positiveInt } from '../ratelimit.js';
 
-const PREFIX = 'v1.cap.';
+const MODES = {
+  hmac: { prefix: 'v1.hcap.' },
+  ed25519: { prefix: 'v1.cap.' },
+};
 const MAX_TOKEN = 4096;
 
 export class CapabilityError extends Error {
@@ -15,21 +22,40 @@ export class CapabilityError extends Error {
   }
 }
 
+function checkMode(mode) {
+  if (!Object.hasOwn(MODES, mode)) throw new TypeError(`[lootless] capability mode must be 'hmac' or 'ed25519' (got ${String(mode)})`);
+  return mode;
+}
+
+const hmacSig = (key, data) => createHmac('sha256', key).update(data).digest();
+
 export class CapabilityIssuer {
-  #keys = []; // 최신 키가 앞. 직전 키는 검증용으로만 잠시 유지
+  #keys = []; // 최신 키가 앞. 직전 키는 이미 발급된 토큰 검증을 위해 하나만 유지
   #ttlMs;
   #rotateMs;
+  #mode;
+  #prefix;
 
-  constructor({ ttlMs = 5_000, rotateMs = 3_600_000 } = {}) {
+  constructor({ mode = 'hmac', ttlMs = 5_000, rotateMs = 3_600_000 } = {}) {
+    this.#mode = checkMode(mode);
+    this.#prefix = MODES[mode].prefix;
     this.#ttlMs = positiveInt('capability.ttlMs', ttlMs);
     this.#rotateMs = positiveInt('capability.rotateMs', rotateMs);
     this.rotate();
   }
 
-  /** 새 서명키 생성. 직전 키는 이미 발급된 토큰 검증을 위해 하나만 남긴다. */
+  get mode() {
+    return this.#mode;
+  }
+
   rotate() {
-    const { privateKey, publicKey } = generateKeyPairSync('ed25519');
-    this.#keys.unshift({ kid: randomUUID().slice(0, 8), privateKey, publicKey, created: Date.now() });
+    const kid = randomUUID().slice(0, 8);
+    if (this.#mode === 'hmac') {
+      this.#keys.unshift({ kid, secret: randomBytes(32), created: Date.now() });
+    } else {
+      const { privateKey, publicKey } = generateKeyPairSync('ed25519');
+      this.#keys.unshift({ kid, privateKey, publicKey, created: Date.now() });
+    }
     this.#keys.length = Math.min(this.#keys.length, 2);
   }
 
@@ -39,13 +65,18 @@ export class CapabilityIssuer {
     const now = Date.now();
     const payload = { kid: key.kid, sub: String(sub), sid: String(sid), rid: randomUUID(), ops: [...ops], aud, iat: now, exp: now + this.#ttlMs };
     const body = Buffer.from(JSON.stringify(payload)).toString('base64url');
-    const sig = sign(null, Buffer.from(PREFIX + body), key.privateKey).toString('base64url');
-    return `${PREFIX}${body}.${sig}`;
+    const data = Buffer.from(this.#prefix + body);
+    const sig = this.#mode === 'hmac' ? hmacSig(key.secret, data) : sign(null, data, key.privateKey);
+    return `${this.#prefix}${body}.${sig.toString('base64url')}`;
   }
 
-  /** 검증자에게 넘기는 공개키 목록 (kid → KeyObject). 공개키는 유출돼도 무해하다. */
-  publicKeys() {
-    return new Map(this.#keys.map((k) => [k.kid, k.publicKey]));
+  /**
+   * 검증 키 목록 (kid → key).
+   * ed25519: 공개키 — 유출돼도 무해.
+   * hmac: 비밀키 — 반드시 같은 신뢰 영역(브로커)에만 전달. 샌드박스로 보내면 안 된다.
+   */
+  verificationKeys() {
+    return new Map(this.#keys.map((k) => [k.kid, this.#mode === 'hmac' ? k.secret : k.publicKey]));
   }
 }
 
@@ -53,20 +84,25 @@ export class CapabilityVerifier {
   #getKeys;
   #skew;
   #maxUses;
+  #mode;
+  #prefix;
   #uses = new Map(); // rid → { n, exp }
 
-  constructor(getPublicKeys, { clockSkewMs = 1_000, maxUses = 50 } = {}) {
-    this.#getKeys = getPublicKeys;
+  constructor(getKeys, { mode = 'hmac', clockSkewMs = 1_000, maxUses = 50 } = {}) {
+    this.#getKeys = getKeys;
+    this.#mode = checkMode(mode);
+    this.#prefix = MODES[mode].prefix;
     this.#skew = clockSkewMs;
     this.#maxUses = positiveInt('capability.maxUses', maxUses);
   }
 
   verify(token, { aud, op }) {
-    if (typeof token !== 'string' || token.length > MAX_TOKEN || !token.startsWith(PREFIX)) throw new CapabilityError('malformed');
+    const prefix = this.#prefix;
+    if (typeof token !== 'string' || token.length > MAX_TOKEN || !token.startsWith(prefix)) throw new CapabilityError('malformed');
     const dot = token.lastIndexOf('.');
-    const body = token.slice(PREFIX.length, dot);
+    const body = token.slice(prefix.length, dot);
     const sig = token.slice(dot + 1);
-    if (dot <= PREFIX.length || body.includes('.') || !sig) throw new CapabilityError('malformed');
+    if (dot <= prefix.length || body.includes('.') || !sig) throw new CapabilityError('malformed');
 
     let payload;
     try {
@@ -76,7 +112,13 @@ export class CapabilityVerifier {
     }
     const key = this.#getKeys().get(payload?.kid);
     if (!key) throw new CapabilityError('unknown_key');
-    if (!verify(null, Buffer.from(PREFIX + body), key, Buffer.from(sig, 'base64url'))) throw new CapabilityError('bad_signature');
+    const data = Buffer.from(prefix + body);
+    const sigBuf = Buffer.from(sig, 'base64url');
+    const ok =
+      this.#mode === 'hmac'
+        ? sigBuf.length === 32 && timingSafeEqual(sigBuf, hmacSig(key, data))
+        : verify(null, data, key, sigBuf);
+    if (!ok) throw new CapabilityError('bad_signature');
 
     const now = Date.now();
     if (payload.aud !== aud) throw new CapabilityError('wrong_audience');

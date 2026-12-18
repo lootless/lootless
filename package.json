@@ -6,7 +6,8 @@
   "main": "src/index.js",
   "exports": {
     ".": "./src/index.js",
-    "./isolation": "./src/isolation/index.js"
+    "./isolation": "./src/isolation/index.js",
+    "./cluster": "./src/cluster.js"
   },
   "engines": {
     "node": ">=20"
@@ -15,7 +16,8 @@
     "test": "node --test \"test/*.test.js\"",
     "example": "node examples/app.js",
     "bench": "node bench/isolation.bench.js",
-    "demo": "node examples/isolation-demo.js"
+    "demo": "node examples/isolation-demo.js",
+    "bench:cluster": "node bench/cluster.bench.js"
   },
   "license": "Apache-2.0"
 }
