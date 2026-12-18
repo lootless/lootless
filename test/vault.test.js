@@ -10,7 +10,7 @@ import { spawn } from 'node:child_process';
 import { randomUUID, randomBytes } from 'node:crypto';
 import { writeFileSync, mkdtempSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { createVault, startKeyServer, memoryKeyStore, generateVaultKey, generateSealingKeyPair, createSealedReader, VaultError } from '../src/vault.js';
+import { createVault, startKeyServer, memoryKeyStore, generateVaultKey, generateSealingKeyPair, generateSigningKeyPair, createSealedReader, VaultError } from '../src/vault.js';
 import { createIsolation } from '../src/isolation/index.js';
 import { HANDLERS } from './attack-suite.js';
 
@@ -18,6 +18,7 @@ const K1 = generateVaultKey();
 const K2 = generateVaultKey();
 const IDX = generateVaultKey();
 const TOKEN = generateVaultKey();
+const CLI_SIGNER = generateSigningKeyPair();
 const FIELDS = {
   'notes.text': {},
   'users.email': { index: true, normalize: 'email' },
@@ -392,7 +393,7 @@ describe('vault key server', () => {
     writeFileSync(config, JSON.stringify({ socketPath, fields: { 'users.email': { index: true, normalize: 'email' }, 'n.t': {} } }));
     const bin = fileURLToPath(new URL('../bin/lootless-keyd.js', import.meta.url));
     const child = spawn(process.execPath, [bin, config], {
-      env: { ...process.env, LOOTLESS_VAULT_KEYS: `k1:${K1}`, LOOTLESS_VAULT_INDEX_KEY: IDX, LOOTLESS_VAULT_TOKEN: TOKEN },
+      env: { ...process.env, LOOTLESS_VAULT_KEYS: `k1:${K1}`, LOOTLESS_VAULT_INDEX_KEY: IDX, LOOTLESS_VAULT_TOKEN: TOKEN, LOOTLESS_VAULT_SIGNING_KEY: `s1:${CLI_SIGNER.signingKey}` },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     closers.push(() => new Promise((r) => { if (child.exitCode !== null) return r(); child.once('exit', r); child.kill(); }));
@@ -405,6 +406,11 @@ describe('vault key server', () => {
     const s = await vault.for('a').seal('n.t', 'r', 'via keyd');
     assert.equal(await vault.for('a').open('n.t', 'r', s), 'via keyd');
     assert.equal(await vault.index('users.email', ' A@B.C'), await vault.index('users.email', 'a@b.c'));
+    const sealer = generateSealingKeyPair();
+    const wo = createVault({ remote: { socketPath, token: TOKEN }, store: memoryKeyStore(), writeOnly: { recipients: { r1: sealer.publicKey }, fields: { 'p.c': { recipient: 'r1' } } } });
+    closers.push(() => wo.close());
+    const sealed = await wo.for('a').seal('p.c', 'r', 'signed by keyd');
+    assert.equal(createSealedReader({ keys: { r1: sealer.privateKey }, verifyKeys: { s1: CLI_SIGNER.verifyKey } }).open('p.c', 'r', 'a', sealed), 'signed by keyd');
     // keys in the config file are refused
     writeFileSync(config, JSON.stringify({ socketPath: sockPath(), keys: [], fields: {} }));
     const bad = spawn(process.execPath, [bin, config], { stdio: ['ignore', 'ignore', 'pipe'] });
@@ -462,15 +468,18 @@ describe('vault key server', () => {
 describe('vault write-only fields', () => {
   const R1 = generateSealingKeyPair();
   const R2 = generateSealingKeyPair();
+  const S1 = generateSigningKeyPair();
+  const signing = { id: 's1', key: S1.signingKey };
+  const verifyKeys = { s1: S1.verifyKey };
   const writeOnly = { recipients: { r1: R1.publicKey }, fields: { 'payments.card': { recipient: 'r1', pad: 32 } } };
 
   for (const mode of ['local', 'remote']) {
     test(`(${mode} keys) the app seals but cannot open; only the reader can, for the bound user, record, and field`, async () => {
       let vault;
-      if (mode === 'local') vault = createVault({ env: 'test', keys: [{ id: 'k1', key: K1 }], fields: { 'notes.text': {} }, store: memoryKeyStore(), writeOnly });
+      if (mode === 'local') vault = createVault({ env: 'test', keys: [{ id: 'k1', key: K1 }], fields: { 'notes.text': {} }, store: memoryKeyStore(), signing, writeOnly });
       else {
         const socketPath = sockPath();
-        const server = await startKeyServer({ socketPath, token: TOKEN, keys: [{ id: 'k1', key: K1 }], fields: { 'notes.text': {} }, logger: quiet });
+        const server = await startKeyServer({ socketPath, token: TOKEN, keys: [{ id: 'k1', key: K1 }], fields: { 'notes.text': {} }, signing, logger: quiet });
         vault = createVault({ remote: { socketPath, token: TOKEN }, store: memoryKeyStore(), writeOnly });
         closers.push(() => server.close(), () => vault.close());
       }
@@ -478,55 +487,79 @@ describe('vault write-only fields', () => {
       assert.match(sealed, /^lh1\.r1\./);
       assert.ok(!sealed.includes('4111'));
       await rejectsWith(vault.for('alice').open('payments.card', 'pay-1', sealed), 'write_only');
-      const reader = createSealedReader({ keys: { r1: R1.privateKey } });
+      const reader = createSealedReader({ keys: { r1: R1.privateKey }, verifyKeys });
       assert.equal(reader.open('payments.card', 'pay-1', 'alice', sealed), '4111 1111 1111 1111');
-      assert.throws(() => reader.open('payments.card', 'pay-1', 'bob', sealed), (e) => e.reason === 'open_failed');
-      assert.throws(() => reader.open('payments.card', 'pay-2', 'alice', sealed), (e) => e.reason === 'open_failed');
-      assert.throws(() => reader.open('payments.iban', 'pay-1', 'alice', sealed), (e) => e.reason === 'open_failed');
-      assert.throws(() => createSealedReader({ keys: { r1: R2.privateKey } }).open('payments.card', 'pay-1', 'alice', sealed), (e) => e.reason === 'open_failed');
-      const body = sealed.split('.')[3];
-      const flipped = sealed.slice(0, -body.length) + (body[0] === 'A' ? 'B' : 'A') + body.slice(1);
-      assert.throws(() => reader.open('payments.card', 'pay-1', 'alice', flipped), (e) => e.reason === 'open_failed');
+      assert.throws(() => reader.open('payments.card', 'pay-1', 'bob', sealed), (e) => e.reason === 'bad_signature');
+      assert.throws(() => reader.open('payments.card', 'pay-2', 'alice', sealed), (e) => e.reason === 'bad_signature');
+      assert.throws(() => reader.open('payments.iban', 'pay-1', 'alice', sealed), (e) => e.reason === 'bad_signature');
+      assert.throws(() => createSealedReader({ keys: { r1: R2.privateKey }, verifyKeys }).open('payments.card', 'pay-1', 'alice', sealed), (e) => e.reason === 'open_failed');
+      const parts = sealed.split('.');
+      parts[3] = (parts[3][0] === 'A' ? 'B' : 'A') + parts[3].slice(1); // the ciphertext
+      const flipped = parts.join('.');
+      assert.throws(() => reader.open('payments.card', 'pay-1', 'alice', flipped), (e) => e.reason === 'bad_signature');
       // the regular encrypted fields keep working alongside
       assert.equal(await vault.for('alice').open('notes.text', 'n', await vault.for('alice').seal('notes.text', 'n', 'hi')), 'hi');
     });
   }
 
-  // Found by an internal audit (2026-12-18). HPKE base mode does not authenticate the sender: anyone with the public
-  // key can make a value the reader accepts (documented). Such values must still fail cleanly, and one value has one
-  // spelling.
-  test('forged and non-canonical envelopes fail with VaultError', async () => {
+  // Found by an internal audit (2026-12-18): HPKE base mode does not authenticate the sender, so anyone with the
+  // public key and write access to the database could store a value the reader accepted. Values now carry the key
+  // server's signature over owner, field, record, and envelope.
+  test('values not signed by the key server are refused before decryption', async () => {
     const { seal } = await import('../src/hpke.js');
-    const reader = createSealedReader({ keys: { r1: R1.privateKey } });
-    const pk = Buffer.from(R1.publicKey.slice(5), 'base64url');
-    const info = Buffer.from(JSON.stringify(['lootless:sealed:v1', 'r1']));
-    const aad = Buffer.from(JSON.stringify(['lootless:sealed:v1', 'u', 'p.c', 'r']));
-    const { enc, ct } = seal({ publicKey: pk, info, aad, plaintext: Buffer.from('not json{') });
-    const forged = `lh1.r1.${enc.toString('base64url')}.${ct.toString('base64url')}`;
-    assert.throws(() => reader.open('p.c', 'r', 'u', forged), (e) => e instanceof VaultError && e.reason === 'open_failed');
-    const v = createVault({ env: 'test', keys: [{ id: 'k1', key: K1 }], fields: {}, store: memoryKeyStore(), writeOnly: { recipients: { r1: R1.publicKey }, fields: { 'p.c': { recipient: 'r1' } } } });
+    const { sign, createPrivateKey } = await import('node:crypto');
+    const reader = createSealedReader({ keys: { r1: R1.privateKey }, verifyKeys });
+    const v = createVault({ env: 'test', keys: [{ id: 'k1', key: K1 }], fields: {}, store: memoryKeyStore(), signing, writeOnly: { recipients: { r1: R1.publicKey }, fields: { 'p.c': { recipient: 'r1' } } } });
     const good = await v.for('u').seal('p.c', 'r', 'v');
-    const [, , e64, c64] = good.split('.');
-    // 32 bytes in 43 characters: the last character carries 2 unused bits. Setting one gives the same bytes.
+    assert.equal(reader.open('p.c', 'r', 'u', good), 'v');
+    // forged with the public key: no valid signature
+    const pk = Buffer.from(R1.publicKey.slice(5), 'base64url');
+    const forge = (plaintext) => {
+      const { enc, ct } = seal({ publicKey: pk, info: Buffer.from(JSON.stringify(['lootless:sealed:v1', 'r1'])), aad: Buffer.from(JSON.stringify(['lootless:sealed:v1', 'u', 'p.c', 'r'])), plaintext });
+      return `lh1.r1.${enc.toString('base64url')}.${ct.toString('base64url')}`;
+    };
+    const forgedPrefix = forge(Buffer.from('"attacker chosen"'));
+    const goodSig = good.split('.').slice(4).join('.');
+    assert.throws(() => reader.open('p.c', 'r', 'u', `${forgedPrefix}.${goodSig}`), (e) => e.reason === 'bad_signature');
+    assert.throws(() => reader.open('p.c', 'r', 'u', forgedPrefix), (e) => e.reason === 'malformed');
+    // a genuine value moved to another record or user, or signed by an unknown signer
+    assert.throws(() => reader.open('p.c', 'r2', 'u', good), (e) => e.reason === 'bad_signature');
+    assert.throws(() => reader.open('p.c', 'r', 'other', good), (e) => e.reason === 'bad_signature');
+    assert.throws(() => reader.open('p.c', 'r', 'u', good.replace('.s1.', '.s9.')), (e) => e.reason === 'unknown_signer');
+    // a value the signer did sign but whose plaintext is not JSON still fails cleanly
+    const odd = forge(Buffer.from('not json{'));
+    const digest = (await import('node:crypto')).createHash('sha256').update(odd).digest('base64url');
+    const key = createPrivateKey({ key: Buffer.concat([Buffer.from('302e020100300506032b657004220420', 'hex'), Buffer.from(S1.signingKey.slice(5), 'base64url')]), format: 'der', type: 'pkcs8' });
+    const sig = sign(null, Buffer.from(JSON.stringify(['lootless:attest:v1', 'u', 'p.c', 'r', digest])), key).toString('base64url');
+    assert.throws(() => reader.open('p.c', 'r', 'u', `${odd}.s1.${sig}`), (e) => e instanceof VaultError && e.reason === 'open_failed');
+    // one value, one spelling: 32 bytes in 43 characters leave 2 unused bits in the last one
+    const [, , e64] = good.split('.');
     const ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
     const alias = e64.slice(0, -1) + ALPHABET[ALPHABET.indexOf(e64.at(-1)) | 1];
     assert.deepEqual(Buffer.from(alias, 'base64url'), Buffer.from(e64, 'base64url'));
-    assert.throws(() => reader.open('p.c', 'r', 'u', `lh1.r1.${alias}.${c64}`), (e) => e.reason === 'malformed');
-    assert.equal(reader.open('p.c', 'r', 'u', good), 'v');
+    assert.throws(() => reader.open('p.c', 'r', 'u', good.replace(e64, alias)), (e) => e.reason === 'malformed');
+  });
+
+  test('without a signing key on the key server, write-only seals fail clearly', async () => {
+    const socketPath = sockPath();
+    const server = await startKeyServer({ socketPath, token: TOKEN, keys: [{ id: 'k1', key: K1 }], fields: {}, logger: quiet });
+    const vault = createVault({ remote: { socketPath, token: TOKEN }, store: memoryKeyStore(), writeOnly: { recipients: { r1: R1.publicKey }, fields: { 'p.c': { recipient: 'r1' } } } });
+    closers.push(() => server.close(), () => vault.close());
+    await rejectsWith(vault.for('u').seal('p.c', 'r', 'x'), 'attest_unavailable');
   });
 
   test('padding, recipient rotation, and fresh randomness per value', async () => {
     const both = { recipients: { r1: R1.publicKey, r2: R2.publicKey } };
-    const v1 = createVault({ env: 'test', keys: [{ id: 'k1', key: K1 }], fields: {}, store: memoryKeyStore(), writeOnly: { ...both, fields: { 'p.c': { recipient: 'r1', pad: 32 } } } });
-    const v2 = createVault({ env: 'test', keys: [{ id: 'k1', key: K1 }], fields: {}, store: memoryKeyStore(), writeOnly: { ...both, fields: { 'p.c': { recipient: 'r2', pad: 32 } } } });
+    const v1 = createVault({ env: 'test', keys: [{ id: 'k1', key: K1 }], fields: {}, store: memoryKeyStore(), signing, writeOnly: { ...both, fields: { 'p.c': { recipient: 'r1', pad: 32 } } } });
+    const v2 = createVault({ env: 'test', keys: [{ id: 'k1', key: K1 }], fields: {}, store: memoryKeyStore(), signing, writeOnly: { ...both, fields: { 'p.c': { recipient: 'r2', pad: 32 } } } });
     const old = await v1.for('u').seal('p.c', 'r', '1');
     assert.equal(old.length, (await v1.for('u').seal('p.c', 'r', '123456789012')).length);
     assert.notEqual(old, await v1.for('u').seal('p.c', 'r', '1'));
     const fresh = await v2.for('u').seal('p.c', 'r', 'new');
-    const reader = createSealedReader({ keys: { r1: R1.privateKey, r2: R2.privateKey } });
+    const reader = createSealedReader({ keys: { r1: R1.privateKey, r2: R2.privateKey }, verifyKeys });
     assert.equal(reader.open('p.c', 'r', 'u', old), '1');
     assert.equal(reader.open('p.c', 'r', 'u', fresh), 'new');
-    assert.throws(() => createSealedReader({ keys: { r2: R2.privateKey } }).open('p.c', 'r', 'u', old), (e) => e.reason === 'unknown_recipient');
+    assert.throws(() => createSealedReader({ keys: { r2: R2.privateKey }, verifyKeys }).open('p.c', 'r', 'u', old), (e) => e.reason === 'unknown_recipient');
   });
 
   test('configuration fails closed', () => {
@@ -536,11 +569,15 @@ describe('vault write-only fields', () => {
     assert.throws(() => createVault({ ...base, writeOnly: { recipients: { r1: R1.publicKey }, fields: { 'p.c': { recipient: 'r1', padd: 8 } } } }), /unknown .* option "padd"/);
     assert.throws(() => createVault({ ...base, writeOnly: { recipients: { r1: 'short' }, fields: { 'p.c': { recipient: 'r1' } } } }), /must be a lpk1/);
     // Found by an internal audit (2026-12-18): swapped keys were accepted and the data silently became unreadable.
-    assert.throws(() => createVault({ ...base, writeOnly: { recipients: { r1: R1.privateKey }, fields: { 'p.c': { recipient: 'r1' } } } }), /PRIVATE key/);
-    assert.throws(() => createSealedReader({ keys: { r1: R1.publicKey } }), /this is a public key/);
+    assert.throws(() => createVault({ ...base, writeOnly: { recipients: { r1: R1.privateKey }, fields: { 'p.c': { recipient: 'r1' } } } }), /PRIVATE sealing key/);
+    assert.throws(() => createSealedReader({ keys: { r1: R1.publicKey }, verifyKeys }), /this is a public sealing key/);
     assert.throws(() => createVault({ ...base, writeOnly: { recipients: { r1: `lpk1.${Buffer.alloc(32).toString('base64url')}` }, fields: { 'p.c': { recipient: 'r1' } } } }), /not a usable public key/);
     assert.throws(() => createVault({ ...base, writeOnly: { recipients: { r1: R1.publicKey } } }), /at least one field/);
-    assert.throws(() => createSealedReader({ keys: {} }), /keys must map/);
+    assert.throws(() => createSealedReader({ keys: {}, verifyKeys }), /keys must map/);
     assert.throws(() => createSealedReader({ keys: { r1: R1.privateKey }, extra: 1 }), /unknown sealed reader option/);
+    assert.throws(() => createSealedReader({ keys: { r1: R1.privateKey } }), /verifyKeys must map/);
+    assert.throws(() => createSealedReader({ keys: { r1: R1.privateKey }, verifyKeys: { s1: S1.signingKey } }), /PRIVATE signing key/);
+    assert.throws(() => createVault({ ...base, signing: { id: 's1', key: S1.verifyKey } }), /public verify key/);
+    assert.throws(() => createVault({ remote: { socketPath: 'x', token: TOKEN }, store: memoryKeyStore(), signing }), /belongs to the key server/);
   });
 });

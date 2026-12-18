@@ -21,22 +21,29 @@
 //
 // Write-only fields (writeOnly): the app seals to a public key (HPKE, RFC 9180) and holds no way to open the value;
 // only a reader with the private key (createSealedReader, in a back-office process) can. A takeover of the app reads
-// none of the values already stored. They give confidentiality, not integrity: anyone with the public key and write
-// access to the database can store a value of their choosing. They are not covered by forget(): delete the rows.
+// none of the values already stored. The key server signs each value (owner, field, record, envelope), and the reader
+// checks that first, so a value planted with only the public key and database access is refused. They are not
+// covered by forget(): delete the rows.
 //
 // Only Node's built-in primitives are used: AES-256-GCM, HKDF-SHA256, HMAC-SHA256, X25519.
 import net from 'node:net';
-import { createCipheriv, createDecipheriv, createHash, createHmac, hkdfSync, randomBytes } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHash, createHmac, createPrivateKey, createPublicKey, generateKeyPairSync, hkdfSync, randomBytes, sign, verify } from 'node:crypto';
 import { rmSync, chmodSync, lstatSync } from 'node:fs';
 import { positiveInt } from './ratelimit.js';
 import { safeEqual } from './crypto.js';
 import * as hpke from './hpke.js';
 
-const VAULT_KEYS = new Set(['keys', 'indexKey', 'fields', 'remote', 'store', 'cache', 'onEvent', 'env', 'unsafeLocal', 'writeOnly']);
+const VAULT_KEYS = new Set(['keys', 'indexKey', 'fields', 'remote', 'store', 'cache', 'onEvent', 'env', 'unsafeLocal', 'writeOnly', 'signing']);
 const WRITE_ONLY_KEYS = new Set(['recipients', 'fields']);
 const WRITE_ONLY_FIELD_KEYS = new Set(['recipient', 'pad']);
-const SEALED = /^lh1\.([A-Za-z0-9_-]{1,32})\.([A-Za-z0-9_-]{43})\.([A-Za-z0-9_-]{22,})$/;
-const SERVER_KEYS = new Set(['socketPath', 'token', 'keys', 'indexKey', 'fields', 'limits', 'cache', 'onEvent', 'logger', 'maxConnections']);
+// lh1.<recipient>.<enc>.<ct>.<signer>.<signature>: the signature is the key server's, over the bound context
+const SEALED = /^(lh1\.([A-Za-z0-9_-]{1,32})\.([A-Za-z0-9_-]{43})\.([A-Za-z0-9_-]{22,}))\.([A-Za-z0-9_-]{1,32})\.([A-Za-z0-9_-]{86})$/;
+const ED25519_PKCS8 = Buffer.from('302e020100300506032b657004220420', 'hex');
+const ED25519_SPKI = Buffer.from('302a300506032b6570032100', 'hex');
+/** What the key server signs for a write-only value: who it belongs to, where it lives, and the envelope's hash. */
+const attestation = (sub, field, recordId, digest) => Buffer.from(JSON.stringify(['lootless:attest:v1', sub, field, recordId, digest]));
+const envelopeDigest = (prefix) => createHash('sha256').update(prefix).digest('base64url');
+const SERVER_KEYS = new Set(['socketPath', 'token', 'keys', 'indexKey', 'fields', 'limits', 'cache', 'onEvent', 'logger', 'maxConnections', 'signing']);
 const REMOTE_KEYS = new Set(['socketPath', 'token', 'timeoutMs']);
 const FIELD_KEYS = new Set(['index', 'normalize', 'pad']);
 const CACHE_KEYS = new Set(['max', 'ttlMs']);
@@ -140,12 +147,39 @@ export function generateSealingKeyPair() {
   return { publicKey: `lpk1.${b64(publicKey)}`, privateKey: `lsk1.${b64(privateKey)}` };
 }
 
+const KEY_KINDS = {
+  lpk1: { other: 'lsk1', kind: 'public sealing key', from: 'generateSealingKeyPair()' },
+  lsk1: { other: 'lpk1', kind: 'PRIVATE sealing key', from: 'generateSealingKeyPair()' },
+  lav1: { other: 'las1', kind: 'public verify key', from: 'generateSigningKeyPair()' },
+  las1: { other: 'lav1', kind: 'PRIVATE signing key', from: 'generateSigningKeyPair()' },
+};
+
+/**
+ * A key pair for the key server's signatures on write-only values: the signing key ("las1.…") goes to the key server
+ * only, the verify key ("lav1.…") to readers.
+ */
+export function generateSigningKeyPair() {
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+  return {
+    signingKey: `las1.${privateKey.export({ format: 'jwk' }).d}`,
+    verifyKey: `lav1.${publicKey.export({ format: 'jwk' }).x}`,
+  };
+}
+
+/** { id, key: KeyObject } from { id, key: 'las1.…' } */
+function signerOf(signing, what) {
+  if (signing === undefined) return null;
+  if (!signing || typeof signing.id !== 'string' || !KEY_ID.test(signing.id)) throw new TypeError(`[lootless] ${what}: signing must be { id, key } with an id matching [A-Za-z0-9_-]{1,32}`);
+  const seed = typedKey(signing.key, 'las1', `${what} signing key`);
+  return { id: signing.id, key: createPrivateKey({ key: Buffer.concat([ED25519_PKCS8, seed]), format: 'der', type: 'pkcs8' }) };
+}
+
 function typedKey(value, prefix, what) {
-  const other = prefix === 'lpk1' ? 'lsk1' : 'lpk1';
+  const { other, from } = KEY_KINDS[prefix];
   if (typeof value === 'string' && value.startsWith(`${other}.`)) {
-    throw new TypeError(`[lootless] ${what}: this is a ${other === 'lsk1' ? 'PRIVATE' : 'public'} key; ${prefix === 'lpk1' ? 'the app takes the public key (lpk1.…) and must never hold the private one' : 'the reader takes the private key (lsk1.…)'}`);
+    throw new TypeError(`[lootless] ${what}: this is a ${KEY_KINDS[other].kind} (${other}.…); it takes the ${KEY_KINDS[prefix].kind} (${prefix}.…)`);
   }
-  if (typeof value !== 'string' || !value.startsWith(`${prefix}.`)) throw new TypeError(`[lootless] ${what} must be a ${prefix}.… key from generateSealingKeyPair()`);
+  if (typeof value !== 'string' || !value.startsWith(`${prefix}.`)) throw new TypeError(`[lootless] ${what} must be a ${prefix}.… key from ${from}`);
   let raw;
   try {
     raw = unb64(value.slice(5));
@@ -161,26 +195,42 @@ function typedKey(value, prefix, what) {
  *   const reader = createSealedReader({ keys: { r1: process.env.SEALING_PRIVATE_KEY_R1 } });
  *   const card = reader.open('payments.card', row.id, row.owner, row.card);
  */
-export function createSealedReader({ keys, ...rest } = {}) {
+export function createSealedReader({ keys, verifyKeys, ...rest } = {}) {
   for (const k of Object.keys(rest)) throw new Error(`[lootless] unknown sealed reader option "${k}"`);
   if (!keys || typeof keys !== 'object' || Object.keys(keys).length === 0) throw new TypeError('[lootless] sealed reader: keys must map recipient ids to private keys');
+  if (!verifyKeys || typeof verifyKeys !== 'object' || Object.keys(verifyKeys).length === 0) {
+    throw new TypeError("[lootless] sealed reader: verifyKeys must map signer ids to the key server's verify keys (lav1.…)");
+  }
   const priv = new Map();
   for (const [id, key] of Object.entries(keys)) {
     if (!KEY_ID.test(id)) throw new TypeError('[lootless] sealed reader: recipient ids must match [A-Za-z0-9_-]{1,32}');
     priv.set(id, typedKey(key, 'lsk1', `sealed reader key "${id}"`));
+  }
+  const verifiers = new Map();
+  for (const [id, key] of Object.entries(verifyKeys)) {
+    if (!KEY_ID.test(id)) throw new TypeError('[lootless] sealed reader: signer ids must match [A-Za-z0-9_-]{1,32}');
+    verifiers.set(id, createPublicKey({ key: Buffer.concat([ED25519_SPKI, typedKey(key, 'lav1', `sealed reader verify key "${id}"`)]), format: 'der', type: 'spki' }));
   }
   return Object.freeze({
     open(field, recordId, sub, envelope) {
       if (envelope === null) return null;
       const m = typeof envelope === 'string' ? SEALED.exec(envelope) : null;
       if (!m) throw new VaultError('malformed');
-      const key = priv.get(m[1]);
+      const [, prefix, rid, encText, ctText, signer, sigText] = m;
+      const key = priv.get(rid);
       if (!key) throw new VaultError('unknown_recipient');
-      const aad = sealedAad(idOf(sub, 'user id'), String(field), idOf(recordId, 'record id'));
-      const enc = unb64(m[2]);
-      const ct = unb64(m[3]);
+      const verifier = verifiers.get(signer);
+      if (!verifier) throw new VaultError('unknown_signer');
+      const user = idOf(sub, 'user id');
+      const rec = idOf(recordId, 'record id');
+      const enc = unb64(encText);
+      const ct = unb64(ctText);
+      const sig = unb64(sigText);
+      // The signature first: a value the key server did not sign for this user, field, and record was not written by
+      // the app (anyone with the public key can seal), so it is refused before it is decrypted.
+      if (!verify(null, attestation(user, String(field), rec, envelopeDigest(prefix)), verifier, sig)) throw new VaultError('bad_signature');
       try {
-        return JSON.parse(hpke.open({ privateKey: key, enc, ct, info: sealedInfo(m[1]), aad }).toString('utf8'));
+        return JSON.parse(hpke.open({ privateKey: key, enc, ct, info: sealedInfo(rid), aad: sealedAad(user, String(field), rec) }).toString('utf8'));
       } catch {
         throw new VaultError('open_failed');
       }
@@ -232,7 +282,10 @@ class KeyCore {
   /** hashes of wrapped keys deleted by forget(): copies cached by other app instances stop working at once */
   #forgotten = new Set();
 
-  constructor({ keys, indexKey, fields, cache = {} }) {
+  #signer;
+
+  constructor({ keys, indexKey, fields, cache = {}, signing }) {
+    this.#signer = signerOf(signing, 'vault');
     if (!Array.isArray(keys) || keys.length === 0) throw new TypeError('[lootless] vault keys must be a non-empty array of { id, key }, current key first');
     for (const k of keys) {
       if (!k || typeof k.id !== 'string' || !KEY_ID.test(k.id)) throw new TypeError('[lootless] vault keys: each id must match [A-Za-z0-9_-]{1,32}');
@@ -313,6 +366,14 @@ class KeyCore {
     return b64(createHmac('sha256', f.indexKey).update(String(f.normalize(value))).digest().subarray(0, 16));
   }
 
+  /** Sign a write-only value's envelope digest for this user, field, and record. */
+  attest(sub, field, recordId, digest) {
+    if (!this.#signer) throw new VaultError('attest_unavailable', { detail: 'write-only fields need a signing key on the key server (signing: { id, key }, from generateSigningKeyPair())' });
+    if (typeof field !== 'string' || !FIELD_NAME.test(field)) throw new VaultError('bad_request', { status: 400, detail: 'invalid field name' });
+    if (typeof digest !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(digest)) throw new VaultError('bad_request', { status: 400, detail: 'invalid digest' });
+    return { signer: this.#signer.id, sig: b64(sign(null, attestation(sub, field, recordId, digest), this.#signer.key)) };
+  }
+
   forget(sub, wrapped = []) {
     this.#cache.delete(sub);
     for (const w of wrapped) {
@@ -371,6 +432,7 @@ function localBackend(core) {
         case 'open': return core.open(a.sub, a.wrapped, a.field, a.recordId, a.envelope);
         case 'rewrap': return core.rewrap(a.sub, a.wrapped);
         case 'index': return { index: core.index(a.field, a.value) };
+        case 'attest': return core.attest(a.sub, a.field, a.recordId, a.digest);
         case 'forget':
           core.forget(a.sub, a.wrapped);
           return {};
@@ -532,7 +594,7 @@ export async function startKeyServer(options) {
   if (options.onEvent !== undefined && typeof options.onEvent !== 'function') throw new TypeError('[lootless] key server: onEvent must be a function');
   const token = toKey(options.token, 'key server token');
   const onEvent = options.onEvent ?? ((e) => logger.warn?.(`[lootless] keyd ${JSON.stringify(e)}`));
-  const core = new KeyCore({ keys: options.keys, indexKey: options.indexKey, fields: options.fields, cache: options.cache });
+  const core = new KeyCore({ keys: options.keys, indexKey: options.indexKey, fields: options.fields, cache: options.cache, signing: options.signing });
   const limits = new Limits(options.limits ?? {}, onEvent);
   const maxConnections = positiveInt('key server maxConnections', options.maxConnections ?? 64);
 
@@ -544,6 +606,7 @@ export async function startKeyServer(options) {
       case 'open': limits.user(sub); return core.open(sub, m.wrapped, m.field, idOf(m.recordId, 'record id'), m.envelope);
       case 'rewrap': limits.user(sub); return core.rewrap(sub, m.wrapped);
       case 'index': limits.index(); return { index: core.index(m.field, m.value) };
+      case 'attest': limits.user(sub); return core.attest(sub, m.field, idOf(m.recordId, 'record id'), m.digest);
       case 'forget': core.forget(sub, Array.isArray(m.wrapped) ? m.wrapped.slice(0, 8) : []); return {};
       default: throw new VaultError('unknown_op');
     }
@@ -769,7 +832,7 @@ export class Vault {
       if (this.#writeOnly.has(name)) throw new Error(`[lootless] vault: field ${name} is declared both in fields and in writeOnly`);
     }
     if (options.remote !== undefined) {
-      for (const k of ['keys', 'indexKey', 'fields', 'unsafeLocal']) {
+      for (const k of ['keys', 'indexKey', 'fields', 'unsafeLocal', 'signing']) {
         if (options[k] !== undefined) throw new Error(`[lootless] vault: "${k}" belongs to the key server, not to an app using remote`);
       }
       this.#backend = remoteBackend(options.remote);
@@ -778,7 +841,7 @@ export class Vault {
       if (env === 'production' && options.unsafeLocal !== true) {
         throw new Error('[lootless] vault: keys in the app process are lost with the app process. In production run a key server (startKeyServer, bin/lootless-keyd.js) and pass remote: { socketPath, token }, or pass unsafeLocal: true to accept the risk');
       }
-      this.#backend = localBackend(new KeyCore({ keys: options.keys, indexKey: options.indexKey, fields: options.fields, cache }));
+      this.#backend = localBackend(new KeyCore({ keys: options.keys, indexKey: options.indexKey, fields: options.fields, cache, signing: options.signing }));
     }
   }
 
@@ -842,7 +905,11 @@ export class Vault {
     if (w) {
       // sealed to the recipient's public key, here in the app: nothing here can open it again
       const { enc, ct } = hpke.seal({ publicKey: w.publicKey, info: sealedInfo(w.recipient), aad: sealedAad(user, field, rec), plaintext: padded(value, w.pad) });
-      return `lh1.${w.recipient}.${b64(enc)}.${b64(ct)}`;
+      const prefix = `lh1.${w.recipient}.${b64(enc)}.${b64(ct)}`;
+      // the key server signs it, so a value written straight into the database by someone holding only the public
+      // key is refused by the reader
+      const { signer, sig } = await this.#call('attest', { sub: user, field, recordId: rec, digest: envelopeDigest(prefix) });
+      return `${prefix}.${signer}.${sig}`;
     }
     const generation = this.#generation;
     const wrapped = await this.#wrapped(user, true);

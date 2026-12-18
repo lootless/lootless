@@ -5,6 +5,7 @@
 //   LOOTLESS_VAULT_KEYS="k2:<base64>,k1:<base64>"   current key first; older ones only to open and re-wrap old keys
 //   LOOTLESS_VAULT_INDEX_KEY="<base64>"             only if a field has "index": true
 //   LOOTLESS_VAULT_TOKEN="<base64>"                 shared with the app (vault.remote.token)
+//   LOOTLESS_VAULT_SIGNING_KEY="s1:las1.…"          only for write-only fields (generateSigningKeyPair())
 //   npx lootless-keyd keyd.json
 //
 //   {
@@ -23,7 +24,7 @@ if (!file || process.argv.length > 3) {
   process.exit(2);
 }
 const config = JSON.parse(readFileSync(file, 'utf8'));
-for (const k of ['keys', 'indexKey', 'token']) {
+for (const k of ['keys', 'indexKey', 'token', 'signing']) {
   if (k in config) throw new Error(`[lootless] keyd: "${k}" must come from the environment, not the config file`);
 }
 const env = (name) => {
@@ -38,6 +39,13 @@ const keys = (env('LOOTLESS_VAULT_KEYS') ?? '').split(',').filter(Boolean).map((
 });
 const indexKey = env('LOOTLESS_VAULT_INDEX_KEY');
 const token = env('LOOTLESS_VAULT_TOKEN');
+const signingPair = env('LOOTLESS_VAULT_SIGNING_KEY');
+let signing;
+if (signingPair) {
+  const i = signingPair.indexOf(':');
+  if (i < 1) throw new Error('[lootless] keyd: LOOTLESS_VAULT_SIGNING_KEY must be "id:las1.…"');
+  signing = { id: signingPair.slice(0, i), key: signingPair.slice(i + 1) };
+}
 
-const server = await startKeyServer({ ...config, keys, indexKey, token });
+const server = await startKeyServer({ ...config, keys, indexKey, token, signing });
 for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => server.close().then(() => process.exit(0)));

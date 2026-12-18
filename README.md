@@ -288,13 +288,17 @@ iso.broker.define('notes.get', { access: 'read', owner: (n) => n.owner, args: { 
 - The key server and the app share a token (32 bytes). They prove it to each other on connect and encrypt everything after that under per-connection keys, so a process without the token can neither use the key server nor read or alter traffic, even if it sits on the socket path and relays. Unauthenticated connections get 2 seconds and 512 bytes, and at most 16 wait at once. Put the socket in a directory only the key server's user can write to. Generate keys and tokens with `generateVaultKey()`.
 - `lootless-keyd` reads keys from the environment only and removes them from its environment at startup, so nothing it starts inherits them. On Linux the initial environment stays readable in `/proc/<pid>/environ` to the same user and root: run the key server as its own user.
 - For development, keys can live in the app process: `createVault({ keys: [{ id: 'k1', key }], indexKey, fields, store, env: 'development' })`. In production this is refused unless you pass `unsafeLocal: true`.
-- **Write-only fields** are for values the app collects but never needs to show again, such as card or national id numbers handled by a separate payment or back-office worker. The app seals them to a public key (HPKE, RFC 9180, checked against the RFC's test vectors); only a reader with the private key opens them, so a takeover of the app reads none of the values already stored. They protect confidentiality, not integrity: anyone with the public key and write access to the database can store a value of their choosing, so the reader should treat values as user input. Do not also declare these fields on the key server. They are not covered by `forget()`: delete the rows.
+- **Write-only fields** are for values the app collects but never needs to show again, such as card or national id numbers handled by a separate payment or back-office worker. The app seals them to a public key (HPKE, RFC 9180, checked against the RFC's test vectors); only a reader with the private key opens them, so a takeover of the app reads none of the values already stored. Each value also carries the key server's signature (Ed25519) over its owner, field, record id, and envelope, and the reader checks it before decrypting: someone with the public key and write access to the database cannot plant a value, or move one to another user or record. Two things a signature cannot stop: values written while an attacker controls the app (the app is the legitimate writer), and an older genuine value of the same record written back by someone with database access. Do not also declare these fields on the key server. They are not covered by `forget()`: delete the rows.
 
   ```js
+  // key server: LOOTLESS_VAULT_SIGNING_KEY="s1:las1.…" (generateSigningKeyPair() makes signingKey / verifyKey)
   // app
   createVault({ remote, store, writeOnly: { recipients: { r1: process.env.SEALING_PUBLIC_KEY_R1 }, fields: { 'payments.card': { recipient: 'r1', pad: 32 } } } });
   // back-office worker, where the private key lives (generateSealingKeyPair() makes a pair)
-  const reader = createSealedReader({ keys: { r1: process.env.SEALING_PRIVATE_KEY_R1 } }); // lsk1.…; the app gets only lpk1.…
+  const reader = createSealedReader({
+    keys: { r1: process.env.SEALING_PRIVATE_KEY_R1 },       // lsk1.…; the app gets only lpk1.…
+    verifyKeys: { s1: process.env.KEYD_VERIFY_KEY_S1 },     // lav1.…
+  });
   const card = reader.open('payments.card', row.id, row.owner, row.card);
   ```
 - Seal values with a record id that already exists (generate ids, such as UUIDs, before inserting). Only declared fields can be sealed; `null` stays `null`, so it is visible.
@@ -336,7 +340,7 @@ Limits: Shield is a filter, not isolation. A vulnerability whose request looks n
 ## Running
 
 ```bash
-npm test          # 253 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
+npm test          # 254 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
 npm run test:os   # Docker: attack suite against a network-less sandbox host (network and memory isolation)
 npm run bench     # isolation performance
 npm run bench:per-request   # per-request isolation: wasm vs cell vs process
