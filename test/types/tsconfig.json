@@ -1,0 +1,36 @@
+{
+  // Type tests for the hand-written declarations in types/ (not part of `npm test`).
+  // Run with an external TypeScript (no dependency in this repo), e.g.:
+  //   tsc -p test/types/tsconfig.json --typeRoots <dir containing @types/node>
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["ES2023"],
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "types": ["node"],
+    "strict": true,
+    "noImplicitAny": true,
+    "exactOptionalPropertyTypes": true,
+    "noUncheckedIndexedAccess": true,
+    "noEmit": true,
+    "skipLibCheck": false,
+    "baseUrl": ".",
+    "paths": {
+      "lootless": ["../../types/index.d.ts"],
+      "lootless/isolation": ["../../types/isolation.d.ts"],
+      "lootless/cluster": ["../../types/cluster.d.ts"],
+      "lootless/shield": ["../../types/shield.d.ts"],
+      "lootless/vault": ["../../types/vault.d.ts"],
+      "lootless/testing": ["../../types/testing.d.ts"]
+    }
+  },
+  "files": [
+    "usage.ts",
+    "../../types/index.d.ts",
+    "../../types/isolation.d.ts",
+    "../../types/cluster.d.ts",
+    "../../types/shield.d.ts",
+    "../../types/vault.d.ts",
+    "../../types/testing.d.ts"
+  ]
+}
