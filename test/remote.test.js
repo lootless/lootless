@@ -7,6 +7,7 @@ import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { startSandboxHost } from '../src/isolation/remote.js';
+import { createIsolation } from '../src/isolation/index.js';
 import { defineAttackSuite, HANDLERS } from './attack-suite.js';
 
 const SOCK = process.platform === 'win32' ? `\\\\.\\pipe\\lootless-test-${process.pid}` : path.join(tmpdir(), `lootless-test-${process.pid}.sock`);
@@ -75,5 +76,22 @@ describe('remote sandbox host: request validation (a compromised app cannot wide
 
   test('rejected if the first frame is not spawn', async () => {
     assert.match((await rawRequest({ t: 'm', d: { t: 'req' } })).error, /bad spawn request/);
+  });
+});
+
+describe('[wasm] remote runner on the sandbox host', () => {
+  test('handlers run on the remote host; no Node APIs inside; broker scoped by the app-held capability', async () => {
+    const iso = createIsolation({ env: 'production' });
+    iso.broker.define('notes.list', { access: 'read', owner: (n) => n.owner }, (cap) => [{ owner: cap.sub, text: 'mine' }]);
+    const w = iso.wasm({ source: new URL('./fixtures/wasm-handlers.js', import.meta.url), remote: SOCK, runners: 1, instances: 2 });
+    try {
+      await w.warm();
+      const run = (handler, ops, body) => w.run({ user: { id: 3 }, session: '3', handler, ops, request: { body } });
+      assert.deepEqual(await run('listNotes', ['notes.list']), [{ owner: '3', text: 'mine' }]);
+      const probe = await run('rce', ['notes.list'], { code: 'return [typeof process, typeof require, typeof fetch, typeof WebAssembly, JSON.stringify(ctx).includes([\'v1\', \'hcap\'].join(\'.\'))]' });
+      assert.deepEqual(probe, ['undefined', 'undefined', 'undefined', 'undefined', false]);
+    } finally {
+      await iso.close();
+    }
   });
 });

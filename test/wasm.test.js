@@ -49,6 +49,7 @@ describe('[wasm] RCE attack scenarios', () => {
         app.get('/buggy', { isolate: { pool, handler: 'buggyNotes', ops: ['notes.buggy'] } });
         app.post('/comments', { csrf: false, body: { text: s.string({ max: 4000 }) }, isolate: { pool, handler: 'postComment', ops: ['comments.create'] } });
         app.get('/feed', { isolate: { pool, handler: 'renderFeed', ops: ['comments.list'] } });
+        app.get('/ping', { public: true }, () => ({ ok: true }));
         app.post('/upload', { csrf: false, upload: { types: ['text/plain'] }, isolate: { pool, handler: 'fileInfo', ops: [] } });
       },
       { authenticate: (ctx) => ({ 'Bearer u1': { id: 1, passwordHash: 'argon2$...' }, 'Bearer u2': { id: 2 } })[ctx.req.headers.authorization] ?? null, rateLimit: false },
@@ -142,6 +143,15 @@ describe('[wasm] RCE attack scenarios', () => {
     }
   });
 
+  test('a CPU-bound payload runs in a runner process and does not stall the app', async () => {
+    const bomb = attack('for (;;) {}');
+    await new Promise((r) => setTimeout(r, 20));
+    const t0 = Date.now();
+    assert.equal((await t.request('GET', '/ping')).status, 200);
+    assert.ok(Date.now() - t0 < 50, `app stalled for ${Date.now() - t0}ms`);
+    assert.equal((await bomb).status, 503);
+  });
+
   test('second-order: a stored payload runs as the victim, cannot use other ops, and cannot persist', async () => {
     comments.length = 0;
     const payload = `JS:
@@ -183,7 +193,7 @@ describe('[wasm] RCE attack scenarios', () => {
 
   test('regression: sequential reuse of one instance never parses leftovers from the previous request', async () => {
     // A missing NUL terminator once let QuickJS read past the source into an earlier request's bytes.
-    const single = iso.wasm({ source: SOURCE, instances: 1 });
+    const single = iso.wasm({ source: SOURCE, instances: 1, runners: 1 });
     const big = 'x'.repeat(3000);
     for (let i = 0; i < 300; i++) {
       const handler = i % 2 ? 'postComment' : 'listNotes';

@@ -25,6 +25,7 @@ const SRC_DIR = fileURLToPath(new URL('..', import.meta.url));
 const RUNTIMES = {
   sandbox: fileURLToPath(new URL('./runtime.js', import.meta.url)),
   shard: fileURLToPath(new URL('./shard-runtime.js', import.meta.url)),
+  wasm: fileURLToPath(new URL('./wasm-runtime.js', import.meta.url)),
 };
 
 // ───────── Framing: 4-byte length + JSON ─────────
@@ -65,6 +66,7 @@ function onFrames(socket, handler) {
 // ───────── Sandbox host (runs in a container with no network) ─────────
 
 const SPAWN_KEYS = new Set(['t', 'kind', 'module', 'config']);
+const WASM_CONFIG_KEYS = new Set(['instances', 'memoryLimit', 'cpuMs', 'timeoutMs', 'recycleAfter']);
 const SHARD_CONFIG_KEYS = new Set(['cellMemoryMb', 'externalMemoryMb', 'maxCells', 'idleMs', 'maxRequests', 'logBytes', 'watchdogMs', 'wasm', 'warmCells']);
 
 /**
@@ -110,6 +112,12 @@ export function startSandboxHost({ socketPath, appDir, allowRead = [], memoryLim
         const args = [pathToFileURL(modulePath).href];
         if (msg.kind === 'sandbox') {
           execArgv.push(`--max-old-space-size=${memoryLimitMb}`);
+        } else if (msg.kind === 'wasm') {
+          // Wasm runner: engines plus the JS heap; engine memories (64MB cap each) count against the container limit
+          const cfg = msg.config && typeof msg.config === 'object' ? msg.config : {};
+          if (Object.keys(cfg).some((k) => !WASM_CONFIG_KEYS.has(k)) || Object.values(cfg).some((v) => !Number.isSafeInteger(v) || v <= 0)) return fail('bad wasm config');
+          execArgv.push('--max-old-space-size=256');
+          args.push(JSON.stringify(cfg));
         } else {
           const cfg = msg.config && typeof msg.config === 'object' ? msg.config : {};
           if (Object.keys(cfg).some((k) => !SHARD_CONFIG_KEYS.has(k))) return fail('bad shard config');
