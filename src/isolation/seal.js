@@ -9,7 +9,10 @@
 // This module does not statically import the modules it seals (so ESM namespaces do not capture pre-seal values).
 
 export const DENY = Object.freeze({
-  'node:worker_threads': ['Worker'], // nested workers: escape the cell's memory cap
+  // Cross-thread channels: cells of different users share a shard process. BroadcastChannel and postMessageToThread
+  // let a stored payload in a victim's cell hand data to an attacker's cell on the same shard (reproduced), and
+  // locks.query() exposes lock names held by other cells.
+  'node:worker_threads': ['Worker', 'BroadcastChannel', 'postMessageToThread', 'locks'], // nested workers: escape the cell's memory cap
   'node:v8': ['setFlagsFromString', 'writeHeapSnapshot', 'getHeapSnapshot', 'setHeapSnapshotNearHeapLimit'], // process-wide V8 flags, heap dumps
   'node:os': ['setPriority', 'userInfo', 'networkInterfaces', 'hostname'], // changing host priority, exposing host info
   'node:trace_events': ['createTracing'],
@@ -83,6 +86,8 @@ export function sealCell({ wasm = false } = {}) {
   lock(process, 'title', 'lootless-cell');
   // cells do not need shared memory (a cross-thread sharing channel + high-resolution timer)
   lock(globalThis, 'SharedArrayBuffer', undefined);
+  lock(globalThis, 'BroadcastChannel', undefined);
+  if (globalThis.navigator && 'locks' in globalThis.navigator) lock(globalThis.navigator, 'locks', undefined);
   // also update already-created built-in ESM namespaces to the sealed values
   process.getBuiltinModule('node:module').syncBuiltinESMExports();
 }

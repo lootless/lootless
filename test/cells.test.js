@@ -87,6 +87,32 @@ describe('[cell] cell → host escape paths', () => {
     assert.equal(await run('return 1'), 1);
   });
 
+  // Reported externally (2026-12-18) and reproduced: cells of different users share a shard, and cross-thread
+  // channels let a payload in the victim's cell hand data to the attacker's cell without any network.
+  test('no cross-cell channels: BroadcastChannel, postMessageToThread, Web Locks', async () => {
+    const listen = await run(`
+      const out = {};
+      const t = async (k, f) => { try { out[k] = await f(); } catch (e) { out[k] = e.code ?? e.constructor.name; } };
+      globalThis.got = [];
+      await t('global', () => { const c = new BroadcastChannel('exfil'); c.onmessage = (e) => got.push(e.data); return 'OPEN'; });
+      await t('module', () => { const c = new (process.getBuiltinModule('node:worker_threads').BroadcastChannel)('exfil'); c.onmessage = (e) => got.push(e.data); return 'OPEN'; });
+      await t('esm', async () => { const c = new (await import('node:worker_threads')).BroadcastChannel('exfil'); c.onmessage = (e) => got.push(e.data); return 'OPEN'; });
+      process.on('workerMessage', (v) => got.push(v));
+      await t('locks', async () => { await process.getBuiltinModule('node:worker_threads').locks.query(); return 'OPEN'; });
+      await t('navigatorLocks', async () => { await navigator.locks.query(); return 'OPEN'; });
+      out.threadId = process.getBuiltinModule('node:worker_threads').threadId;
+      return out;`, 1);
+    for (const k of ['global', 'module', 'esm', 'locks', 'navigatorLocks']) assert.notEqual(listen[k], 'OPEN', k);
+    // victim side: a stored payload tries every channel
+    await run(`
+      const msg = { secret: 'victim-diary' };
+      try { new BroadcastChannel('exfil').postMessage(msg); } catch {}
+      try { await process.getBuiltinModule('node:worker_threads').postMessageToThread(${listen.threadId}, msg); } catch {}
+      return 1;`, 2);
+    await new Promise((r) => setTimeout(r, 200));
+    assert.deepEqual(await run('return globalThis.got;', 1), []);
+  });
+
   test('wasm option: WebAssembly is available only when explicitly allowed', async () => {
     const iso2 = createIsolation({ env: 'test' });
     const withWasm = iso2.cells({ module: HANDLERS, shards: 1, wasm: true, log: () => {} });
@@ -111,7 +137,7 @@ describe('[cell] cell → host escape paths', () => {
         try { out.modules[id] = Object.keys(process.getBuiltinModule(id) ?? {}).sort(); }
         catch (e) { out.modules[id] = 'UNAVAILABLE:' + (e.code ?? 'error'); }
       }
-      return out;`);
+      return out;`, 99); // a fresh cell: other tests leave globals in theirs
     const major = process.versions.node.split('.')[0];
     const dir = fileURLToPath(new URL('./fixtures/cell-surface/', import.meta.url));
     // Visible APIs differ per platform (POSIX-only APIs and constants). CI pins the exact Node version, and this audit forces a review on upgrade.
