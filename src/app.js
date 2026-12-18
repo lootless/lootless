@@ -164,6 +164,17 @@ class Context {
     this.res.end();
   }
 
+  /**
+   * The signed-in user on a public route, or null: runs authenticate() on demand (private routes already set ctx.user).
+   * For pages that show a sign-in form to visitors and content to users.
+   */
+  async authenticate() {
+    if (this.user !== null) return this.user;
+    const user = this.app._authenticate ? await this.app._authenticate(this) : null;
+    this.user = user === undefined || user === false ? null : user;
+    return this.user;
+  }
+
   /** Return the CSRF token (issuing the cookie if needed). Put it in forms as <input type="hidden" name="_csrf">. */
   csrfToken() {
     const existing = this.cookies.get('csrf');

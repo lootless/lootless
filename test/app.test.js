@@ -248,3 +248,15 @@ test('rate limits group IPv6 clients by /64 (internal audit, 2026-12-18)', async
   for (let i = 0; i < 5; i++) results.push(limiter.hit(`2001:db8:1:2::${(i + 1).toString(16)}`).ok);
   assert.deepEqual(results, [true, true, true, false, false]);
 });
+
+test('ctx.authenticate() finds the user on a public route, or returns null', async () => {
+  const t = await start((app) => {
+    app.get('/', { public: true }, async (ctx) => ({ before: ctx.user, user: await ctx.authenticate(), again: await ctx.authenticate() }));
+  }, { authenticate: (ctx) => (ctx.req.headers['x-user'] === 'alice' ? { id: 1, name: 'alice' } : null) });
+  try {
+    assert.deepEqual((await t.request('GET', '/', { headers: { 'x-user': 'alice' } })).json, { before: null, user: { id: 1, name: 'alice' }, again: { id: 1, name: 'alice' } });
+    assert.deepEqual((await t.request('GET', '/')).json, { before: null, user: null, again: null });
+  } finally {
+    await t.close();
+  }
+});

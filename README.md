@@ -114,7 +114,7 @@ const pool = iso.pool({ module: new URL('./handlers.js', import.meta.url) });
 app.get('/notes', { isolate: { pool, handler: 'listNotes', ops: ['notes.list'] } });
 ```
 
-There are three isolation tiers, chosen per route:
+There are three isolation tiers, chosen per route ([how to choose, and what each costs at scale](docs/TIERS.md)):
 
 | | `iso.wasm()` wasm tier | `iso.pool()` process tier | `iso.cells()` cell tier |
 |---|---|---|---|
@@ -348,12 +348,13 @@ Limits: Shield is a filter, not isolation. A vulnerability whose request looks n
 ## Running
 
 ```bash
-npm test          # 256 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
+npm test          # 258 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
 npm run test:os   # Docker: attack suite against a network-less sandbox host (network and memory isolation)
 npm run bench     # isolation performance
 npm run bench:per-request   # per-request isolation: wasm vs cell vs process
 sh wasm/build.sh  # rebuild the wasm engine (Docker); the hash must match src/isolation/wasm-engine.js
 npm run example   # guestbook example → http://localhost:3000
+npm run example:notes   # notes: sign-in, isolated API, broker.resource, Vault → http://localhost:3000
 ```
 
 ## Limitations
