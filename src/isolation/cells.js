@@ -6,7 +6,14 @@
 // If a cell escape (V8 bug, etc.) happens, the damage is confined to that shard process: the users currently assigned to that shard,
 // and their short-lived capabilities only. More shards shrink the blast radius; with 1 user per shard
 // the boundary equals the process tier.
+//
+// Crash quarantine: a cell that escapes its isolate, tampers with the shard's channel, or exhausts the sandbox host's memory
+// can kill its shard, and with fixed hash placement it could do so again and again to the same neighbours. So when a shard
+// dies unexpectedly, every session it held is moved to a randomly chosen quarantine shard. Each further crash clears the
+// suspects that were elsewhere and splits the rest again, so the attacker keeps fewer neighbours; a quarantine shard that dies holding a single suspect points at
+// that session, which is then refused for quarantineMs. Suspects leave quarantine after quarantineMs without another crash.
 import { fork } from 'node:child_process';
+import { randomInt } from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import path from 'node:path';
 import { HttpError } from '../errors.js';
@@ -21,7 +28,10 @@ const SRC_DIR = fileURLToPath(new URL('..', import.meta.url));
 const KEYS = new Set([
   'module', 'allowRead', 'shards', 'cellMemoryMb', 'externalMemoryMb', 'maxCellsPerShard', 'shardMemoryMb',
   'idleMs', 'maxRequests', 'timeoutMs', 'maxMessageBytes', 'logBytes', 'log', 'wasm', 'watchdogMs', 'warmCells', 'remote', 'unsafeLocal',
+  'quarantineShards', 'quarantineMs',
 ]);
+/** Upper bound on remembered suspects and refused sessions (oldest forgotten first). */
+const MAX_TRACKED = 100_000;
 
 /** djb2: session -> shard assignment (users cannot choose the session value: session = authenticated user id) */
 function hash(s) {
@@ -36,6 +46,13 @@ export class CellPool {
   #broker;
   #onEvent;
   #shards;
+  /** quarantine shards, spawned on first use */
+  #quarantine;
+  /** session -> { q: quarantine shard index, until } */
+  #suspects = new Map();
+  /** session -> until: proven to have crashed a shard on its own */
+  #refused = new Map();
+  #caseSeq = 0;
   #seq = 0;
   #closed = false;
   #launch;
@@ -62,6 +79,8 @@ export class CellPool {
       logBytes: positiveInt('cells.logBytes', options.logBytes ?? 16 * 1024),
       watchdogMs: positiveInt('cells.watchdogMs', options.watchdogMs ?? 100),
       warmCells: options.warmCells ?? 2,
+      quarantineShards: positiveInt('cells.quarantineShards', options.quarantineShards ?? 4),
+      quarantineMs: positiveInt('cells.quarantineMs', options.quarantineMs ?? 15 * 60_000),
       wasm: options.wasm === true,
       log: options.log ?? ((line) => process.stderr.write(`${line}\n`)),
     };
@@ -73,6 +92,7 @@ export class CellPool {
     this.#broker = broker;
     this.#onEvent = onEvent;
     this.#shards = Array.from({ length: this.#o.shards }, (_, i) => this.#spawn(i));
+    this.#quarantine = new Array(this.#o.quarantineShards).fill(null);
   }
 
   /** Broker op access ('read' | 'write' | undefined), used to validate routes at definition time */
@@ -82,7 +102,7 @@ export class CellPool {
 
   /** Dispose of the cell assigned to a session (fresh sandboxes, transformers) */
   release(session) {
-    const shard = this.#shards[hash(session) % this.#shards.length];
+    const shard = this.#placed(session);
     if (!shard || shard.dead) return;
     shard.sessions.delete(session);
     this.#send(shard, { t: 'kill', session, reason: 'released' });
@@ -93,10 +113,11 @@ export class CellPool {
   }
 
   get stats() {
-    return { shards: this.#shards.length, cells: this.#shards.reduce((n, s) => n + s.sessions.size, 0) };
+    const live = [...this.#shards, ...this.#quarantine].filter(Boolean);
+    return { shards: this.#shards.length, cells: live.reduce((n, s) => n + s.sessions.size, 0), suspects: this.#suspects.size, refused: this.#refused.size };
   }
 
-  #spawn(index) {
+  #spawn(index, quarantined = false) {
     const o = this.#o;
     const shardConfig = {
       cellMemoryMb: o.cellMemoryMb, externalMemoryMb: o.externalMemoryMb, maxCells: o.maxCellsPerShard,
@@ -117,7 +138,7 @@ export class CellPool {
       serialization: 'json',
       stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
     });
-    const shard = { index, child, sessions: new Set(), pending: new Map(), dead: false, logWindow: 0, logLeft: 0, logNotice: false, channel: new SecureChannel('app') };
+    const shard = { index, quarantined, child, sessions: new Set(), pending: new Map(), dead: false, logWindow: 0, logLeft: 0, logNotice: false, channel: new SecureChannel('app') };
     for (const s of [child.stdout, child.stderr]) {
       s.on('data', (c) => {
         if (!this.#allowLog(shard, c.length)) return;
@@ -154,11 +175,69 @@ export class CellPool {
     return true;
   }
 
+  /** The shard a session is placed on now, without spawning (expired quarantine entries are dropped). */
+  #placed(session) {
+    const s = this.#suspects.get(session);
+    if (s && s.until <= Date.now()) this.#clear(session, s);
+    else if (s) return this.#quarantine[s.q];
+    return this.#shards[hash(session) % this.#shards.length];
+  }
+
   #shardFor(session) {
+    const until = this.#refused.get(session);
+    if (until !== undefined) {
+      if (until > Date.now()) throw new HttpError(503, 'Service unavailable');
+      this.#refused.delete(session);
+    }
+    this.#placed(session);
+    const s = this.#suspects.get(session);
+    if (s) {
+      if (!this.#quarantine[s.q] || this.#quarantine[s.q].dead) this.#quarantine[s.q] = this.#spawn(`q${s.q}`, true);
+      return this.#quarantine[s.q];
+    }
     const i = hash(session) % this.#shards.length;
     if (this.#shards[i].dead) this.#shards[i] = this.#spawn(i);
     return this.#shards[i];
   }
+
+  /**
+   * A shard died without being asked to. Its sessions become one case of suspects, scattered over quarantine shards.
+   * When a quarantine shard dies, the culprit was among its sessions: suspects of the same case placed elsewhere are
+   * cleared, and the shard's sessions are scattered again, so every crash shrinks the group the culprit can hurt.
+   */
+  #quarantineAfterCrash(shard, sessions) {
+    if (sessions.length === 0) return;
+    const until = Date.now() + this.#o.quarantineMs;
+    const remember = (map, key, value) => {
+      map.delete(key);
+      map.set(key, value);
+      if (map.size > MAX_TRACKED) map.delete(map.keys().next().value);
+    };
+    const crashed = new Set(sessions);
+    const cases = new Set(sessions.map((x) => this.#suspects.get(x)?.case).filter((c) => c !== undefined));
+    for (const [session, s] of this.#suspects) {
+      if (cases.has(s.case) && !crashed.has(session)) this.#clear(session, s);
+    }
+    // Alone on a shard that died after an earlier crash already pointed at it. (One crash is not proof on its own:
+    // the sandbox host restarting kills every shard.)
+    if (sessions.length === 1 && this.#suspects.has(sessions[0])) {
+      this.#suspects.delete(sessions[0]);
+      remember(this.#refused, sessions[0], until);
+      this.#onEvent({ type: 'cell_session_refused', session: sessions[0], shard: shard.index });
+      return;
+    }
+    const kase = ++this.#caseSeq;
+    for (const session of sessions) remember(this.#suspects, session, { q: randomInt(this.#o.quarantineShards), until, case: kase });
+    this.#onEvent({ type: 'shard_crashed', shard: shard.index, quarantined: sessions.length });
+  }
+
+  /** Take a session out of quarantine; its cell on the quarantine shard is disposed of. */
+  #clear(session, s) {
+    this.#suspects.delete(session);
+    const old = this.#quarantine[s.q];
+    if (old && !old.dead && old.sessions.delete(session)) this.#send(old, { t: 'kill', session, reason: 'released' });
+  }
+
 
   async run({ user, session, handler, ops, request }) {
     if (this.#closed) throw new HttpError(503, 'Service unavailable');
@@ -253,6 +332,7 @@ export class CellPool {
 
   #onExit(shard) {
     shard.dead = true;
+    if (!this.#closed) this.#quarantineAfterCrash(shard, [...new Set([...shard.sessions, ...[...shard.pending.values()].map((p) => p.session)])]);
     for (const p of shard.pending.values()) {
       clearTimeout(p.timer);
       p.reject(new HttpError(503, 'Service unavailable'));
@@ -263,6 +343,6 @@ export class CellPool {
 
   async close() {
     this.#closed = true;
-    await Promise.all(this.#shards.map((s) => (s.dead ? null : new Promise((r) => { s.child.once('exit', r); s.child.kill('SIGKILL'); }))));
+    await Promise.all([...this.#shards, ...this.#quarantine].filter(Boolean).map((s) => (s.dead ? null : new Promise((r) => { s.child.once('exit', r); s.child.kill('SIGKILL'); }))));
   }
 }

@@ -231,3 +231,40 @@ describe('[cell] shard IPC channel', () => {
     }
   });
 });
+
+// A cell that can crash its shard (channel tampering, a V8 escape, exhausting the host's memory) used to take the same
+// neighbours down with it on every request, because placement is a fixed hash. Crashed shards now scatter their sessions
+// over quarantine shards, so the culprit loses its neighbours and is refused once it crashes a shard on its own.
+describe('[cell] crash quarantine', () => {
+  test('a user who keeps crashing shards ends up alone and refused; other users keep working', async () => {
+    const events = [];
+    const iso = createIsolation({ env: 'test', onEvent: (e) => events.push(e) });
+    const cells = iso.cells({ module: HANDLERS, shards: 1, quarantineShards: 2, timeoutMs: 5_000, log: () => {} });
+    const crash = `process.getBuiltinModule('node:fs').writeSync(3, JSON.stringify({ t: 'x', c: 'AAAA' }) + '\\n'); await new Promise((r) => setTimeout(r, 3000)); return 'survived'`;
+    const run = (user, code = 'return ctx.user.id') =>
+      cells.run({ user: { id: user }, session: String(user), handler: 'rce', ops: [], request: { body: { code } } }).catch((e) => ({ err: e.status }));
+    const innocents = [2, 3, 4, 5, 6, 7, 8, 9];
+    try {
+      await cells.warm();
+      let crashes = 0;
+      let refused = false;
+      for (let round = 0; round < 12 && !refused; round++) {
+        await Promise.all(innocents.map((u) => run(u)));
+        const r = await run(1, crash);
+        if (r.err === 503 && events.some((e) => e.type === 'cell_session_refused' && e.session === '1')) refused = true;
+        else crashes++;
+      }
+      assert.ok(refused, 'the attacker must end up refused');
+      assert.ok(crashes <= 8, `too many crashes before the attacker was isolated: ${crashes}`);
+      // refused without reaching any shard: no new crash
+      const before = events.filter((e) => e.type === 'shard_crashed' || e.type === 'shard_channel_tampered').length;
+      assert.equal((await run(1)).err, 503);
+      assert.equal(events.filter((e) => e.type === 'shard_crashed' || e.type === 'shard_channel_tampered').length, before);
+      // every other user still gets served
+      assert.deepEqual(await Promise.all(innocents.map((u) => run(u))), innocents);
+      assert.ok(!events.some((e) => e.type === 'cell_session_refused' && e.session !== '1'), 'no innocent user may be refused');
+    } finally {
+      await iso.close();
+    }
+  });
+});
