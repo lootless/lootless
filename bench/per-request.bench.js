@@ -12,6 +12,8 @@ const iso = createIsolation({ env: 'test' });
 iso.broker.define('notes.list', { access: 'read', owner: (n) => n.owner }, (cap) => notes.filter((n) => n.owner === cap.sub));
 const cells = iso.cells({ module: MODULE, shards: 4, warmCells: 8, maxRequests: 1_000_000, log: () => {} });
 const procs = iso.pool({ module: MODULE, size: 8, maxRequests: 1_000_000, log: () => {} });
+const wasm = iso.wasm({ source: new URL('../test/fixtures/wasm-handlers.js', import.meta.url), instances: 16 });
+await wasm.warm();
 await cells.warm();
 await procs.warm();
 
@@ -23,6 +25,7 @@ const app = createApp({
 app.get('/plain', {}, (ctx) => notes.filter((n) => n.owner === String(ctx.user.id)));
 app.get('/cell-user', { isolate: { pool: cells, handler: 'listNotes', ops: ['notes.list'] } });
 app.get('/cell-request', { isolate: { pool: cells, handler: 'listNotes', ops: ['notes.list'], fresh: true } });
+app.get('/wasm-request', { isolate: { pool: wasm, handler: 'listNotes', ops: ['notes.list'] } });
 app.get('/process-request', { isolate: { pool: procs, handler: 'listNotes', ops: ['notes.list'], fresh: true } });
 const server = await app.listen(0);
 const port = server.address().port;
@@ -38,7 +41,7 @@ const req = (path, user) => new Promise((resolve, reject) => {
 const pct = (a, p) => a.sort((x, y) => x - y)[Math.floor(a.length * p)].toFixed(2);
 
 const rows = [];
-for (const path of ['/plain', '/cell-user', '/cell-request', '/process-request']) {
+for (const path of ['/plain', '/cell-user', '/cell-request', '/wasm-request', '/process-request']) {
   for (let i = 0; i < 50; i++) await req(path, i % 50); // warm-up
   await new Promise((r) => setTimeout(r, 1500)); // let pools refill
   const lat = [];

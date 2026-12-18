@@ -51,3 +51,14 @@ jobs:
       - run: npm run test:os
       - if: always()
         run: docker compose -f test/os/compose.yaml down -v
+
+  # Supply chain: rebuild the wasm engine from pinned sources and fail if the committed binary differs.
+  wasm-reproducible:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: sh wasm/build.sh
+      - run: git diff --exit-code -- src/isolation/vendor/quickjs.wasm

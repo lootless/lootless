@@ -2,7 +2,7 @@
 
 > **Get breached. Lose nothing.**
 
-**A secure-by-default web framework and isolation layer for Node.js.** Zero dependencies (Node ≥ 24).
+**A secure-by-default web framework and isolation layer for Node.js.** No npm dependencies (Node ≥ 24). The wasm tier ships a QuickJS engine built reproducibly from pinned sources ([`wasm/build.sh`](wasm/build.sh)); CI rebuilds it and fails if the committed binary differs.
 
 The name: *loot* + *-less*. Instead of promising a wall that stops every attack, Lootless is designed so that code execution gained through a bug reaches as little as possible: no secrets, no network, and only the capability of the request it runs in. The goal and its limits are stated precisely below ([what isolation does not cover](#what-isolation-does-not-cover)).
 
@@ -108,14 +108,31 @@ const pool = iso.pool({ module: new URL('./handlers.js', import.meta.url) });
 app.get('/notes', { isolate: { pool, handler: 'listNotes', ops: ['notes.list'] } });
 ```
 
-There are two isolation tiers, chosen per route:
+There are three isolation tiers, chosen per route:
 
-| | `iso.pool()` process tier | `iso.cells()` cell tier |
-|---|---|---|
-| Unit | one OS process per user | one V8 isolate per user, inside a shard process |
-| Memory per user | about 38MB | about 10MB |
-| Blast radius of an escape | that user | users currently assigned to the same shard |
-| Use for | payments, personal data | regular routes |
+| | `iso.wasm()` wasm tier | `iso.pool()` process tier | `iso.cells()` cell tier |
+|---|---|---|---|
+| Unit | a fresh QuickJS runtime **per request**, in a WebAssembly instance capped at 64MB | one OS process per user | one V8 isolate per user, inside a shard process |
+| What exists inside | ECMAScript built-ins and `ctx.broker` only, by construction | Node, restricted by the permission model | Node, restricted by sealing |
+| Capability token inside the sandbox | never | yes (per request, short-lived) | yes (per request, short-lived) |
+| State across requests | none | per user (unless `fresh`) | per user (unless `fresh`) |
+| Per-request isolation cost (measured) | p50 1.3ms, ~860 req/s | p50 ~7ms, ~130 req/s | p50 ~5ms, ~130 req/s |
+| Handlers | plain JavaScript, no imports or Node APIs | any Node module | any Node module |
+| Use for | most handlers: per-request isolation at low cost | payments, personal data | handlers that need Node or npm |
+
+The wasm tier needs no deny list: Node APIs, timers, network, and module loading are absent, not sealed. A payload cannot persist (every request gets a new runtime), cannot steal a token (the host attaches it to broker calls), and is bounded in memory by the binary and in CPU by thread-CPU budgets. Its trade-offs: QuickJS is an interpreter, much slower than V8 for heavy computation, and handlers must be self-contained JavaScript.
+
+```js
+// handlers.wasm.js — read as text and run inside the sandbox; Node never imports it
+const handlers = {
+  listNotes: (ctx) => ctx.broker.call('notes.list'),
+};
+```
+
+```js
+const w = iso.wasm({ source: new URL('./handlers.wasm.js', import.meta.url) });
+app.get('/notes', { isolate: { pool: w, handler: 'listNotes', ops: ['notes.list'] } });
+```
 
 Cells seal process-wide APIs (V8 flags, kill, nested workers, sqlite, and more). Sealing is a deny list, so an **API surface audit test** compares every API visible inside a cell with a reviewed snapshot. A Node upgrade that adds a new API fails the test until it is reviewed.
 
@@ -144,6 +161,7 @@ const html = await md.run('renderMarkdown', comment.text);   // no capability, n
 
 - **Second-order payloads.** A payload stored in shared data (a comment, a message, an uploaded file) runs in the *victim's* sandbox with the *victim's* capability when the victim's handler processes it. It cannot reach other users, but it can use whatever the route grants. A read route holds only read ops, and without a network there is no channel out. In a shared (non-fresh) sandbox, though, the payload can wait for the victim's later write requests and reuse them. The attack suite includes a control test that demonstrates exactly this. Use `fresh` or a transformer for any route that interprets other users' data.
 - **The Node permission model is not a security boundary.** Node's documentation says it does not protect against malicious code. In Lootless it is one layer. The boundary is the container: a remote sandbox host with no network, no secrets, and a read-only filesystem. In production, local (non-remote) isolation refuses to start unless you pass `unsafeLocal: true`.
+- **The wasm tier shares linear memory between sequential requests in one instance.** In-flight requests never share an instance, and instances are recycled, but a QuickJS memory-safety bug could expose leftovers of an earlier request in the same instance. The engine runs inside the host process unless you run it on the sandbox host.
 - **Cells share a process.** The cell tier's sealing is a deny list, and the API surface audit catches new APIs, not V8 memory-safety bugs. A V8 escape reaches every user currently assigned to that shard (and their short-lived capabilities). Use the process tier for high-assurance routes.
 - **The main process is not isolated.** The router, parsers, authentication, and brokers run with full privileges; only handler code is isolated. Authorization moves into broker functions; it does not disappear. Keep brokers small and declare `owner` on every op that returns per-user data.
 - **Cost.** About 38MB per active user in the process tier, about 10MB in the cell tier. Isolate the routes that need it, not everything.
@@ -166,9 +184,11 @@ Every security claim above is backed by a test in [`test/`](test/); the attack s
 ## Running
 
 ```bash
-npm test          # 145 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
+npm test          # 158 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
 npm run test:os   # Docker: attack suite against a network-less sandbox host (network and memory isolation)
 npm run bench     # isolation performance
+npm run bench:per-request   # per-request isolation: wasm vs cell vs process
+sh wasm/build.sh  # rebuild the wasm engine (Docker); the hash must match src/isolation/wasm.js
 npm run example   # guestbook example → http://localhost:3000
 ```
 

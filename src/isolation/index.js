@@ -3,12 +3,13 @@ import { CapabilityIssuer, CapabilityVerifier } from './capability.js';
 import { Broker } from './broker.js';
 import { SandboxPool } from './pool.js';
 import { CellPool } from './cells.js';
+import { WasmPool } from './wasm.js';
 
 /**
  * Create the isolation layer.
  *
  *   const iso = createIsolation();
- *   iso.broker.define('notes.list', {}, (cap) => db.notes.filter((n) => n.owner === cap.sub));
+ *   iso.broker.define('notes.list', { access: 'read', owner: (n) => n.owner }, (cap) => db.notes.filter((n) => n.owner === cap.sub));
  *   const pool = iso.pool({ module: new URL('./handlers.js', import.meta.url) });
  *   app.get('/notes', { isolate: { pool, handler: 'list', ops: ['notes.list'] } });
  */
@@ -38,6 +39,16 @@ export function createIsolation({ capability = {}, onEvent = () => {}, env = pro
     pool,
     /** Cell tier: per-user V8 isolate inside a shard process. About 4x lighter and faster, but the boundary is one level weaker. */
     cells,
+    /**
+     * Wasm tier: a fresh QuickJS runtime per request inside a 64MB-capped WebAssembly instance. Dangerous APIs are
+     * absent by construction and the capability never enters the sandbox. Handlers are plain JavaScript (no imports).
+     *   const w = iso.wasm({ source: new URL('./handlers.wasm.js', import.meta.url) });
+     */
+    wasm(options) {
+      const p = new WasmPool(options, deps);
+      pools.add(p);
+      return p;
+    },
     /**
      * Transformer: interpret data written by *other* users (markdown, images, rich text) with no capability at all,
      * in a fresh sandbox per call. A stored (second-order) payload that triggers a parser bug can then only corrupt
@@ -71,6 +82,7 @@ export function createIsolation({ capability = {}, onEvent = () => {}, env = pro
 
 export { SandboxPool } from './pool.js';
 export { CellPool } from './cells.js';
+export { WasmPool, ENGINE_SHA256 } from './wasm.js';
 export { startSandboxHost } from './remote.js';
 export { Broker, BrokerError } from './broker.js';
 export { CapabilityIssuer, CapabilityVerifier, CapabilityError } from './capability.js';
