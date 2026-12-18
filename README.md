@@ -168,6 +168,7 @@ const html = await md.run('renderMarkdown', comment.text);   // no capability, n
 Isolation moves authorization into broker functions, and a broker query missing `AND owner = ?` is still an IDOR. For the common case, a table whose rows belong to one user, let Lootless write the queries:
 
 ```js
+import { s } from 'lootless';
 import { createIsolation, dbAdapters } from 'lootless/isolation';
 import { DatabaseSync } from 'node:sqlite';
 
@@ -185,13 +186,14 @@ iso.broker.resource('notes', {
 - Every generated query carries the owner condition, bound to the capability's user. There is no way to write one without it.
 - Only declared columns are selected or written: a `password_hash` in the same table is never returned, and the owner and id cannot be set by the caller. Ids are generated UUIDs.
 - Values are always bound parameters; table and column names are checked once, at startup, and quoted for the dialect.
-- The broker's `owner` check still runs on every result.
+- Updates and deletes first read the row and check its owner in JavaScript, then write to that stored id. A database that compares more loosely than JavaScript (MySQL's default case- and accent-insensitive collations, trailing spaces, type coercion) therefore fails with an error instead of touching another user's row; reads are covered by the broker's `owner` check. Still give the owner and id columns an exact (binary) comparison.
+- An update changes only the columns it is given; omitted columns keep their values, defaults included. Columns hold scalars only.
 
 Write broker functions by hand for anything else (shared data, joins, aggregates).
 
 ### Checking permissions
 
-`app.permissions()` lists, for every isolated route, the tier and each granted op with its access and scope, and flags risky grants: a reused sandbox that reads other users' data while holding write ops (a stored payload could act with the user's write access), ops that write shared data, routes granted more than five ops, and ops granted to no route. In development the report is printed when the server starts.
+`app.permissions()` returns `{ routes, unused }`: for every isolated route, the tier and each granted op with its access and scope, and flags risky grants: a reused sandbox that reads other users' data while holding write ops (a stored payload could act with the user's write access), ops that write shared data, custom session functions (two users must never share a session), routes granted more than five ops; and ops granted to no route. In development the report is printed when the server starts.
 
 `lootless/testing` checks the rest in your test suite:
 
@@ -200,15 +202,19 @@ import { asUser, checkCrossUser } from 'lootless/testing';
 
 await asUser(iso, 'alice').call('notes.create', { title: 'hi' });          // call an op as a user, with a real capability
 
-// seed data as one user, then read, change, and delete it as another
-assert.deepEqual((await checkCrossUser(iso, { resource: 'notes', sample: { title: 'private', body: 'diary' } })).problems, []);
+// seed data as one user, then read, change, and delete it as another; the owner's row must come back unchanged
+assert.deepEqual((await checkCrossUser(iso, { resource: 'notes', sample: { title: 'private', body: 'diary' }, change: { title: 'other' } })).problems, []);
 
-// hand-written ops: seed, then try each op as the other user; a result containing the marker is a leak
+// hand-written ops: seed, then try each op as the other user; a result containing the marker is a leak,
+// and verify() checks that the owner's data is intact afterwards
 await checkCrossUser(iso, {
   seed: (owner, marker) => owner.call('orders.create', { note: marker }),
-  attempts: [{ op: 'orders.get', args: (order) => ({ id: order.id }) }, { op: 'orders.search', args: { q: 'lootless-marker' } }],
+  attempts: [{ op: 'orders.get', args: (order) => ({ id: order.id }) }, { op: 'orders.cancel', args: (order) => ({ id: order.id }) }],
+  verify: async (owner, order) => (await owner.call('orders.get', { id: order.id })).status === 'open' || 'cancelled by another user',
 });
 ```
+
+It also reports what it could not test: attempts the broker refused before the op ran (a typo in an op name, invalid args) and changes it had no way to read back.
 
 ### What isolation does not cover
 
@@ -330,7 +336,7 @@ Limits: Shield is a filter, not isolation. A vulnerability whose request looks n
 ## Running
 
 ```bash
-npm test          # 248 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
+npm test          # 253 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
 npm run test:os   # Docker: attack suite against a network-less sandbox host (network and memory isolation)
 npm run bench     # isolation performance
 npm run bench:per-request   # per-request isolation: wasm vs cell vs process

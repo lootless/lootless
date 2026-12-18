@@ -9,7 +9,7 @@
 // - encrypted columns are sealed and opened with the vault scoped to that user (field name "table.column").
 // The broker's owner check still runs on every result as a second line.
 import { randomUUID } from 'node:crypto';
-import { Sql } from '../sql.js';
+import { Sql, checkValue } from '../sql.js';
 import { s, toSchema } from '../validate.js';
 
 const KEYS = new Set(['db', 'table', 'id', 'owner', 'columns', 'select', 'encrypted', 'ops', 'list']);
@@ -27,7 +27,8 @@ function ident(name, what) {
 const quote = (dialect, name) => new Sql([dialect === 'mysql' ? `\`${name}\`` : `"${name}"`], []);
 const join = (parts, sep) => parts.reduce((acc, p, i) => (i === 0 ? p : new Sql([...acc.chunks.slice(0, -1), acc.chunks.at(-1) + sep + p.chunks[0], ...p.chunks.slice(1)], [...acc.params, ...p.params])), new Sql([''], []));
 const raw = (text) => new Sql([text], []);
-const val = (v) => new Sql(['', ''], [v]);
+// the same rule as the sql tag: scalars only (some drivers expand arrays and objects into SQL)
+const val = (v) => new Sql(['', ''], [checkValue(v)]);
 const cat = (...parts) => parts.reduce((acc, p) => new Sql([...acc.chunks.slice(0, -1), acc.chunks.at(-1) + p.chunks[0], ...p.chunks.slice(1)], [...acc.params, ...p.params]), new Sql([''], []));
 
 export function defineResource(broker, name, options) {
@@ -44,6 +45,7 @@ export function defineResource(broker, name, options) {
   if (!columns || typeof columns !== 'object' || Object.keys(columns).length === 0) throw new TypeError(`[lootless] resource ${name}: columns must declare at least one column with its schema`);
   const cols = Object.keys(columns).map((c) => ident(c, 'column'));
   for (const c of cols) if (c === idCol || c === ownerCol) throw new Error(`[lootless] resource ${name}: "${c}" is set by the resource and cannot be a writable column`);
+  if (cols.includes('id')) throw new Error(`[lootless] resource ${name}: a column named "id" would clash with the id argument of get, update, and delete`);
   const schemas = Object.fromEntries(cols.map((c) => [c, toSchema(columns[c])]));
   const extra = (options.select ?? []).map((c) => ident(c, 'select'));
   const encrypted = new Set(options.encrypted ?? []);
@@ -78,6 +80,17 @@ export function defineResource(broker, name, options) {
     const [row] = await run(cat(raw('SELECT '), selected, raw(' FROM '), T, raw(' '), byId(id, cap), raw(' LIMIT 1')));
     return reveal(row ?? null, vault);
   };
+  // Writes go only to a row read first and checked here. The database's comparison may be looser than ours
+  // (case- or accent-insensitive collations, trailing-space padding, type affinity), so it never decides ownership
+  // alone: a row it matched for another user is an error, and the write then targets the stored id.
+  const ownRow = async (cap, id) => {
+    const rows = await run(cat(raw('SELECT '), q(idCol), raw(', '), q(ownerCol), raw(' FROM '), T, raw(' '), byId(id, cap), raw(' LIMIT 2')));
+    if (rows.some((r) => String(r[ownerCol]) !== cap.sub)) {
+      throw Object.assign(new Error(`broker: ${name} matched another user's row (make the owner column compare exactly)`), { reason: 'cross_user_result', status: 500 });
+    }
+    return rows.length === 1 ? rows[0] : null;
+  };
+  const stored = (row, cap) => cat(raw('WHERE '), q(idCol), raw(' = '), val(row[idCol]), raw(' AND '), mine(cap));
   const def = (op, access, args, fn) => broker.define(`${name}.${op}`, { access, owner: (row) => row[ownerCol], args }, fn);
   const idArg = s.string({ min: 1, max: 100 });
 
@@ -102,23 +115,27 @@ export function defineResource(broker, name, options) {
     });
   }
   if (ops.includes('update')) {
-    const partial = Object.fromEntries(cols.map((c) => [c, schemas[c]._optional ? schemas[c] : schemas[c].optional()]));
+    // every column optional and without its default: an omitted column keeps its value
+    const partial = Object.fromEntries(cols.map((c) => [c, Object.assign(Object.create(Object.getPrototypeOf(schemas[c])), schemas[c], { _optional: true, _default: undefined })]));
     def('update', 'write', { id: idArg, ...partial }, async (cap, { id, ...args }, { vault }) => {
+      const row = await ownRow(cap, id);
+      if (!row) return null;
+      const rowId = String(row[idCol]); // seal with the stored id, the one reads open with
       const set = [];
       for (const c of cols) {
         if (args[c] === undefined) continue;
-        set.push(cat(q(c), raw(' = '), val(encrypted.has(c) ? await vault.seal(field(c), id, args[c]) : args[c])));
+        set.push(cat(q(c), raw(' = '), val(encrypted.has(c) ? await vault.seal(field(c), rowId, args[c]) : args[c])));
       }
-      if (set.length === 0) return getRow(cap, id, vault);
-      await run(cat(raw('UPDATE '), T, raw(' SET '), join(set, ', '), raw(' '), byId(id, cap)));
-      return getRow(cap, id, vault);
+      if (set.length > 0) await run(cat(raw('UPDATE '), T, raw(' SET '), join(set, ', '), raw(' '), stored(row, cap)));
+      return getRow(cap, row[idCol], vault);
     });
   }
   if (ops.includes('delete')) {
     def('delete', 'write', { id: idArg }, async (cap, { id }) => {
-      const [row] = await run(cat(raw('SELECT '), q(idCol), raw(' FROM '), T, raw(' '), byId(id, cap), raw(' LIMIT 1')));
-      if (row) await run(cat(raw('DELETE FROM '), T, raw(' '), byId(id, cap)));
-      return { [idCol]: id, [ownerCol]: cap.sub, deleted: Boolean(row) };
+      const row = await ownRow(cap, id);
+      if (!row) return { [idCol]: id, [ownerCol]: cap.sub, deleted: false };
+      await run(cat(raw('DELETE FROM '), T, raw(' '), stored(row, cap)));
+      return { [idCol]: row[idCol], [ownerCol]: row[ownerCol], deleted: true };
     });
   }
   return { ops: ops.map((op) => `${name}.${op}`), id: idCol };

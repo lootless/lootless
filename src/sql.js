@@ -16,7 +16,7 @@ class Identifier {
  * expand them into SQL structure, e.g. `{a: 1}` → `a = 1`, causing structure injection (same class as Django CVE-2025-64459).
  * For lists, use sql.in([...]) explicitly.
  */
-function checkValue(v) {
+export function checkValue(v) {
   const t = typeof v;
   if (v === null || t === 'string' || t === 'boolean' || t === 'bigint') return v;
   if (t === 'number') {

@@ -584,8 +584,8 @@ export class App {
 
   /**
    * What every isolated route may do, and what looks risky. Printed in development when the server starts.
-   *   [{ method, path, tier, handler, fresh, ops: [{ op, access, scope, resource? }], warnings: [] }]
-   * plus { unused: [...] }: ops defined on a broker but granted to no route.
+   *   { routes: [{ method, path, tier, handler, fresh, ops: [{ op, access, scope, resource? }], warnings: [] }],
+   *     unused: [ops defined on a broker but granted to no route] }
    */
   permissions() {
     const routes = [];
@@ -604,18 +604,18 @@ export class App {
         warnings.push('reads data other users wrote and holds write ops in a reused sandbox: a stored payload could act with this user\'s write access. Use fresh: true, or a transformer for the shared data');
       }
       for (const o of writes) if (o.scope === 'shared') warnings.push(`${o.op} writes shared data: make sure it cannot change what other users wrote`);
+      if (iso.session) warnings.push('custom session function: make sure it never gives two users the same session, or they share a sandbox');
       if (ops.length > 5) warnings.push(`grants ${ops.length} ops: a route should hold only the ops its handler uses`);
       routes.push({ method: r.method, path: r.pattern, tier: pool.tier ?? 'unknown', handler: iso.handler, fresh: iso.fresh === true, ops, warnings });
     }
-    routes.unused = [...known].filter((op) => !granted.has(op)).sort();
-    return routes;
+    return { routes, unused: [...known].filter((op) => !granted.has(op)).sort() };
   }
 
   /** The permission report as text (one block per route). */
   formatPermissions() {
     const report = this.permissions();
     const lines = [];
-    for (const r of report) {
+    for (const r of report.routes) {
       lines.push(`${r.method} ${r.path}  [${r.tier}${r.fresh ? ', fresh' : ''}] handler ${r.handler}`);
       for (const o of r.ops) lines.push(`    ${o.op.padEnd(28)} ${(o.access ?? '?').padEnd(5)} ${o.scope ?? ''}${o.resource ? ` (resource ${o.resource})` : ''}`);
       for (const w of r.warnings) lines.push(`    ! ${w}`);

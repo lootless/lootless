@@ -105,6 +105,51 @@ describe('broker.resource', () => {
     assert.ok(seen.filter((x) => x.text.startsWith('SELECT')).every((x) => /WHERE .*owner_id.* = (\$\d|\?)/.test(x.text)));
   });
 
+  // The following were found by an internal audit (2026-12-18).
+  test('update leaves omitted columns alone, even those with a default', async () => {
+    const iso = createIsolation({ env: 'test' });
+    const db = new DatabaseSync(':memory:');
+    db.exec('CREATE TABLE posts (id TEXT PRIMARY KEY, owner_id TEXT, title TEXT, status TEXT)');
+    iso.broker.resource('posts', { db: dbAdapters.sqlite(db), owner: 'owner_id', columns: { title: s.string(), status: s.enum(['draft', 'published']).default('draft') } });
+    const u = asUser(iso, 'u');
+    const p = await u.call('posts.create', { title: 't', status: 'published' });
+    assert.equal((await u.call('posts.update', { id: p.id, title: 't2' })).status, 'published');
+    assert.equal((await u.call('posts.create', { title: 'x' })).status, 'draft');
+  });
+
+  test('a write never reaches another user\'s row, even where the database compares loosely', async () => {
+    const iso = createIsolation({ env: 'test' });
+    const db = new DatabaseSync(':memory:');
+    // NOCASE stands in for MySQL's default case- and accent-insensitive collations
+    db.exec('CREATE TABLE notes (id TEXT PRIMARY KEY, owner_id TEXT COLLATE NOCASE, title TEXT)');
+    iso.broker.resource('notes', { db: dbAdapters.sqlite(db), owner: 'owner_id', columns: { title: s.string() } });
+    const n = await asUser(iso, 'alice').call('notes.create', { title: 'alice private' });
+    const impostor = asUser(iso, 'Alice');
+    for (const op of ['get', 'update', 'delete']) {
+      await assert.rejects(impostor.call(`notes.${op}`, { id: n.id, ...(op === 'update' ? { title: 'pwned' } : {}) }), (e) => e.reason === 'cross_user_result');
+    }
+    assert.deepEqual({ ...db.prepare('SELECT owner_id, title FROM notes').get() }, { owner_id: 'alice', title: 'alice private' });
+  });
+
+  test('encrypted columns are sealed with the stored id, however the caller spells it', async () => {
+    const vault = createVault({ env: 'test', keys: [{ id: 'k1', key: generateVaultKey() }], fields: { 'items.body': {} }, store: memoryKeyStore() });
+    const iso = createIsolation({ env: 'test', vault });
+    const db = new DatabaseSync(':memory:');
+    db.exec('CREATE TABLE items (id INTEGER PRIMARY KEY, owner_id TEXT, body TEXT)');
+    db.prepare('INSERT INTO items (id, owner_id, body) VALUES (1, ?, ?)').run('u', await vault.for('u').seal('items.body', '1', 'old'));
+    iso.broker.resource('items', { db: dbAdapters.sqlite(db), owner: 'owner_id', columns: { body: s.string() }, encrypted: ['body'] });
+    const u = asUser(iso, 'u');
+    assert.equal((await u.call('items.update', { id: '1.0', body: 'new' })).body, 'new'); // SQLite matches 1.0 to 1
+    assert.equal((await u.call('items.get', { id: '1' })).body, 'new');
+    assert.equal((await u.call('items.list'))[0].body, 'new');
+  });
+
+  test('only scalars are bound', async () => {
+    const iso = createIsolation({ env: 'test' });
+    iso.broker.resource('t', { db: { dialect: 'mysql', query: async () => [] }, owner: 'o', columns: { tags: s.array(s.string()) } });
+    await assert.rejects(asUser(iso, 'u').call('t.create', { tags: ['a', 'b'] }), /cannot be bound/);
+  });
+
   test('configuration fails closed', () => {
     const iso = createIsolation({ env: 'test' });
     const db = dbAdapters.sqlite(database());
@@ -119,6 +164,7 @@ describe('broker.resource', () => {
     assert.throws(() => iso.broker.resource('h', { ...base, encrypted: ['title'] }), /need createIsolation\(\{ vault \}\)/);
     assert.throws(() => iso.broker.resource('i', { ...base, ops: ['list', 'drop'] }), /unknown op "drop"/);
     assert.throws(() => iso.broker.resource('j', { ...base, list: { orderBy: 'secret' } }), /must be a selected column/);
+    assert.throws(() => iso.broker.resource('k', { ...base, id: 'note_id', columns: { id: s.string() } }), /clash with the id argument/);
   });
 
   test('from inside a sandbox: a handler only reaches its own user\'s rows', async () => {
@@ -159,9 +205,39 @@ describe('checkCrossUser for hand-written ops', () => {
       ],
     });
     assert.equal(report.ok, false);
-    assert.equal(report.problems.length, 2);
+    assert.equal(report.problems.length, 2, report.problems.join('\n'));
     assert.match(report.problems[0], /memo\.get: returned another user's rows \(stopped by the owner check/);
     assert.match(report.problems[1], /memo\.search: returned the other user's data/);
+  });
+});
+
+describe('checkCrossUser reports what it could not test', () => {
+  test('refused attempts, an update payload that does not validate, and changes it cannot verify', async () => {
+    const iso = createIsolation({ env: 'test' });
+    const rows = [];
+    iso.broker.define('memo.add', { access: 'write', owner: (r) => r.owner, args: { text: s.string() } }, (cap, { text }) => (rows.push({ id: String(rows.length + 1), owner: cap.sub, text }), rows.at(-1)));
+    iso.broker.define('memo.edit', { access: 'write', owner: (r) => r.owner, args: { id: s.string(), text: s.string() } }, (_cap, { id, text }) => { // no owner filter
+      const r = rows.find((x) => x.id === id);
+      if (r) r.text = text;
+      return null;
+    });
+    const r = await checkCrossUser(iso, {
+      seed: (owner, marker) => owner.call('memo.add', { text: marker }),
+      attempts: [{ op: 'memo.gett', args: {} }, { op: 'memo.edit', args: { id: 1 } }, { op: 'memo.edit', args: (m) => ({ id: m.id, text: 'gone' }) }],
+      verify: (_owner, seeded) => rows.find((x) => x.id === seeded.id).text.startsWith('lootless-marker') || 'text was overwritten',
+    });
+    assert.equal(r.problems.length, 3, r.problems.join('\n'));
+    assert.match(r.problems[0], /memo\.gett: not tested/);
+    assert.match(r.problems[1], /memo\.edit: not tested.*pass valid args/);
+    assert.match(r.problems[2], /changed after the other user's attempts: text was overwritten/);
+
+    const db = new DatabaseSync(':memory:');
+    db.exec('CREATE TABLE k (id TEXT PRIMARY KEY, owner_id TEXT, kind TEXT)');
+    iso.broker.resource('k', { db: dbAdapters.sqlite(db), owner: 'owner_id', columns: { kind: s.enum(['aaa', 'bbb']) }, ops: ['create', 'update'] });
+    const r2 = await checkCrossUser(iso, { resource: 'k', sample: { kind: 'aaa' } });
+    assert.match(r2.problems.join('\n'), /altered sample is not a valid update[\s\S]*neither get nor list/);
+    const r3 = await checkCrossUser(iso, { resource: 'k', sample: { kind: 'aaa' }, change: { kind: 'bbb' } });
+    assert.deepEqual(r3.problems, ['k: changes not verified (the resource has neither get nor list)']);
   });
 });
 
@@ -182,13 +258,14 @@ describe('permission report', () => {
       app.post('/comment', { isolate: { pool, handler: 'comment', ops: ['comments.add'], fresh: true } });
       app.post('/everything', { isolate: { pool, handler: 'x', ops: ['notes.list', 'notes.get', 'notes.create', 'notes.update', 'notes.delete', 'comments.list'], fresh: true } });
       const report = app.permissions();
-      const by = (path) => report.find((r) => r.path === path);
+      const by = (path) => report.routes.find((r) => r.path === path);
       assert.deepEqual(by('/notes').ops, [{ op: 'notes.list', access: 'read', scope: 'owner', resource: 'notes', id: 'id' }]);
       assert.deepEqual(by('/notes').warnings, []);
       assert.match(by('/thread').warnings.join(), /stored payload could act with this user's write access/);
       assert.match(by('/comment').warnings.join(), /comments\.add writes shared data/);
       assert.match(by('/everything').warnings.join(), /grants 6 ops/);
       assert.deepEqual(report.unused, ['admin.purge']);
+      assert.deepEqual(JSON.parse(JSON.stringify(report)).unused, ['admin.purge']);
       const server = await app.listen(0);
       server.close();
       assert.match(logs.join('\n'), /POST \/thread {2}\[process\] handler reply[\s\S]*! reads data other users wrote/);
