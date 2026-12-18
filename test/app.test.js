@@ -271,6 +271,14 @@ test('configuration typos and fail-open environments are refused', async () => {
   assert.throws(() => createIsolation({ env: 'test', capabilty: {} }), /unknown option "createIsolation.capabilty"/);
   assert.throws(() => createIsolation({ env: 'test', capability: { ttl: 5 } }), /unknown option "capability.ttl"/);
   assert.throws(() => createIsolation({ env: 'test', capability: { clockSkewMs: 86_400_000 } }), /clockSkewMs must be/);
+  assert.throws(() => createIsolation({ env: 'test', capability: { ttlMs: 1e12 } }), /ttlMs must be at most/);
+  assert.throws(() => createIsolation({ env: 'test', capability: { maxUses: 1e9 } }), /maxUses must be at most/);
+  // pools constructed directly get the production safeguards unless told otherwise (found by an internal audit)
+  const { SandboxPool, CellPool } = await import('../src/isolation/index.js');
+  const deps = { issue: () => '', broker: createIsolation({ env: 'test' }).broker, onEvent: () => {} };
+  const { HANDLERS: H } = await import('./attack-suite.js');
+  assert.throws(() => new SandboxPool({ module: H, size: 0 }, deps), /not a security boundary in production/);
+  assert.throws(() => new CellPool({ module: H }, deps), /not a security boundary in production/);
   assert.throws(() => serveCluster(() => {}, { worker: 2 }), /unknown option "cluster.worker"/);
   assert.throws(() => startSandboxHost({ socketPath: 'x', appDir: '.', launchr: false }), /unknown sandbox host option "launchr"/);
   assert.throws(() => createShield({ upstream: 'http://127.0.0.1:1', csp: "default-src 'self'" }), /use shield.headers.csp/);

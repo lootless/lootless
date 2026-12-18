@@ -281,8 +281,9 @@ async function isolation() {
   sink(pool.stats.idle, cells.stats.suspects, pool.tier, w.tier);
   // @ts-expect-error unknown pool option
   iso.pool({ module: './h.js', sizes: 2 });
-  // @ts-expect-error wasm pools have no unsafeLocal option
-  iso.wasm({ source: './h.js', unsafeLocal: true });
+  iso.wasm({ source: './h.js', unsafeLocal: true }); // like the other pools, in production without remote
+  // @ts-expect-error unknown wasm option
+  iso.wasm({ source: './h.js', unsafeLocl: true });
   // @ts-expect-error cell pools require a module
   iso.cells({ shards: 2 });
 
@@ -470,4 +471,13 @@ sink(schemas, templates, app, isolation, vaults, shield);
     const id: number = user.id;
     return { name, id };
   });
+}
+
+// isolated routes need a user with an id
+{
+  const named = createApp({ env: 'development', authenticate: () => 'alice' as string | null });
+  const iso = createIsolation({ env: 'development' });
+  const pool = iso.wasm({ source: new URL('file:///h.js') });
+  // @ts-expect-error  the user has no id
+  named.get('/x', { isolate: { pool, handler: 'h', ops: [] } });
 }

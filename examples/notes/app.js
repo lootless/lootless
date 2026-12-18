@@ -8,9 +8,14 @@
 // - Note bodies are encrypted per user with Vault: the database only ever holds ciphertext.
 // - The permission report is printed at startup (development).
 //
-// This runs in development mode, with Vault keys in this process. In production, run the key server
-// (npx lootless-keyd) and pass createVault({ remote: { socketPath, token } }); see the README.
-import { scryptSync, randomBytes, timingSafeEqual } from 'node:crypto';
+// This is a development setup: Vault keys and sandboxes live in this process, and data in memory. For production, run
+// the key server (npx lootless-keyd) and the sandbox host, and pass remote: ... to createVault and iso.wasm(); see the
+// README. The example refuses to start with NODE_ENV=production so it is not deployed by accident.
+import { scrypt, randomBytes, timingSafeEqual } from 'node:crypto';
+import { promisify } from 'node:util';
+
+if (process.env.NODE_ENV === 'production') throw new Error('examples/notes is a development example; see its header for production');
+const ENV = 'development';
 import { DatabaseSync } from 'node:sqlite';
 import { createApp, html, s, HttpError } from '../../src/index.js';
 import { createIsolation, dbAdapters } from '../../src/isolation/index.js';
@@ -24,15 +29,17 @@ db.exec(`
   CREATE TABLE notes (id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, title TEXT NOT NULL, body TEXT,
                       created_at INTEGER NOT NULL DEFAULT (unixepoch()));
 `);
-const hashPassword = (password, salt) => scryptSync(password, salt, 32);
+// scrypt runs on the thread pool (async), so a burst of logins does not stall the server
+const scryptAsync = promisify(scrypt);
+const hashPassword = (password, salt) => scryptAsync(password, salt, 32, { N: 2 ** 15, maxmem: 64 * 1024 * 1024 });
 for (const [name, password] of [['alice', 'correct horse'], ['bob', 'battery staple']]) {
   const salt = randomBytes(16);
-  db.prepare('INSERT INTO users VALUES (?, ?, ?, ?)').run(randomBytes(8).toString('hex'), name, salt, hashPassword(password, salt));
+  db.prepare('INSERT INTO users VALUES (?, ?, ?, ?)').run(randomBytes(8).toString('hex'), name, salt, await hashPassword(password, salt));
 }
 
 // ── Vault: per-user keys, stored wrapped in the database ──
 const vault = createVault({
-  env: 'development',
+  env: ENV,
   keys: [{ id: 'k1', key: process.env.VAULT_KEY ?? generateVaultKey() }], // a fresh key each run: data is in memory anyway
   fields: { 'notes.body': { pad: 64 } },
   store: {
@@ -47,7 +54,7 @@ const vault = createVault({
 });
 
 // ── Isolation: broker ops and a wasm pool for the handlers ──
-const iso = createIsolation({ env: 'development', vault });
+const iso = createIsolation({ env: ENV, vault });
 iso.broker.resource('notes', {
   db: dbAdapters.sqlite(db),
   owner: 'owner_id',
@@ -60,14 +67,42 @@ iso.broker.resource('notes', {
 const sandbox = iso.wasm({ source: new URL('./handlers.wasm.js', import.meta.url) });
 
 // ── App ──
-const sessions = new Map(); // session id → user id (use a real store in production)
+// ── Sessions: server-side expiry; signing out ends every session of that user (use a shared store in production) ──
+const SESSION_MS = 8 * 3600_000;
+const sessions = new Map(); // session id → { userId, expiresAt }
+const sessionUser = (sid) => {
+  const s = sid && sessions.get(sid);
+  if (!s) return null;
+  if (s.expiresAt <= Date.now()) {
+    sessions.delete(sid);
+    return null;
+  }
+  return s.userId;
+};
+const endSessions = (userId) => {
+  for (const [sid, s] of sessions) if (s.userId === userId || s.expiresAt <= Date.now()) sessions.delete(sid);
+};
+
+// ── Login throttling: failed attempts per (account, address) and per address; successful logins do not count.
+// Not per account alone: that would let anyone lock a user out by failing on purpose. ──
+const failures = new Map(); // key → { n, until }
+const FAIL_LIMIT = 5;
+const FAIL_WINDOW_MS = 15 * 60_000;
+const blocked = (key) => {
+  const f = failures.get(key);
+  return f !== undefined && f.until > Date.now() && f.n >= FAIL_LIMIT;
+};
+const fail = (key) => {
+  const f = failures.get(key);
+  failures.set(key, f && f.until > Date.now() ? { n: f.n + 1, until: f.until } : { n: 1, until: Date.now() + FAIL_WINDOW_MS });
+  if (failures.size > 100_000) failures.delete(failures.keys().next().value);
+};
 const app = createApp({
-  env: 'development',
+  env: ENV,
   secret: process.env.LOOTLESS_SECRET, // development generates one if missing
   authenticate: (ctx) => {
-    const sid = ctx.cookies.getSigned('sid');
-    const id = sid && sessions.get(sid);
-    return id ? db.prepare('SELECT id, name FROM users WHERE id = ?').get(id) : null;
+    const id = sessionUser(ctx.cookies.getSigned('sid'));
+    return id ? db.prepare('SELECT id, name FROM users WHERE id = ?').get(id) ?? null : null;
   },
 });
 
@@ -93,6 +128,7 @@ app.get('/', { public: true }, async (ctx) => {
   return page(ctx, html`<h1>${ctx.user.name}'s notes</h1>
     <form id="new" data-csrf="${token}"><input name="title" placeholder="Title" maxlength="120" required>
       <textarea name="body" placeholder="Encrypted at rest" maxlength="5000"></textarea><button>Add</button></form>
+    <p id="error" role="alert"></p>
     <ul id="notes"></ul>
     <form method="post" action="/logout"><input type="hidden" name="_csrf" value="${token}"><button>Sign out</button></form>
     <script nonce="${ctx.nonce}">
@@ -109,7 +145,7 @@ app.get('/', { public: true }, async (ctx) => {
           p.textContent = n.body ?? '';
           const del = document.createElement('button');
           del.textContent = 'Delete';
-          del.onclick = () => api('/api/notes/' + encodeURIComponent(n.id), { method: 'DELETE' }).then(load);
+          del.onclick = () => api('/api/notes/' + encodeURIComponent(n.id), { method: 'DELETE' }).then(load, fail);
           li.append(b, p, del);
           return li;
         }));
@@ -118,31 +154,46 @@ app.get('/', { public: true }, async (ctx) => {
         e.preventDefault();
         const f = new FormData(e.target);
         api('/api/notes', { method: 'POST', body: JSON.stringify({ title: f.get('title'), body: f.get('body') }) })
-          .then(() => { e.target.reset(); load(); });
+          .then(() => { e.target.reset(); load(); }, fail);
       };
-      load();
+      function fail(err) { document.getElementById('error').textContent = 'Request failed (' + err.message + ')'; }
+      load().catch(fail);
     </script>`);
 });
 
+// Behind a reverse proxy, set trustProxy: true in createApp so ctx.ip is the client's address, not the proxy's.
 app.post('/login', {
   public: true,
-  rateLimit: { max: 5, windowMs: 60_000 },
+  rateLimit: { max: 30, windowMs: 60_000 }, // a coarse cap per address; failures are throttled below
   body: { username: s.string({ max: 50 }), password: s.string({ max: 200 }) },
-}, (ctx) => {
+}, async (ctx) => {
+  const address = `ip:${ctx.ip}`;
+  const account = `user:${ctx.body.username.toLowerCase()}|${address}`;
+  if (blocked(account) || blocked(address)) throw new HttpError(429, 'Too many failed attempts; try again later');
   const user = db.prepare('SELECT * FROM users WHERE name = ?').get(ctx.body.username);
-  const dummy = Buffer.alloc(16);
   // the same work whether or not the user exists, so timing does not reveal which names exist
-  const ok = timingSafeEqual(hashPassword(ctx.body.password, user?.salt ?? dummy), user?.hash ?? Buffer.alloc(32));
-  if (!user || !ok) throw new HttpError(401, 'Invalid credentials');
+  const hash = await hashPassword(ctx.body.password, user?.salt ?? Buffer.alloc(16));
+  if (!user || !timingSafeEqual(hash, user.hash)) {
+    fail(account);
+    fail(address);
+    throw new HttpError(401, 'Invalid credentials');
+  }
+  failures.delete(account);
+  sessions.delete(ctx.cookies.getSigned('sid')); // the session this browser had before, if any
   const sid = randomBytes(24).toString('base64url');
-  sessions.set(sid, user.id);
-  ctx.cookies.set('sid', sid, { signed: true, maxAge: 8 * 3600 });
+  sessions.set(sid, { userId: user.id, expiresAt: Date.now() + SESSION_MS });
+  ctx.cookies.set('sid', sid, { signed: true, maxAge: SESSION_MS / 1000 });
+  ctx.cookies.set('csrf', '', { maxAge: 0 }); // a fresh CSRF token for the signed-in user
   ctx.redirect('/');
 });
 
-app.post('/logout', (ctx) => {
+// Public, so a browser whose session already ended can still clear its cookies; the CSRF check still applies.
+app.post('/logout', { public: true }, async (ctx) => {
+  const user = await ctx.authenticate();
+  if (user) endSessions(user.id);
   sessions.delete(ctx.cookies.getSigned('sid'));
   ctx.cookies.set('sid', '', { maxAge: 0 });
+  ctx.cookies.set('csrf', '', { maxAge: 0 });
   ctx.redirect('/');
 });
 

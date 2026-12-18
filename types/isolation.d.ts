@@ -15,13 +15,13 @@ export type CapabilityMode = 'hmac' | 'ed25519';
 export interface CapabilityOptions {
   /** 'hmac' (default) when the broker runs in this process; 'ed25519' when it is a separate service. */
   mode?: CapabilityMode;
-  /** Token lifetime. Default 5000. */
+  /** Token lifetime. Default 5000, at most 300000. */
   ttlMs?: number;
-  /** Key rotation interval. Default 3600000. */
+  /** Key rotation interval. Default 3600000, at most 7 days. */
   rotateMs?: number;
-  /** Allowed clock skew when verifying. Default 1000. Not validated by the runtime. */
+  /** Allowed clock skew when verifying. Default 1000, from 0 to 60000. */
   clockSkewMs?: number;
-  /** Calls one token may make. Default 50. */
+  /** Calls one token may make. Default 50, at most 10000. */
   maxUses?: number;
 }
 
@@ -197,7 +197,8 @@ export interface PoolDeps {
   issue(claims: CapabilityClaims): string;
   broker: Broker;
   onEvent: (event: IsolationEvent) => void;
-  production?: boolean;
+  /** Whether production safeguards apply (local pools need unsafeLocal). Required: there is no unsafe default. */
+  production: boolean;
 }
 
 interface PoolCommon extends IsolatedRoutePool {
@@ -323,6 +324,8 @@ export interface WasmPoolOptions {
   /** Default 262144. */
   maxMessageBytes?: number;
   remote?: string;
+  /** Run runners in this process's machine in production anyway (they are Node processes under the permission model). */
+  unsafeLocal?: boolean;
   log?: (line: string) => void;
 }
 
@@ -375,7 +378,7 @@ export interface Transformer<P extends CellPool | SandboxPool = CellPool | Sandb
 export interface IsolationOptions {
   capability?: CapabilityOptions;
   onEvent?: (event: IsolationEvent) => void;
-  /** Default NODE_ENV, else 'production' (local pools then need unsafeLocal). */
+  /** Default NODE_ENV, else 'production'. Anything but 'development' or 'test' is production: local pools then need unsafeLocal. */
   env?: string;
   /** From createVault(): broker ops receive a vault scoped to the caller. */
   vault?: Vault | null;
@@ -397,10 +400,7 @@ export interface Isolation {
   close(): Promise<void>;
 }
 
-/**
- * Create the isolation layer: a broker, a capability issuer, and sandbox pool factories.
- * Note: unknown option keys are not rejected here (unlike most lootless options).
- */
+/** Create the isolation layer: a broker, a capability issuer, and sandbox pool factories. Unknown option keys throw. */
 export declare function createIsolation(options?: IsolationOptions): Isolation;
 
 // ───────────────────────── adapters and host ─────────────────────────

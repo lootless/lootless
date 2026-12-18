@@ -119,7 +119,7 @@ interface VaultCommonOptions {
   /** Wrapped-key cache (and, with local keys, the unwrapped-key cache). */
   cache?: CacheOptions;
   onEvent?: (event: VaultEvent) => void;
-  /** Default NODE_ENV, else 'production'. Local keys in production need unsafeLocal. */
+  /** Default NODE_ENV, else 'production'. Anything but 'development' or 'test' is production: local keys then need unsafeLocal. */
   env?: string;
 }
 

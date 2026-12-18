@@ -23,7 +23,7 @@ describe('[wasm] RCE attack scenarios', () => {
   let pool;
 
   before(async () => {
-    iso = createIsolation({ env: 'production', onEvent: (e) => events.push(e) }); // wasm needs no unsafeLocal
+    iso = createIsolation({ env: 'production', onEvent: (e) => events.push(e) });
     const owner = (row) => row.owner;
     iso.broker.define('notes.list', { access: 'read', owner }, (cap) => notes.filter((n) => n.owner === cap.sub));
     iso.broker.define('notes.create', { access: 'write', owner, args: { text: s.string({ max: 200 }) } }, (cap, { text }) => {
@@ -39,7 +39,8 @@ describe('[wasm] RCE attack scenarios', () => {
       comments.push(c);
       return c;
     });
-    pool = iso.wasm({ source: SOURCE, instances: 4, cpuMs: 100, timeoutMs: 3_000 });
+    // local runners in production must be acknowledged, as for the other tiers (tested below)
+    pool = iso.wasm({ source: SOURCE, instances: 4, cpuMs: 100, timeoutMs: 3_000, unsafeLocal: true });
     await pool.warm();
     t = await start(
       (app) => {
@@ -205,7 +206,7 @@ describe('[wasm] RCE attack scenarios', () => {
 
   test('regression: sequential reuse of one instance never parses leftovers from the previous request', async () => {
     // A missing NUL terminator once let QuickJS read past the source into an earlier request's bytes.
-    const single = iso.wasm({ source: SOURCE, instances: 1, runners: 1 });
+    const single = iso.wasm({ source: SOURCE, instances: 1, runners: 1, unsafeLocal: true });
     const big = 'x'.repeat(3000);
     for (let i = 0; i < 300; i++) {
       const handler = i % 2 ? 'postComment' : 'listNotes';
@@ -214,4 +215,13 @@ describe('[wasm] RCE attack scenarios', () => {
       assert.ok(value !== undefined, `iteration ${i}`);
     }
   });
+});
+
+test('local wasm runners in production need remote or unsafeLocal', async () => {
+  const iso = createIsolation({ env: 'production' });
+  try {
+    assert.throws(() => iso.wasm({ source: SOURCE }), /local wasm runners in production/);
+  } finally {
+    await iso.close();
+  }
 });

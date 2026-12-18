@@ -383,8 +383,8 @@ export interface AppOptions<U = unknown> {
   /** Accepted Host header values (with port if not default). Required outside development. */
   allowedHosts?: readonly string[];
   /**
-   * Return the user for the request, or null/undefined/false for anonymous (401 on private routes).
-   * Required as soon as any route is private (the default). Note: other falsy values (0, '') count as a user.
+   * Return the user for the request, or a falsy value (null, undefined, false, 0, '') for anonymous (401 on private
+   * routes). Required as soon as any route is private (the default). Isolated routes need a user with an `id`.
    */
   authenticate?: (ctx: AuthContext) => Awaitable<U | null | undefined | false>;
   limits?: {
@@ -499,7 +499,8 @@ export interface IsolatedRouteOptions<U = unknown, Pa = undefined, Q = undefined
   extends RouteOptionsBase<Pa, Q, B> {
   public?: undefined;
   allow?: (user: U, ctx: AuthContext) => Awaitable<boolean>;
-  isolate: IsolateOptions<U, ParamsOf<Path, Pa>, InputOf<Q>, InputOf<B>>;
+  /** The sandbox is keyed by the user's id: authenticate() must return an object with an id for isolated routes. */
+  isolate: U extends { id: string | number } ? IsolateOptions<U, ParamsOf<Path, Pa>, InputOf<Q>, InputOf<B>> : never;
 }
 
 type NoBody<O> = Omit<O, 'body' | 'upload'> & { body?: undefined; upload?: undefined };

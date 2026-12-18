@@ -36,7 +36,8 @@ export class SandboxPool {
   #sweeper;
   #launch;
 
-  constructor(options, { issue, broker, onEvent, production = false }) {
+  // production defaults to true: constructing a pool directly must not skip the production safeguards
+  constructor(options, { issue, broker, onEvent, production = true }) {
     for (const k of Object.keys(options)) if (!POOL_KEYS.has(k)) throw new Error(`[lootless] unknown sandbox pool option "${k}"`);
     const modulePath = options.module instanceof URL ? fileURLToPath(options.module) : path.resolve(String(options.module));
     const extraRead = (options.allowRead ?? []).map((p) => path.resolve(p));

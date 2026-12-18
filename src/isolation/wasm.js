@@ -27,7 +27,7 @@ export { ENGINE_SHA256 } from './wasm-engine.js';
 
 const RUNTIME = fileURLToPath(new URL('./wasm-runtime.js', import.meta.url));
 const SRC_DIR = fileURLToPath(new URL('..', import.meta.url));
-const KEYS = new Set(['source', 'runners', 'instances', 'memoryLimitMb', 'cpuMs', 'timeoutMs', 'recycleAfter', 'maxMessageBytes', 'remote', 'log']);
+const KEYS = new Set(['source', 'runners', 'instances', 'memoryLimitMb', 'cpuMs', 'timeoutMs', 'recycleAfter', 'maxMessageBytes', 'remote', 'log', 'unsafeLocal']);
 
 export class WasmPool {
   #o;
@@ -42,7 +42,8 @@ export class WasmPool {
   #seq = 0;
   #closed = false;
 
-  constructor(options, { issue, broker, onEvent }) {
+  // production defaults to true, as for the other pools
+  constructor(options, { issue, broker, onEvent, production = true }) {
     for (const k of Object.keys(options)) if (!KEYS.has(k)) throw new Error(`[lootless] unknown wasm pool option "${k}"`);
     this.#sourcePath = options.source instanceof URL ? fileURLToPath(options.source) : path.resolve(String(options.source ?? ''));
     if (!existsSync(this.#sourcePath)) throw new Error(`[lootless] wasm.source not found: ${this.#sourcePath}`);
@@ -67,6 +68,9 @@ export class WasmPool {
     this.#broker = broker;
     this.#onEvent = onEvent;
     this.#launch = options.remote ? remoteLauncher(options.remote) : null;
+    // Local runners are Node processes under the permission model, which is not a boundary: in production they belong
+    // on the network-less sandbox host, as for the other tiers.
+    if (production && !options.remote && options.unsafeLocal !== true) throw new Error('[lootless] local wasm runners in production: run them on the remote sandbox host (remote: socketPath), or pass unsafeLocal: true to accept the risk');
     this.#runners = Array.from({ length: this.#o.runners }, (_, i) => this.#spawn(i));
   }
 

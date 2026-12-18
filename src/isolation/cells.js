@@ -63,7 +63,8 @@ export class CellPool {
   #closed = false;
   #launch;
 
-  constructor(options, { issue, broker, onEvent, production = false }) {
+  // production defaults to true: constructing a pool directly must not skip the production safeguards
+  constructor(options, { issue, broker, onEvent, production = true }) {
     for (const k of Object.keys(options)) if (!KEYS.has(k)) throw new Error(`[lootless] unknown cell pool option "${k}"`);
     const modulePath = options.module instanceof URL ? fileURLToPath(options.module) : path.resolve(String(options.module));
     const allowRead = [...new Set([SRC_DIR, path.dirname(modulePath), ...(options.allowRead ?? []).map((p) => path.resolve(p))])];

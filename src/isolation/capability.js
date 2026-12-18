@@ -41,6 +41,9 @@ export class CapabilityIssuer {
     this.#prefix = MODES[mode].prefix;
     this.#ttlMs = positiveInt('capability.ttlMs', ttlMs);
     this.#rotateMs = positiveInt('capability.rotateMs', rotateMs);
+    // a capability is meant to live for one request: refuse values that would make tokens effectively permanent
+    if (this.#ttlMs > 300_000) throw new TypeError('[lootless] capability.ttlMs must be at most 300000 (5 minutes)');
+    if (this.#rotateMs > 7 * 86_400_000) throw new TypeError('[lootless] capability.rotateMs must be at most 7 days');
     this.rotate();
   }
 
@@ -95,6 +98,7 @@ export class CapabilityVerifier {
     if (!Number.isSafeInteger(clockSkewMs) || clockSkewMs < 0 || clockSkewMs > 60_000) throw new TypeError('[lootless] capability.clockSkewMs must be an integer from 0 to 60000');
     this.#skew = clockSkewMs;
     this.#maxUses = positiveInt('capability.maxUses', maxUses);
+    if (this.#maxUses > 10_000) throw new TypeError('[lootless] capability.maxUses must be at most 10000');
   }
 
   verify(token, { aud, op }) {

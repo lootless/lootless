@@ -2,7 +2,8 @@
 # - no pull_request_target: prevents external PR code from running with secrets and write tokens
 # - every action is pinned to a commit SHA (tags can be moved)
 # - token permissions are read-only, checkout credentials are not persisted
-# - no dependency install step (zero runtime dependencies)
+# - no dependency install step for the package (zero runtime dependencies); the type check installs its check-only
+#   tools with npm ci from a committed lockfile (exact versions and integrity hashes), scripts disabled
 name: ci
 
 on:
@@ -39,8 +40,8 @@ jobs:
           node-version: ${{ matrix.node }}
       - run: npm test
 
-  # Type declarations (types/*.d.ts) against test/types/usage.ts. TypeScript is a check-only tool here: installed at
-  # exact versions into a temporary directory with scripts disabled, never a dependency of the package.
+  # Type declarations (types/*.d.ts) against test/types/usage.ts. TypeScript is a check-only tool here, installed from
+  # test/types/package-lock.json (every package pinned with an integrity hash), never a dependency of the package.
   types:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -51,8 +52,9 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24.24.0'
-      - run: npm install --no-save --ignore-scripts --no-audit --no-fund --prefix "$RUNNER_TEMP/tsc" typescript@5.9.3 @types/node@24.19.5
-      - run: node "$RUNNER_TEMP/tsc/node_modules/typescript/bin/tsc" -p test/types/tsconfig.json --typeRoots "$RUNNER_TEMP/tsc/node_modules/@types"
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+        working-directory: test/types
+      - run: node test/types/node_modules/typescript/bin/tsc -p test/types/tsconfig.json --typeRoots test/types/node_modules/@types
 
   # OS-layer isolation: runs the remote sandbox host in a --network none, memory-limited container and runs the attack suite.
   # Network blocking and off-heap memory limits, which are todo in the regular tests, are actually verified here.

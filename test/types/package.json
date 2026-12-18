@@ -1,0 +1,10 @@
+{
+  "name": "lootless-type-tests",
+  "private": true,
+  "description": "Check-only tools for test/types (CI installs them with npm ci; not dependencies of lootless)",
+  "devDependencies": {
+    "@types/node": "24.19.5",
+    "typescript": "5.9.3"
+  },
+  "type": "module"
+}

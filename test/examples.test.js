@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
-test('examples/notes: sign in, add, list, and delete notes; another user sees none of them', async () => {
+test('examples/notes: sign in, add, list, and delete notes; another user sees none of them', { timeout: 60_000 }, async () => {
   const child = spawn(process.execPath, [fileURLToPath(new URL('../examples/notes/app.js', import.meta.url))], {
     env: { ...process.env, PORT: '0', NODE_NO_WARNINGS: '1' },
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -35,6 +35,7 @@ test('examples/notes: sign in, add, list, and delete notes; another user sees no
       };
       return {
         request,
+        jar,
         async signIn(username, password) {
           const page = await (await request('/')).text();
           const csrf = /name="_csrf" value="([^"]+)"/.exec(page)[1];
@@ -65,6 +66,37 @@ test('examples/notes: sign in, add, list, and delete notes; another user sees no
     assert.deepEqual(await (await a('/api/notes')).json(), []);
     // signed out: the API refuses
     assert.equal((await browser().request('/api/notes')).status, 401);
+
+    // Found by an internal audit (2026-12-19): sessions never expired on the server, an earlier session survived a new
+    // sign-in and sign-out, the CSRF token survived sign-in, and signing out with an ended session failed.
+    const carol = browser();
+    const page = await (await carol.request('/')).text();
+    const before = /name="_csrf" value="([^"]+)"/.exec(page)[1];
+    await carol.signIn('alice', 'correct horse');
+    assert.notEqual(carol.jar.get('csrf') ?? '', before, 'a new CSRF token after sign-in');
+    const firstSid = carol.jar.get('sid');
+    const other = browser();
+    await other.signIn('alice', 'correct horse'); // alice on a second device
+    const secondCsrf = await carol.signIn('alice', 'correct horse');
+    const reuse = (sid) => fetch(base + '/api/notes', { headers: { cookie: `sid=${sid}` } }).then((r) => r.status);
+    assert.equal(await reuse(firstSid), 401, 'the session this browser had before is ended by signing in again');
+    assert.equal((await other.request('/api/notes')).status, 200);
+    const signOut = await carol.request('/logout', { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded', origin: base }, body: new URLSearchParams({ _csrf: secondCsrf }) });
+    assert.equal(signOut.status, 303);
+    assert.equal((await other.request('/api/notes')).status, 401, 'signing out ends every session of the user');
+    // signing out again, with no session left, still works and clears cookies
+    const page2 = await (await carol.request('/')).text();
+    const csrf2 = /name="_csrf" value="([^"]+)"/.exec(page2)[1];
+    const again = await carol.request('/logout', { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded', origin: base }, body: new URLSearchParams({ _csrf: csrf2 }) });
+    assert.equal(again.status, 303);
+
+    // failed sign-ins are throttled; successful ones are not counted
+    const mallory = browser();
+    const p = await (await mallory.request('/')).text();
+    const c = /name="_csrf" value="([^"]+)"/.exec(p)[1];
+    const tryLogin = (password) => mallory.request('/login', { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded', origin: base }, body: new URLSearchParams({ _csrf: c, username: 'bob', password }) }).then((r) => r.status);
+    for (let i = 0; i < 5; i++) assert.equal(await tryLogin('wrong'), 401);
+    assert.equal(await tryLogin('battery staple'), 429);
   } finally {
     child.kill();
   }

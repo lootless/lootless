@@ -15,7 +15,7 @@ Measured on a Windows 11 development PC (Node 24); treat them as orders of magni
 
 | | wasm | cell | process |
 |---|---|---|---|
-| Memory | fixed: about 60MB per runner (2 runners by default), whatever the number of users | about 10MB per user with a live cell | about 38MB per user with a live process |
+| Memory | fixed: about 65MB per runner (2 runners by default), whatever the number of users; also measured after 480 requests that each filled 12MB. Upper bound per runner: `instances` × `memoryLimitMb` plus about 50MB | about 10MB per user with a live cell | about 38MB per user with a live process |
 | Users with a live sandbox | none: a runtime lives for one request | users seen in the last `idleMs` (5 minutes by default) | users seen in the last `idleMs` (5 minutes by default) |
 | Throughput, one sandbox per user | about 2,000 req/s (2 runners) | about 1,500 req/s | not measured separately |
 | A new sandbox per request (`fresh`) | always | p50 about 5.5ms, about 170 req/s | p50 about 7ms, about 135 req/s |
@@ -26,23 +26,27 @@ What this means at scale, for users active within five minutes:
 
 | Active users | wasm | cell | process |
 |---|---|---|---|
-| 100 | ~120MB | ~1GB | ~3.8GB |
-| 1,000 | ~120MB | ~10GB | not practical |
-| 10,000 | ~120MB (add runners for throughput, not for users) | not practical without `fresh` | not practical |
+| 100 | ~130MB | ~1GB | ~3.8GB |
+| 1,000 | ~130MB | ~10GB | not practical |
+| 10,000 | ~130MB (add runners for throughput, not for users) | not practical without `fresh` | not practical |
 
 Lower `idleMs` to trade memory for more sandbox startups, or use `fresh: true` on cell or process routes so nothing stays alive between requests.
 
 ## What each tier protects against
 
-| An attacker who runs code in the sandbox can | wasm | cell | process |
+This table assumes sandboxes run on the [sandbox host](../README.md#production-a-sandbox-host-without-a-network) (a container with no network, no secrets, and a read-only file system), which production requires unless you pass `unsafeLocal: true`. Locally, the Node permission model is one layer, not a boundary.
+
+| An attacker who runs code in the sandbox, with no further bug, can | wasm | cell | process |
 |---|---|---|---|
 | read files, environment, secrets | no | no | no |
-| reach other users' data | no | no | no |
+| reach other users' data through the broker | no | no | no |
 | keep running into the user's later requests | no (fresh runtime) | yes, unless `fresh` | yes, unless `fresh` |
 | hold the capability token | never | never | for the current request |
-| escape needs | a QuickJS bug and a V8 bug | a V8 bug (reaches requests on the same shard) | an OS or Node bug (reaches that user only) |
 
-The network is only closed on the [sandbox host](../README.md#production-a-sandbox-host-without-a-network); run sandboxes there in production.
+| With a bug in the sandbox itself, the attacker reaches | wasm | cell | process |
+|---|---|---|---|
+| a memory-safety bug in the engine inside | QuickJS: leftovers of earlier requests in the same instance (instances are recycled) | — | — |
+| an escape into the process that runs it | needs a QuickJS bug and a V8 bug: requests in flight on that runner | needs a V8 bug: requests in flight on that shard | needs an OS or Node bug: that user's process |
 
 ## Moving a handler to the wasm tier
 
