@@ -37,13 +37,26 @@ const VAULT_KEYS = new Set(['keys', 'indexKey', 'fields', 'remote', 'store', 'ca
 const WRITE_ONLY_KEYS = new Set(['recipients', 'fields']);
 const WRITE_ONLY_FIELD_KEYS = new Set(['recipient', 'pad']);
 // lh1.<recipient>.<enc>.<ct>.<signer>.<signature>: the signature is the key server's, over the bound context
-const SEALED = /^(lh1\.([A-Za-z0-9_-]{1,32})\.([A-Za-z0-9_-]{43})\.([A-Za-z0-9_-]{22,}))\.([A-Za-z0-9_-]{1,32})\.([A-Za-z0-9_-]{86})$/;
+// …<signer>.<signedAt, seconds on the key server's clock>.<signature>
+const SEALED = /^(lh1\.([A-Za-z0-9_-]{1,32})\.([A-Za-z0-9_-]{43})\.([A-Za-z0-9_-]{22,}))\.([A-Za-z0-9_-]{1,32})\.(0|[1-9][0-9]{0,11})\.([A-Za-z0-9_-]{86})$/;
 const ED25519_PKCS8 = Buffer.from('302e020100300506032b657004220420', 'hex');
 const ED25519_SPKI = Buffer.from('302a300506032b6570032100', 'hex');
 /** What the key server signs for a write-only value: who it belongs to, where it lives, and the envelope's hash. */
-const attestation = (sub, field, recordId, digest) => Buffer.from(JSON.stringify(['lootless:attest:v1', sub, field, recordId, digest]));
+const attestation = (sub, field, recordId, digest, signedAt) => Buffer.from(JSON.stringify(['lootless:attest:v1', sub, field, recordId, digest, signedAt]));
+// Ed25519 encodings of small-order points (as in libsodium's blocklist; the top bit is ignored). A verify key like
+// this accepts signatures nobody needed a private key to make.
+const SMALL_ORDER = [
+  '0000000000000000000000000000000000000000000000000000000000000000',
+  '0100000000000000000000000000000000000000000000000000000000000000',
+  '26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05',
+  'c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a',
+  'ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f',
+  'edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f',
+  'eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f',
+].map((h) => Buffer.from(h, 'hex'));
+const smallOrder = (pk) => SMALL_ORDER.some((b) => b.subarray(0, 31).equals(pk.subarray(0, 31)) && b[31] === (pk[31] & 0x7f));
 const envelopeDigest = (prefix) => createHash('sha256').update(prefix).digest('base64url');
-const SERVER_KEYS = new Set(['socketPath', 'token', 'keys', 'indexKey', 'fields', 'limits', 'cache', 'onEvent', 'logger', 'maxConnections', 'signing']);
+const SERVER_KEYS = new Set(['socketPath', 'token', 'keys', 'indexKey', 'fields', 'limits', 'cache', 'onEvent', 'logger', 'maxConnections', 'signing', 'writeOnlyFields']);
 const REMOTE_KEYS = new Set(['socketPath', 'token', 'timeoutMs']);
 const FIELD_KEYS = new Set(['index', 'normalize', 'pad']);
 const CACHE_KEYS = new Set(['max', 'ttlMs']);
@@ -192,10 +205,13 @@ function typedKey(value, prefix, what) {
 
 /**
  * Opens write-only values. Run it where the app is not: a back-office job, a payment worker.
- *   const reader = createSealedReader({ keys: { r1: process.env.SEALING_PRIVATE_KEY_R1 } });
+ *   const reader = createSealedReader({ keys: { r1: process.env.SEALING_PRIVATE_KEY_R1 }, verifyKeys: { s1: process.env.KEYD_VERIFY_KEY_S1 } });
+ *
+ * distrust: [{ from, to }] (Dates or ms) refuses values the key server signed in those windows, such as while the app
+ * was compromised and could have obtained signatures for values of its choosing.
  *   const card = reader.open('payments.card', row.id, row.owner, row.card);
  */
-export function createSealedReader({ keys, verifyKeys, ...rest } = {}) {
+export function createSealedReader({ keys, verifyKeys, distrust = [], ...rest } = {}) {
   for (const k of Object.keys(rest)) throw new Error(`[lootless] unknown sealed reader option "${k}"`);
   if (!keys || typeof keys !== 'object' || Object.keys(keys).length === 0) throw new TypeError('[lootless] sealed reader: keys must map recipient ids to private keys');
   if (!verifyKeys || typeof verifyKeys !== 'object' || Object.keys(verifyKeys).length === 0) {
@@ -209,14 +225,24 @@ export function createSealedReader({ keys, verifyKeys, ...rest } = {}) {
   const verifiers = new Map();
   for (const [id, key] of Object.entries(verifyKeys)) {
     if (!KEY_ID.test(id)) throw new TypeError('[lootless] sealed reader: signer ids must match [A-Za-z0-9_-]{1,32}');
-    verifiers.set(id, createPublicKey({ key: Buffer.concat([ED25519_SPKI, typedKey(key, 'lav1', `sealed reader verify key "${id}"`)]), format: 'der', type: 'spki' }));
+    const pk = typedKey(key, 'lav1', `sealed reader verify key "${id}"`);
+    if (smallOrder(pk)) throw new TypeError(`[lootless] sealed reader verify key "${id}" is a weak (small-order) key that accepts forged signatures`);
+    verifiers.set(id, createPublicKey({ key: Buffer.concat([ED25519_SPKI, pk]), format: 'der', type: 'spki' }));
   }
+  if (!Array.isArray(distrust)) throw new TypeError('[lootless] sealed reader: distrust must be an array of { from, to }');
+  const windows = distrust.map((w) => {
+    const from = w?.from instanceof Date ? w.from.getTime() : w?.from;
+    const to = w?.to instanceof Date ? w.to.getTime() : w?.to;
+    if (!Number.isFinite(from) || !Number.isFinite(to) || from > to) throw new TypeError('[lootless] sealed reader: each distrust window needs from <= to (Dates or ms)');
+    return { from: Math.floor(from / 1000), to: Math.ceil(to / 1000) };
+  });
   return Object.freeze({
     open(field, recordId, sub, envelope) {
       if (envelope === null) return null;
       const m = typeof envelope === 'string' ? SEALED.exec(envelope) : null;
       if (!m) throw new VaultError('malformed');
-      const [, prefix, rid, encText, ctText, signer, sigText] = m;
+      const [, prefix, rid, encText, ctText, signer, signedAtText, sigText] = m;
+      const signedAt = Number(signedAtText);
       const key = priv.get(rid);
       if (!key) throw new VaultError('unknown_recipient');
       const verifier = verifiers.get(signer);
@@ -228,7 +254,8 @@ export function createSealedReader({ keys, verifyKeys, ...rest } = {}) {
       const sig = unb64(sigText);
       // The signature first: a value the key server did not sign for this user, field, and record was not written by
       // the app (anyone with the public key can seal), so it is refused before it is decrypted.
-      if (!verify(null, attestation(user, String(field), rec, envelopeDigest(prefix)), verifier, sig)) throw new VaultError('bad_signature');
+      if (!verify(null, attestation(user, String(field), rec, envelopeDigest(prefix), signedAt), verifier, sig)) throw new VaultError('bad_signature');
+      if (windows.some((w) => signedAt >= w.from && signedAt <= w.to)) throw new VaultError('distrusted');
       try {
         return JSON.parse(hpke.open({ privateKey: key, enc, ct, info: sealedInfo(rid), aad: sealedAad(user, String(field), rec) }).toString('utf8'));
       } catch {
@@ -284,8 +311,16 @@ class KeyCore {
 
   #signer;
 
-  constructor({ keys, indexKey, fields, cache = {}, signing }) {
+  #attestable;
+
+  constructor({ keys, indexKey, fields, cache = {}, signing, writeOnlyFields }) {
     this.#signer = signerOf(signing, 'vault');
+    if (writeOnlyFields !== undefined) {
+      if (!Array.isArray(writeOnlyFields) || writeOnlyFields.some((n) => typeof n !== 'string' || !FIELD_NAME.test(n))) {
+        throw new TypeError('[lootless] vault writeOnlyFields must list field names (table.column)');
+      }
+      this.#attestable = new Set(writeOnlyFields);
+    }
     if (!Array.isArray(keys) || keys.length === 0) throw new TypeError('[lootless] vault keys must be a non-empty array of { id, key }, current key first');
     for (const k of keys) {
       if (!k || typeof k.id !== 'string' || !KEY_ID.test(k.id)) throw new TypeError('[lootless] vault keys: each id must match [A-Za-z0-9_-]{1,32}');
@@ -368,10 +403,17 @@ class KeyCore {
 
   /** Sign a write-only value's envelope digest for this user, field, and record. */
   attest(sub, field, recordId, digest) {
-    if (!this.#signer) throw new VaultError('attest_unavailable', { detail: 'write-only fields need a signing key on the key server (signing: { id, key }, from generateSigningKeyPair())' });
+    if (!this.#signer) throw new VaultError('attest_unavailable', { status: 503, detail: 'write-only fields need a signing key on the key server (signing: { id, key }, from generateSigningKeyPair())' });
+    if (typeof sub !== 'string' || sub.length === 0) throw new VaultError('bad_request', { status: 400, detail: 'user id required' });
     if (typeof field !== 'string' || !FIELD_NAME.test(field)) throw new VaultError('bad_request', { status: 400, detail: 'invalid field name' });
+    if (this.#attestable && !this.#attestable.has(field)) throw new VaultError('not_write_only', { status: 403, detail: `field ${field} is not in the key server's writeOnlyFields` });
     if (typeof digest !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(digest)) throw new VaultError('bad_request', { status: 400, detail: 'invalid digest' });
-    return { signer: this.#signer.id, sig: b64(sign(null, attestation(sub, field, recordId, digest), this.#signer.key)) };
+    const signedAt = Math.floor(Date.now() / 1000); // the key server's clock: readers can distrust a time window
+    return { signer: this.#signer.id, signedAt, sig: b64(sign(null, attestation(sub, field, recordId, digest, signedAt), this.#signer.key)) };
+  }
+
+  get canSign() {
+    return this.#signer !== null;
   }
 
   forget(sub, wrapped = []) {
@@ -594,7 +636,7 @@ export async function startKeyServer(options) {
   if (options.onEvent !== undefined && typeof options.onEvent !== 'function') throw new TypeError('[lootless] key server: onEvent must be a function');
   const token = toKey(options.token, 'key server token');
   const onEvent = options.onEvent ?? ((e) => logger.warn?.(`[lootless] keyd ${JSON.stringify(e)}`));
-  const core = new KeyCore({ keys: options.keys, indexKey: options.indexKey, fields: options.fields, cache: options.cache, signing: options.signing });
+  const core = new KeyCore({ keys: options.keys, indexKey: options.indexKey, fields: options.fields, cache: options.cache, signing: options.signing, writeOnlyFields: options.writeOnlyFields });
   const limits = new Limits(options.limits ?? {}, onEvent);
   const maxConnections = positiveInt('key server maxConnections', options.maxConnections ?? 64);
 
@@ -606,7 +648,7 @@ export async function startKeyServer(options) {
       case 'open': limits.user(sub); return core.open(sub, m.wrapped, m.field, idOf(m.recordId, 'record id'), m.envelope);
       case 'rewrap': limits.user(sub); return core.rewrap(sub, m.wrapped);
       case 'index': limits.index(); return { index: core.index(m.field, m.value) };
-      case 'attest': limits.user(sub); return core.attest(sub, m.field, idOf(m.recordId, 'record id'), m.digest);
+      case 'attest': limits.user(idOf(m.sub, 'user id')); return core.attest(sub, m.field, idOf(m.recordId, 'record id'), m.digest);
       case 'forget': core.forget(sub, Array.isArray(m.wrapped) ? m.wrapped.slice(0, 8) : []); return {};
       default: throw new VaultError('unknown_op');
     }
@@ -841,7 +883,9 @@ export class Vault {
       if (env === 'production' && options.unsafeLocal !== true) {
         throw new Error('[lootless] vault: keys in the app process are lost with the app process. In production run a key server (startKeyServer, bin/lootless-keyd.js) and pass remote: { socketPath, token }, or pass unsafeLocal: true to accept the risk');
       }
-      this.#backend = localBackend(new KeyCore({ keys: options.keys, indexKey: options.indexKey, fields: options.fields, cache, signing: options.signing }));
+      const core = new KeyCore({ keys: options.keys, indexKey: options.indexKey, fields: options.fields, cache, signing: options.signing, writeOnlyFields: this.#writeOnly.size ? [...this.#writeOnly.keys()] : undefined });
+      if (this.#writeOnly.size && !core.canSign) throw new Error('[lootless] vault: write-only fields need signing: { id, key } (generateSigningKeyPair()); in production it lives on the key server');
+      this.#backend = localBackend(core);
     }
   }
 
@@ -908,8 +952,8 @@ export class Vault {
       const prefix = `lh1.${w.recipient}.${b64(enc)}.${b64(ct)}`;
       // the key server signs it, so a value written straight into the database by someone holding only the public
       // key is refused by the reader
-      const { signer, sig } = await this.#call('attest', { sub: user, field, recordId: rec, digest: envelopeDigest(prefix) });
-      return `${prefix}.${signer}.${sig}`;
+      const { signer, signedAt, sig } = await this.#call('attest', { sub: user, field, recordId: rec, digest: envelopeDigest(prefix) });
+      return `${prefix}.${signer}.${signedAt}.${sig}`;
     }
     const generation = this.#generation;
     const wrapped = await this.#wrapped(user, true);

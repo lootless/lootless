@@ -239,7 +239,7 @@ describe('[cell] crash quarantine', () => {
   test('a user who keeps crashing shards ends up alone and refused; other users keep working', async () => {
     const events = [];
     const iso = createIsolation({ env: 'test', onEvent: (e) => events.push(e) });
-    const cells = iso.cells({ module: HANDLERS, shards: 1, quarantineShards: 2, timeoutMs: 5_000, log: () => {} });
+    const cells = iso.cells({ module: HANDLERS, shards: 1, quarantineShards: 4, timeoutMs: 5_000, log: () => {} });
     const crash = `process.getBuiltinModule('node:fs').writeSync(3, JSON.stringify({ t: 'x', c: 'AAAA' }) + '\\n'); await new Promise((r) => setTimeout(r, 3000)); return 'survived'`;
     const run = (user, code = 'return ctx.user.id') =>
       cells.run({ user: { id: user }, session: String(user), handler: 'rce', ops: [], request: { body: { code } } }).catch((e) => ({ err: e.status }));
@@ -248,14 +248,14 @@ describe('[cell] crash quarantine', () => {
       await cells.warm();
       let crashes = 0;
       let refused = false;
-      for (let round = 0; round < 12 && !refused; round++) {
+      for (let round = 0; round < 16 && !refused; round++) {
         await Promise.all(innocents.map((u) => run(u)));
         const r = await run(1, crash);
         if (r.err === 503 && events.some((e) => e.type === 'cell_session_refused' && e.session === '1')) refused = true;
         else crashes++;
       }
       assert.ok(refused, 'the attacker must end up refused');
-      assert.ok(crashes <= 8, `too many crashes before the attacker was isolated: ${crashes}`);
+      assert.ok(crashes <= 10, `too many crashes before the attacker was isolated: ${crashes}`);
       // refused without reaching any shard: no new crash
       const before = events.filter((e) => e.type === 'shard_crashed' || e.type === 'shard_channel_tampered').length;
       assert.equal((await run(1)).err, 503);

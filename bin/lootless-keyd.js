@@ -11,7 +11,8 @@
 //   {
 //     "socketPath": "/run/lootless/keyd.sock",
 //     "fields": { "users.email": { "index": true, "normalize": "email" }, "notes.text": { "pad": 64 } },
-//     "limits": { "usersPerMinute": 1000, "opsPerUserPerMinute": 1000, "indexPerMinute": 6000 }
+//     "limits": { "usersPerMinute": 1000, "opsPerUserPerMinute": 1000, "indexPerMinute": 6000 },
+//     "writeOnlyFields": ["payments.card"]           the only fields it signs write-only values for
 //   }
 //
 // Generate keys with: node -e "import('lootless/vault').then((m) => console.log(m.generateVaultKey()))"
@@ -20,7 +21,7 @@ import { startKeyServer } from '../src/vault.js';
 
 const file = process.argv[2];
 if (!file || process.argv.length > 3) {
-  process.stderr.write('usage: lootless-keyd <config.json>   (keys come from LOOTLESS_VAULT_KEYS, LOOTLESS_VAULT_INDEX_KEY, LOOTLESS_VAULT_TOKEN)\n');
+  process.stderr.write('usage: lootless-keyd <config.json>   (keys come from LOOTLESS_VAULT_KEYS, LOOTLESS_VAULT_INDEX_KEY, LOOTLESS_VAULT_TOKEN, LOOTLESS_VAULT_SIGNING_KEY)\n');
   process.exit(2);
 }
 const config = JSON.parse(readFileSync(file, 'utf8'));

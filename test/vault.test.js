@@ -530,14 +530,47 @@ describe('vault write-only fields', () => {
     const odd = forge(Buffer.from('not json{'));
     const digest = (await import('node:crypto')).createHash('sha256').update(odd).digest('base64url');
     const key = createPrivateKey({ key: Buffer.concat([Buffer.from('302e020100300506032b657004220420', 'hex'), Buffer.from(S1.signingKey.slice(5), 'base64url')]), format: 'der', type: 'pkcs8' });
-    const sig = sign(null, Buffer.from(JSON.stringify(['lootless:attest:v1', 'u', 'p.c', 'r', digest])), key).toString('base64url');
-    assert.throws(() => reader.open('p.c', 'r', 'u', `${odd}.s1.${sig}`), (e) => e instanceof VaultError && e.reason === 'open_failed');
+    const sig = sign(null, Buffer.from(JSON.stringify(['lootless:attest:v1', 'u', 'p.c', 'r', digest, 1000])), key).toString('base64url');
+    assert.throws(() => reader.open('p.c', 'r', 'u', `${odd}.s1.1000.${sig}`), (e) => e instanceof VaultError && e.reason === 'open_failed');
+    // the signing time is signed too
+    const parts = good.split('.');
+    parts[5] = String(Number(parts[5]) + 1);
+    assert.throws(() => reader.open('p.c', 'r', 'u', parts.join('.')), (e) => e.reason === 'bad_signature');
     // one value, one spelling: 32 bytes in 43 characters leave 2 unused bits in the last one
     const [, , e64] = good.split('.');
     const ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
     const alias = e64.slice(0, -1) + ALPHABET[ALPHABET.indexOf(e64.at(-1)) | 1];
     assert.deepEqual(Buffer.from(alias, 'base64url'), Buffer.from(e64, 'base64url'));
     assert.throws(() => reader.open('p.c', 'r', 'u', good.replace(e64, alias)), (e) => e.reason === 'malformed');
+  });
+
+  // Found by an internal audit (2026-12-18): signatures obtained while the app was compromised stayed valid for good,
+  // for any field and for records that did not exist yet; the only remedy, a new signing key, broke every genuine value.
+  test('signatures from an incident window can be distrusted; the key server signs only its write-only fields', async () => {
+    const v = createVault({ env: 'test', keys: [{ id: 'k1', key: K1 }], fields: {}, store: memoryKeyStore(), signing, writeOnly: { recipients: { r1: R1.publicKey }, fields: { 'p.c': { recipient: 'r1' } } } });
+    const before = await v.for('u').seal('p.c', 'r', 'old');
+    const signedAt = Number(before.split('.')[5]) * 1000;
+    assert.ok(Math.abs(signedAt - Date.now()) < 5_000);
+    const now = createSealedReader({ keys: { r1: R1.privateKey }, verifyKeys, distrust: [{ from: new Date(signedAt), to: new Date(signedAt + 60_000) }] });
+    assert.throws(() => now.open('p.c', 'r', 'u', before), (e) => e.reason === 'distrusted');
+    const earlier = createSealedReader({ keys: { r1: R1.privateKey }, verifyKeys, distrust: [{ from: signedAt - 120_000, to: signedAt - 60_000 }] });
+    assert.equal(earlier.open('p.c', 'r', 'u', before), 'old');
+    assert.throws(() => createSealedReader({ keys: { r1: R1.privateKey }, verifyKeys, distrust: [{ from: 2, to: 1 }] }), /from <= to/);
+    // the key server refuses to sign for fields outside writeOnlyFields
+    const socketPath = sockPath();
+    const server = await startKeyServer({ socketPath, token: TOKEN, keys: [{ id: 'k1', key: K1 }], fields: {}, signing, writeOnlyFields: ['p.c'], logger: quiet });
+    const ok = createVault({ remote: { socketPath, token: TOKEN }, store: memoryKeyStore(), writeOnly: { recipients: { r1: R1.publicKey }, fields: { 'p.c': { recipient: 'r1' }, 'p.other': { recipient: 'r1' } } } });
+    closers.push(() => server.close(), () => ok.close());
+    assert.equal(createSealedReader({ keys: { r1: R1.privateKey }, verifyKeys }).open('p.c', 'r', 'u', await ok.for('u').seal('p.c', 'r', 'fine')), 'fine');
+    await rejectsWith(ok.for('u').seal('p.other', 'r', 'x'), 'not_write_only');
+  });
+
+  test('weak verify keys and write-only fields without a signing key are refused at startup', () => {
+    const identity = `lav1.${Buffer.from('0100000000000000000000000000000000000000000000000000000000000000', 'hex').toString('base64url')}`;
+    assert.throws(() => createSealedReader({ keys: { r1: R1.privateKey }, verifyKeys: { s1: identity } }), /weak \(small-order\)/);
+    const signBit = Buffer.from('0100000000000000000000000000000000000000000000000000000000000080', 'hex').toString('base64url');
+    assert.throws(() => createSealedReader({ keys: { r1: R1.privateKey }, verifyKeys: { s1: `lav1.${signBit}` } }), /weak/);
+    assert.throws(() => createVault({ env: 'test', keys: [{ id: 'k1', key: K1 }], fields: {}, store: memoryKeyStore(), writeOnly: { recipients: { r1: R1.publicKey }, fields: { 'p.c': { recipient: 'r1' } } } }), /need signing/);
   });
 
   test('without a signing key on the key server, write-only seals fail clearly', async () => {
