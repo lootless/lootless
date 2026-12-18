@@ -1,7 +1,7 @@
 {
-  "name": "bastion",
+  "name": "lootless",
   "version": "0.1.0",
-  "description": "Secure-by-default web framework for Node.js. Unsafe things are opt-in, loudly.",
+  "description": "Secure-by-default web framework and isolation layer for Node.js. Get breached, lose nothing.",
   "type": "module",
   "main": "src/index.js",
   "exports": {

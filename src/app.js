@@ -49,10 +49,10 @@ function parseTarget(rawUrl, maxParams) {
 }
 
 function compilePath(pattern) {
-  if (!pattern.startsWith('/')) throw new Error(`[bastion] route path must start with "/": ${pattern}`);
+  if (!pattern.startsWith('/')) throw new Error(`[lootless] route path must start with "/": ${pattern}`);
   const parts = pattern === '/' ? [] : pattern.slice(1).replace(/\/$/, '').split('/');
   parts.forEach((p, i) => {
-    if (p === '*' && i !== parts.length - 1) throw new Error(`[bastion] "*" must be the last segment: ${pattern}`);
+    if (p === '*' && i !== parts.length - 1) throw new Error(`[lootless] "*" must be the last segment: ${pattern}`);
   });
   const names = parts.filter((p) => p.startsWith(':')).map((p) => p.slice(1));
   return {
@@ -107,14 +107,14 @@ class Context {
 
   header(name, value) {
     if (PROTECTED_HEADERS.has(name.toLowerCase())) {
-      throw new Error(`[bastion] "${name}" is a protected header. Use app options, ctx.cookies, or ctx.unsafe.setHeader().`);
+      throw new Error(`[lootless] "${name}" is a protected header. Use app options, ctx.cookies, or ctx.unsafe.setHeader().`);
     }
     this.res.setHeader(name, value);
     return this;
   }
 
   #send(status, type, body) {
-    if (this.sent) throw new Error('[bastion] response already sent');
+    if (this.sent) throw new Error('[lootless] response already sent');
     if (status) this.res.statusCode = status;
     this.res.setHeader('Content-Type', type);
     this.res.setHeader('Content-Length', Buffer.byteLength(body));
@@ -123,7 +123,7 @@ class Context {
 
   html(content, status) {
     if (!(content instanceof SafeHtml)) {
-      throw new TypeError('[bastion] ctx.html() only accepts html`...` output. Raw strings are not allowed (XSS).');
+      throw new TypeError('[lootless] ctx.html() only accepts html`...` output. Raw strings are not allowed (XSS).');
     }
     this.#send(status, 'text/html; charset=utf-8', content.toString());
   }
@@ -153,7 +153,7 @@ class Context {
       this.app._event('open_redirect_blocked', this, {});
       throw new HttpError(400, 'Unsafe redirect target');
     }
-    if (this.sent) throw new Error('[bastion] response already sent');
+    if (this.sent) throw new Error('[lootless] response already sent');
     this.res.statusCode = status;
     this.res.setHeader('Location', loc);
     this.res.end();
@@ -177,7 +177,7 @@ export class App {
 
   constructor(options = {}) {
     for (const k of Object.keys(options)) {
-      if (!APP_OPTIONS.has(k)) throw new Error(`[bastion] unknown app option "${k}" (typos in security config are fatal)`);
+      if (!APP_OPTIONS.has(k)) throw new Error(`[lootless] unknown app option "${k}" (typos in security config are fatal)`);
     }
     // 기본값은 production: 실수로 개발 모드가 켜지는 일이 없도록
     this.env = options.env ?? process.env.NODE_ENV ?? 'production';
@@ -188,7 +188,7 @@ export class App {
     this._keys = { cookie: deriveKey(secret, 'cookie'), csrf: deriveKey(secret, 'csrf') };
 
     if (!this.dev && !options.allowedHosts?.length) {
-      throw new Error('[bastion] `allowedHosts` is required outside development (Host header / DNS rebinding protection).');
+      throw new Error('[lootless] `allowedHosts` is required outside development (Host header / DNS rebinding protection).');
     }
     this._allowedHosts = options.allowedHosts ? new Set(options.allowedHosts.map((h) => h.toLowerCase())) : null;
     this._authenticate = options.authenticate ?? null;
@@ -196,13 +196,13 @@ export class App {
     this._limits = { body: 100 * 1024, params: 100, ...options.limits };
     for (const k of LIMIT_KEYS) positiveInt(`limits.${k}`, this._limits[k]);
     if (options.rateLimit !== undefined && options.rateLimit !== false && (typeof options.rateLimit !== 'object' || options.rateLimit === null)) {
-      throw new TypeError('[bastion] rateLimit must be an options object or false');
+      throw new TypeError('[lootless] rateLimit must be an options object or false');
     }
     this._rateLimiter = options.rateLimit === false ? null : new RateLimiter(options.rateLimit);
     this._csp = options.csp ?? {};
     this._trustProxy = options.trustProxy === true;
     this._redirectHosts = new Set((options.redirectHosts ?? []).map((h) => h.toLowerCase()));
-    this._onSecurityEvent = options.onSecurityEvent ?? ((e) => this.logger.warn?.(`[bastion:security] ${JSON.stringify(e)}`));
+    this._onSecurityEvent = options.onSecurityEvent ?? ((e) => this.logger.warn?.(`[lootless:security] ${JSON.stringify(e)}`));
     this.handle = this.handle.bind(this);
   }
 
@@ -214,28 +214,28 @@ export class App {
       options = {};
     }
     method = method.toUpperCase();
-    if (!SUPPORTED_METHODS.has(method) || method === 'HEAD' || method === 'OPTIONS') throw new Error(`[bastion] unsupported route method ${method}`);
+    if (!SUPPORTED_METHODS.has(method) || method === 'HEAD' || method === 'OPTIONS') throw new Error(`[lootless] unsupported route method ${method}`);
     if (options.isolate !== undefined) handler = this.#isolatedHandler(method, pattern, options, handler);
-    if (typeof handler !== 'function') throw new TypeError('[bastion] handler must be a function');
+    if (typeof handler !== 'function') throw new TypeError('[lootless] handler must be a function');
     for (const k of Object.keys(options)) {
-      if (!ROUTE_OPTIONS.has(k)) throw new Error(`[bastion] unknown route option "${k}" on ${method} ${pattern}`);
+      if (!ROUTE_OPTIONS.has(k)) throw new Error(`[lootless] unknown route option "${k}" on ${method} ${pattern}`);
     }
     const where = `${method} ${pattern}`;
-    if (options.public !== undefined && options.public !== true) throw new Error(`[bastion] "public" must be true or omitted (${where})`);
-    if (options.public && options.allow) throw new Error(`[bastion] a public route cannot have "allow" (${where})`);
+    if (options.public !== undefined && options.public !== true) throw new Error(`[lootless] "public" must be true or omitted (${where})`);
+    if (options.public && options.allow) throw new Error(`[lootless] a public route cannot have "allow" (${where})`);
     if (!options.public && !this._authenticate) {
       throw new Error(
-        `[bastion] ${where} is private (routes are private by default) but no authenticate() is configured. ` +
+        `[lootless] ${where} is private (routes are private by default) but no authenticate() is configured. ` +
           'Add { public: true } if this route is meant to be public.',
       );
     }
-    if (SAFE_METHODS.has(method) && options.body) throw new Error(`[bastion] ${where} cannot have a body schema`);
-    if (options.csrf !== undefined && options.csrf !== false) throw new Error(`[bastion] "csrf" can only be set to false (${where})`);
+    if (SAFE_METHODS.has(method) && options.body) throw new Error(`[lootless] ${where} cannot have a body schema`);
+    if (options.csrf !== undefined && options.csrf !== false) throw new Error(`[lootless] "csrf" can only be set to false (${where})`);
     if (options.bodyLimit !== undefined) positiveInt(`bodyLimit (${where})`, options.bodyLimit);
     if (options.rateLimit !== undefined && (typeof options.rateLimit !== 'object' || options.rateLimit === null)) {
-      throw new TypeError(`[bastion] rateLimit must be an options object (${where})`);
+      throw new TypeError(`[lootless] rateLimit must be an options object (${where})`);
     }
-    if (options.allow !== undefined && typeof options.allow !== 'function') throw new TypeError(`[bastion] "allow" must be a function (${where})`);
+    if (options.allow !== undefined && typeof options.allow !== 'function') throw new TypeError(`[lootless] "allow" must be a function (${where})`);
 
     const matcher = compilePath(pattern);
     const schemas = {
@@ -252,16 +252,16 @@ export class App {
   #isolatedHandler(method, pattern, options, handler) {
     const where = `${method} ${pattern}`;
     const iso = options.isolate;
-    if (handler !== undefined) throw new Error(`[bastion] ${where}: isolated routes run their handler in the sandbox; do not pass a local handler`);
+    if (handler !== undefined) throw new Error(`[lootless] ${where}: isolated routes run their handler in the sandbox; do not pass a local handler`);
     checkKeys(`isolate (${where})`, iso, ISOLATE_KEYS);
-    if (!iso.pool || typeof iso.pool.run !== 'function') throw new TypeError(`[bastion] isolate.pool must be a sandbox pool (${where})`);
-    if (typeof iso.handler !== 'string') throw new TypeError(`[bastion] isolate.handler must be the exported handler name (${where})`);
-    if (!Array.isArray(iso.ops) || iso.ops.some((o) => typeof o !== 'string')) throw new TypeError(`[bastion] isolate.ops must list broker ops (${where})`);
-    if (options.public) throw new Error(`[bastion] isolated routes need an authenticated user (${where})`);
-    if (iso.session !== undefined && typeof iso.session !== 'function') throw new TypeError(`[bastion] isolate.session must be a function (${where})`);
+    if (!iso.pool || typeof iso.pool.run !== 'function') throw new TypeError(`[lootless] isolate.pool must be a sandbox pool (${where})`);
+    if (typeof iso.handler !== 'string') throw new TypeError(`[lootless] isolate.handler must be the exported handler name (${where})`);
+    if (!Array.isArray(iso.ops) || iso.ops.some((o) => typeof o !== 'string')) throw new TypeError(`[lootless] isolate.ops must list broker ops (${where})`);
+    if (options.public) throw new Error(`[lootless] isolated routes need an authenticated user (${where})`);
+    if (iso.session !== undefined && typeof iso.session !== 'function') throw new TypeError(`[lootless] isolate.session must be a function (${where})`);
     const ops = Object.freeze([...iso.ops]);
     return async (ctx) => {
-      if (ctx.user?.id === undefined || ctx.user?.id === null) throw new Error('[bastion] authenticate() must return a user with an id for isolated routes');
+      if (ctx.user?.id === undefined || ctx.user?.id === null) throw new Error('[lootless] authenticate() must return a user with an id for isolated routes');
       // 기본 격리 단위: 사용자. 한 사용자의 세션들은 같은 샌드박스를 공유해도 "자기 데이터" 범위를 벗어나지 않는다.
       const session = String(iso.session ? iso.session(ctx) : ctx.user.id);
       const value = await iso.pool.run({
@@ -453,7 +453,7 @@ export class App {
         res.statusCode = 204;
         res.end();
       } else if (typeof result === 'string') {
-        throw new TypeError('[bastion] handlers may not return raw strings. Return html`...` or use ctx.text().');
+        throw new TypeError('[lootless] handlers may not return raw strings. Return html`...` or use ctx.text().');
       } else ctx.json(result);
     } catch (err) {
       this.#handleError(err, req, res, requestId);
@@ -479,7 +479,7 @@ export class App {
       status = err.status;
       body = { error: err.expose ? err.message : http.STATUS_CODES[status] };
     } else {
-      this.logger.error?.(`[bastion] unhandled error (request ${requestId})`, err);
+      this.logger.error?.(`[lootless] unhandled error (request ${requestId})`, err);
       // 운영 환경에서는 내부 정보(메시지/스택) 절대 노출 금지
       body = { error: 'Internal Server Error', ...(this.dev ? { detail: String(err?.message ?? err) } : {}) };
     }

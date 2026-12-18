@@ -6,7 +6,7 @@ import path from 'node:path';
 import { createApp, html, s, HttpError } from '../src/index.js';
 import { start, cookieHeader, SECRET, HOST, silent } from './helpers.js';
 
-const staticDir = mkdtempSync(path.join(tmpdir(), 'bastion-'));
+const staticDir = mkdtempSync(path.join(tmpdir(), 'lootless-'));
 writeFileSync(path.join(staticDir, 'hello.txt'), 'hi');
 writeFileSync(path.join(staticDir, '.env'), 'SECRET=1');
 

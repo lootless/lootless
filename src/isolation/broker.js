@@ -31,9 +31,9 @@ export class Broker {
    * fn은 (cap, args)를 받는다. cap.sub가 이 호출의 사용자다.
    */
   define(name, options, fn) {
-    if (!OP_NAME.test(name)) throw new Error(`[bastion] invalid broker op name: ${name}`);
-    if (this.#ops.has(name)) throw new Error(`[bastion] broker op already defined: ${name}`);
-    if (typeof fn !== 'function') throw new TypeError('[bastion] broker op handler must be a function');
+    if (!OP_NAME.test(name)) throw new Error(`[lootless] invalid broker op name: ${name}`);
+    if (this.#ops.has(name)) throw new Error(`[lootless] broker op already defined: ${name}`);
+    if (typeof fn !== 'function') throw new TypeError('[lootless] broker op handler must be a function');
     this.#ops.set(name, { args: toSchema(options.args ?? {}), fn });
     return this;
   }

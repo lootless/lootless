@@ -9,10 +9,10 @@ import { createIsolation, CapabilityIssuer, CapabilityVerifier } from '../src/is
 import { s } from '../src/index.js';
 import { start } from './helpers.js';
 
-const secretDir = mkdtempSync(path.join(tmpdir(), 'bastion-secret-'));
+const secretDir = mkdtempSync(path.join(tmpdir(), 'lootless-secret-'));
 const SECRET_FILE = path.join(secretDir, '.env');
 writeFileSync(SECRET_FILE, 'DB_PASSWORD=hunter2\nAWS_SECRET_ACCESS_KEY=AKIA-LEAK');
-process.env.BASTION_TEST_PARENT_SECRET = 'parent-only-secret';
+process.env.LOOTLESS_TEST_PARENT_SECRET = 'parent-only-secret';
 
 const notes = [
   { id: 1, owner: '1', text: 'user1 note' },
@@ -64,7 +64,7 @@ test('정상 동작: 각 사용자는 자기 노트만 본다', async () => {
 test('RCE 후: 환경변수에 시크릿이 없다', async () => {
   const r = await attack('return { env: process.env }');
   assert.equal(r.status, 200);
-  assert.equal(r.json.env.BASTION_TEST_PARENT_SECRET, undefined);
+  assert.equal(r.json.env.LOOTLESS_TEST_PARENT_SECRET, undefined);
   assert.ok(Object.keys(r.json.env).every((k) => ['SystemRoot', 'SYSTEMROOT', 'windir'].includes(k)), JSON.stringify(Object.keys(r.json.env)));
 });
 

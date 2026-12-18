@@ -1,14 +1,18 @@
-# Bastion
+# Lootless
 
-**기본값이 안전한(secure-by-default) Node.js 웹 프레임워크.** 의존성 없음 (Node ≥ 20).
+> **Get breached. Lose nothing.** — 뚫려도, 가져갈 게 없다.
+
+**기본값이 안전한(secure-by-default) Node.js 웹 프레임워크이자 격리 계층.** 의존성 없음 (Node ≥ 20).
+
+이름의 뜻: *loot*(전리품) + *-less*(없음). 모든 공격을 막는 벽을 약속하는 대신, 공격이 성공해도 공격자가 얻을 것이 없게 만듭니다.
 
 > 안전한 코드가 가장 쉬운 코드가 되어야 하고, 위험한 코드는 `unsafe`라는 이름을 직접 타이핑해야만 쓸 수 있어야 한다.
 
 ```js
-import { createApp, html, s } from 'bastion';
+import { createApp, html, s } from 'lootless';
 
 const app = createApp({
-  secret: process.env.BASTION_SECRET,      // 32바이트 이상 필수
+  secret: process.env.LOOTLESS_SECRET,      // 32바이트 이상 필수
   allowedHosts: ['example.com'],           // 운영 환경 필수
   authenticate: (ctx) => findUserBySession(ctx.cookies.getSigned('sid')),
 });
@@ -92,7 +96,7 @@ html`${jsonScript('state', data)}
 - 데이터는 서명된 capability 토큰을 거쳐 **브로커의 좁은 함수**로만 접근합니다.
 
 ```js
-import { createIsolation } from 'bastion/isolation';
+import { createIsolation } from 'lootless/isolation';
 
 const iso = createIsolation();
 iso.broker.define('notes.list', {}, (cap) => db.notes.where({ owner: cap.sub }));  // 범위는 서명된 토큰이 결정

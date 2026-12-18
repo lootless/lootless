@@ -33,7 +33,7 @@ export class SandboxPool {
   #sweeper;
 
   constructor(options, { issue, broker, onEvent }) {
-    for (const k of Object.keys(options)) if (!POOL_KEYS.has(k)) throw new Error(`[bastion] unknown sandbox pool option "${k}"`);
+    for (const k of Object.keys(options)) if (!POOL_KEYS.has(k)) throw new Error(`[lootless] unknown sandbox pool option "${k}"`);
     const modulePath = options.module instanceof URL ? fileURLToPath(options.module) : path.resolve(String(options.module));
     this.#opts = {
       modulePath,
@@ -45,7 +45,7 @@ export class SandboxPool {
       maxMessageBytes: positiveInt('pool.maxMessageBytes', options.maxMessageBytes ?? 256 * 1024),
       env: { ...minimalEnv(), ...(options.env ?? {}) },
     };
-    if (!Number.isSafeInteger(this.#opts.size) || this.#opts.size < 0) throw new TypeError('[bastion] pool.size must be a non-negative integer');
+    if (!Number.isSafeInteger(this.#opts.size) || this.#opts.size < 0) throw new TypeError('[lootless] pool.size must be a non-negative integer');
     this.#issue = issue;
     this.#broker = broker;
     this.#onEvent = onEvent;

@@ -1,7 +1,7 @@
 // 자동 이스케이프 + 문맥 인식 가드가 있는 HTML 템플릿.
 // 문자열을 그대로 응답에 넣는 경로는 존재하지 않는다: ctx.html()은 SafeHtml만 받는다.
 
-const TOKEN = Symbol('bastion.safehtml');
+const TOKEN = Symbol('lootless.safehtml');
 const ESC = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;', '`': '&#96;' };
 
 export class SafeHtml {

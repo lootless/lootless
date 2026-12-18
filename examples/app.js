@@ -12,7 +12,7 @@ const posts = [];
 
 const app = createApp({
   env: 'development',
-  secret: process.env.BASTION_SECRET, // 개발 모드에서는 없으면 임시 생성
+  secret: process.env.LOOTLESS_SECRET, // 개발 모드에서는 없으면 임시 생성
   authenticate: (ctx) => {
     const sid = ctx.cookies.getSigned('sid');
     return sid && sessions.has(sid) ? users.get(sessions.get(sid)) : null;
@@ -20,7 +20,7 @@ const app = createApp({
 });
 
 const layout = (ctx, body) => html`<!doctype html>
-<html lang="ko"><head><meta charset="utf-8"><title>Bastion 방명록</title>
+<html lang="ko"><head><meta charset="utf-8"><title>Lootless 방명록</title>
 <style nonce="${ctx.nonce}">body{font-family:system-ui;max-width:40rem;margin:2rem auto}li{margin:.5rem 0}</style>
 </head><body>${body}</body></html>`;
 

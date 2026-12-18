@@ -6,15 +6,15 @@ const KEYS = new Set(['windowMs', 'max', 'maxKeys']);
 /** 보안 한도는 fail-closed: 잘못된 값이면 무제한이 되는 대신 즉시 throw (body-parser CVE-2026-12590 클래스) */
 export function positiveInt(name, value) {
   if (!Number.isSafeInteger(value) || value <= 0) {
-    throw new TypeError(`[bastion] ${name} must be a positive integer (got ${typeof value === 'string' ? JSON.stringify(value) : String(value)})`);
+    throw new TypeError(`[lootless] ${name} must be a positive integer (got ${typeof value === 'string' ? JSON.stringify(value) : String(value)})`);
   }
   return value;
 }
 
 export function checkKeys(name, obj, allowed) {
-  if (obj === null || typeof obj !== 'object' || Array.isArray(obj)) throw new TypeError(`[bastion] ${name} must be an object`);
+  if (obj === null || typeof obj !== 'object' || Array.isArray(obj)) throw new TypeError(`[lootless] ${name} must be an object`);
   for (const k of Object.keys(obj)) {
-    if (!allowed.has(k)) throw new Error(`[bastion] unknown option "${name}.${k}" (typos in security config are fatal)`);
+    if (!allowed.has(k)) throw new Error(`[lootless] unknown option "${name}.${k}" (typos in security config are fatal)`);
   }
 }
 

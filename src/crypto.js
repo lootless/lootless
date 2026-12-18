@@ -2,7 +2,7 @@ import { createHmac, hkdfSync, randomBytes, timingSafeEqual } from 'node:crypto'
 
 /** 마스터 시크릿에서 용도별 하위 키를 분리 (키 재사용 방지) */
 export function deriveKey(secret, purpose) {
-  return Buffer.from(hkdfSync('sha256', secret, Buffer.alloc(0), `bastion:${purpose}`, 32));
+  return Buffer.from(hkdfSync('sha256', secret, Buffer.alloc(0), `lootless:${purpose}`, 32));
 }
 
 export function hmac(key, data) {
@@ -21,11 +21,11 @@ export function randomToken(bytes = 24) {
 
 export function resolveSecret(secret, dev, logger) {
   if (secret === undefined || secret === null || secret === '') {
-    if (!dev) throw new Error('[bastion] `secret` is required outside development (>= 32 bytes, e.g. `openssl rand -base64 48`).');
-    logger.warn?.('[bastion] no secret configured; using a random one (sessions reset on restart).');
+    if (!dev) throw new Error('[lootless] `secret` is required outside development (>= 32 bytes, e.g. `openssl rand -base64 48`).');
+    logger.warn?.('[lootless] no secret configured; using a random one (sessions reset on restart).');
     return randomBytes(48);
   }
   const buf = Buffer.isBuffer(secret) ? secret : Buffer.from(String(secret));
-  if (buf.length < 32) throw new Error('[bastion] `secret` must be at least 32 bytes.');
+  if (buf.length < 32) throw new Error('[lootless] `secret` must be at least 32 bytes.');
   return buf;
 }
