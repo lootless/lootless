@@ -39,5 +39,6 @@ MSYS_NO_PATHCONV=1 docker run --rm \
       -lwasi-emulated-process-clocks -lwasi-emulated-signal \
       -Wl,--max-memory=$MAX_MEMORY -Wl,-z,stack-size=1048576 -Wl,--strip-all \
       -o /out/quickjs.wasm
+    chmod 644 /out/quickjs.wasm   # clang marks its output executable; keep the committed mode
     sha256sum /out/quickjs.wasm
   '

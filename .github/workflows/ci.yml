@@ -62,3 +62,7 @@ jobs:
           persist-credentials: false
       - run: sh wasm/build.sh
       - run: git diff --exit-code -- src/isolation/vendor/quickjs.wasm
+      - name: Engine hash matches the pinned value in src/isolation/wasm.js
+        run: |
+          expected=$(grep -oE "ENGINE_SHA256 = '[0-9a-f]{64}'" src/isolation/wasm.js | grep -oE '[0-9a-f]{64}')
+          echo "$expected  src/isolation/vendor/quickjs.wasm" | sha256sum -c -
