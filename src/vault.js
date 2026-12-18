@@ -19,14 +19,22 @@
 //   user's data at once.
 // - Local keys (development, or production with unsafeLocal: true): the same code runs inside the app process.
 //
-// Only Node's built-in primitives are used: AES-256-GCM, HKDF-SHA256, HMAC-SHA256.
+// Write-only fields (writeOnly): the app seals to a public key (HPKE, RFC 9180) and holds no way to open the value;
+// only a reader with the private key (createSealedReader, in a back-office process) can. A takeover of the app reads
+// none of them. They are not covered by forget(): delete the rows.
+//
+// Only Node's built-in primitives are used: AES-256-GCM, HKDF-SHA256, HMAC-SHA256, X25519.
 import net from 'node:net';
 import { createCipheriv, createDecipheriv, createHash, createHmac, hkdfSync, randomBytes } from 'node:crypto';
 import { rmSync, chmodSync, lstatSync } from 'node:fs';
 import { positiveInt } from './ratelimit.js';
 import { safeEqual } from './crypto.js';
+import * as hpke from './hpke.js';
 
-const VAULT_KEYS = new Set(['keys', 'indexKey', 'fields', 'remote', 'store', 'cache', 'onEvent', 'env', 'unsafeLocal']);
+const VAULT_KEYS = new Set(['keys', 'indexKey', 'fields', 'remote', 'store', 'cache', 'onEvent', 'env', 'unsafeLocal', 'writeOnly']);
+const WRITE_ONLY_KEYS = new Set(['recipients', 'fields']);
+const WRITE_ONLY_FIELD_KEYS = new Set(['recipient', 'pad']);
+const SEALED = /^lh1\.([A-Za-z0-9_-]{1,32})\.([A-Za-z0-9_-]{43})\.([A-Za-z0-9_-]{22,})$/;
 const SERVER_KEYS = new Set(['socketPath', 'token', 'keys', 'indexKey', 'fields', 'limits', 'cache', 'onEvent', 'logger', 'maxConnections']);
 const REMOTE_KEYS = new Set(['socketPath', 'token', 'timeoutMs']);
 const FIELD_KEYS = new Set(['index', 'normalize', 'pad']);
@@ -107,6 +115,72 @@ function gcmOpen(key, nonce, body, aad) {
 const fieldAad = (sub, field, recordId) => Buffer.from(JSON.stringify(['lootless:field:v1', sub, field, recordId]));
 const dekAad = (kid, sub) => Buffer.from(JSON.stringify(['lootless:dek:v1', kid, sub]));
 
+/** Pad to a multiple of `pad` bytes so ciphertext length reveals only a bucket. Trailing spaces are valid JSON. */
+function padded(value, pad) {
+  const plain = Buffer.from(JSON.stringify(value));
+  if (plain.length > MAX_VALUE) throw new VaultError('too_large', { status: 413 });
+  return pad ? Buffer.concat([plain, Buffer.alloc(Math.ceil((plain.length + 1) / pad) * pad - plain.length, ' ')]) : plain;
+}
+
+const sealedInfo = (rid) => Buffer.from(JSON.stringify(['lootless:sealed:v1', rid]));
+const sealedAad = (sub, field, recordId) => Buffer.from(JSON.stringify(['lootless:sealed:v1', sub, field, recordId]));
+
+/** A key pair for write-only fields: the public key goes to the app, the private key only to the reader. Base64. */
+export function generateSealingKeyPair() {
+  const { publicKey, privateKey } = hpke.generateKeyPair();
+  return { publicKey: publicKey.toString('base64'), privateKey: privateKey.toString('base64') };
+}
+
+/**
+ * Opens write-only values. Run it where the app is not: a back-office job, a payment worker.
+ *   const reader = createSealedReader({ keys: { r1: process.env.SEALING_PRIVATE_KEY_R1 } });
+ *   const card = reader.open('payments.card', row.id, row.owner, row.card);
+ */
+export function createSealedReader({ keys, ...rest } = {}) {
+  for (const k of Object.keys(rest)) throw new Error(`[lootless] unknown sealed reader option "${k}"`);
+  if (!keys || typeof keys !== 'object' || Object.keys(keys).length === 0) throw new TypeError('[lootless] sealed reader: keys must map recipient ids to private keys');
+  const priv = new Map();
+  for (const [id, key] of Object.entries(keys)) {
+    if (!KEY_ID.test(id)) throw new TypeError('[lootless] sealed reader: recipient ids must match [A-Za-z0-9_-]{1,32}');
+    priv.set(id, toKey(key, `sealed reader key "${id}"`));
+  }
+  return Object.freeze({
+    open(field, recordId, sub, envelope) {
+      if (envelope === null) return null;
+      const m = typeof envelope === 'string' ? SEALED.exec(envelope) : null;
+      if (!m) throw new VaultError('malformed');
+      const key = priv.get(m[1]);
+      if (!key) throw new VaultError('unknown_recipient');
+      let plain;
+      try {
+        plain = hpke.open({ privateKey: key, enc: unb64(m[2]), ct: unb64(m[3]), info: sealedInfo(m[1]), aad: sealedAad(idOf(sub, 'user id'), field, idOf(recordId, 'record id')) });
+      } catch {
+        throw new VaultError('open_failed');
+      }
+      return JSON.parse(plain.toString('utf8'));
+    },
+  });
+}
+
+function writeOnlyFields(options) {
+  const out = new Map();
+  if (options === undefined) return out;
+  checkKeys(options, WRITE_ONLY_KEYS, 'vault.writeOnly');
+  const recipients = new Map();
+  for (const [id, key] of Object.entries(options.recipients ?? {})) {
+    if (!KEY_ID.test(id)) throw new TypeError('[lootless] vault.writeOnly.recipients: ids must match [A-Za-z0-9_-]{1,32}');
+    recipients.set(id, toKey(key, `vault.writeOnly recipient "${id}"`));
+  }
+  for (const [name, def] of Object.entries(options.fields ?? {})) {
+    if (!FIELD_NAME.test(name)) throw new Error(`[lootless] vault: invalid field name "${name}" (use table.column)`);
+    checkKeys(def ?? {}, WRITE_ONLY_FIELD_KEYS, `vault.writeOnly field ${name}`);
+    if (!recipients.has(def?.recipient)) throw new Error(`[lootless] vault.writeOnly field ${name}: recipient must name one of writeOnly.recipients`);
+    out.set(name, { recipient: def.recipient, publicKey: recipients.get(def.recipient), pad: def.pad === undefined ? 0 : positiveInt(`vault.writeOnly field ${name} pad`, def.pad) });
+  }
+  if (out.size === 0) throw new Error('[lootless] vault.writeOnly: declare at least one field');
+  return out;
+}
+
 function idOf(value, what) {
   if ((typeof value !== 'string' && typeof value !== 'number') || String(value).length === 0 || String(value).length > MAX_ID) {
     throw new TypeError(`[lootless] vault: ${what} must be a non-empty string or number${what === 'record id' ? ' (generate ids before inserting)' : ''}`);
@@ -175,10 +249,7 @@ class KeyCore {
 
   seal(sub, wrapped, field, recordId, value) {
     const f = this.#field(field);
-    let plain = Buffer.from(JSON.stringify(value));
-    if (plain.length > MAX_VALUE) throw new VaultError('too_large', { status: 413 });
-    // Pad to a multiple of `pad` bytes so ciphertext length reveals only a bucket. Trailing spaces are valid JSON.
-    if (f.pad) plain = Buffer.concat([plain, Buffer.alloc(Math.ceil((plain.length + 1) / f.pad) * f.pad - plain.length, ' ')]);
+    const plain = padded(value, f.pad);
     const { dek, rewrapped, from } = this.#dek(sub, wrapped);
     const { nonce, body } = gcmSeal(dek, plain, fieldAad(sub, field, recordId));
     return { envelope: `lv1.${b64(nonce)}.${b64(body)}`, rewrapped, from };
@@ -639,6 +710,7 @@ function remoteBackend(options) {
 
 export class Vault {
   #backend;
+  #writeOnly;
   #store;
   #cache = new Map();
   #loading = new Map();
@@ -660,6 +732,10 @@ export class Vault {
     for (const k of Object.keys(cache)) if (!CACHE_KEYS.has(k)) throw new Error(`[lootless] unknown vault cache option "${k}"`);
     this.#cacheMax = positiveInt('vault.cache.max', cache.max ?? 10_000);
     this.#cacheTtl = positiveInt('vault.cache.ttlMs', cache.ttlMs ?? 5 * 60_000);
+    this.#writeOnly = writeOnlyFields(options.writeOnly);
+    for (const name of Object.keys(options.fields ?? {})) {
+      if (this.#writeOnly.has(name)) throw new Error(`[lootless] vault: field ${name} is declared both in fields and in writeOnly`);
+    }
     if (options.remote !== undefined) {
       for (const k of ['keys', 'indexKey', 'fields', 'unsafeLocal']) {
         if (options[k] !== undefined) throw new Error(`[lootless] vault: "${k}" belongs to the key server, not to an app using remote`);
@@ -730,6 +806,12 @@ export class Vault {
     if (value === undefined) throw new TypeError('[lootless] vault.seal: value is undefined');
     if (value === null) return null;
     if (JSON.stringify(value) === undefined) throw new TypeError('[lootless] vault.seal: value is not JSON-serializable');
+    const w = this.#writeOnly.get(field);
+    if (w) {
+      // sealed to the recipient's public key, here in the app: nothing here can open it again
+      const { enc, ct } = hpke.seal({ publicKey: w.publicKey, info: sealedInfo(w.recipient), aad: sealedAad(user, field, rec), plaintext: padded(value, w.pad) });
+      return `lh1.${w.recipient}.${b64(enc)}.${b64(ct)}`;
+    }
     const generation = this.#generation;
     const wrapped = await this.#wrapped(user, true);
     const r = await this.#call('seal', { sub: user, wrapped, field, recordId: rec, value });
@@ -740,6 +822,7 @@ export class Vault {
   async #open(user, field, recordId, envelope) {
     const rec = idOf(recordId, 'record id');
     if (envelope === null) return null;
+    if (this.#writeOnly.has(field)) throw new VaultError('write_only', { status: 403, detail: `field ${field} is write-only: open it with createSealedReader where its private key lives` });
     const generation = this.#generation;
     const wrapped = await this.#wrapped(user, false);
     if (!wrapped) {

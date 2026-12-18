@@ -10,7 +10,7 @@ import { spawn } from 'node:child_process';
 import { randomUUID, randomBytes } from 'node:crypto';
 import { writeFileSync, mkdtempSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { createVault, startKeyServer, memoryKeyStore, generateVaultKey, VaultError } from '../src/vault.js';
+import { createVault, startKeyServer, memoryKeyStore, generateVaultKey, generateSealingKeyPair, createSealedReader, VaultError } from '../src/vault.js';
 import { createIsolation } from '../src/isolation/index.js';
 import { HANDLERS } from './attack-suite.js';
 
@@ -456,5 +456,64 @@ describe('vault key server', () => {
     } finally {
       await iso.close();
     }
+  });
+});
+
+describe('vault write-only fields', () => {
+  const R1 = generateSealingKeyPair();
+  const R2 = generateSealingKeyPair();
+  const writeOnly = { recipients: { r1: R1.publicKey }, fields: { 'payments.card': { recipient: 'r1', pad: 32 } } };
+
+  for (const mode of ['local', 'remote']) {
+    test(`(${mode} keys) the app seals but cannot open; only the reader can, for the bound user, record, and field`, async () => {
+      let vault;
+      if (mode === 'local') vault = createVault({ env: 'test', keys: [{ id: 'k1', key: K1 }], fields: { 'notes.text': {} }, store: memoryKeyStore(), writeOnly });
+      else {
+        const socketPath = sockPath();
+        const server = await startKeyServer({ socketPath, token: TOKEN, keys: [{ id: 'k1', key: K1 }], fields: { 'notes.text': {} }, logger: quiet });
+        vault = createVault({ remote: { socketPath, token: TOKEN }, store: memoryKeyStore(), writeOnly });
+        closers.push(() => server.close(), () => vault.close());
+      }
+      const sealed = await vault.for('alice').seal('payments.card', 'pay-1', '4111 1111 1111 1111');
+      assert.match(sealed, /^lh1\.r1\./);
+      assert.ok(!sealed.includes('4111'));
+      await rejectsWith(vault.for('alice').open('payments.card', 'pay-1', sealed), 'write_only');
+      const reader = createSealedReader({ keys: { r1: R1.privateKey } });
+      assert.equal(reader.open('payments.card', 'pay-1', 'alice', sealed), '4111 1111 1111 1111');
+      assert.throws(() => reader.open('payments.card', 'pay-1', 'bob', sealed), (e) => e.reason === 'open_failed');
+      assert.throws(() => reader.open('payments.card', 'pay-2', 'alice', sealed), (e) => e.reason === 'open_failed');
+      assert.throws(() => reader.open('payments.iban', 'pay-1', 'alice', sealed), (e) => e.reason === 'open_failed');
+      assert.throws(() => createSealedReader({ keys: { r1: R2.privateKey } }).open('payments.card', 'pay-1', 'alice', sealed), (e) => e.reason === 'open_failed');
+      const body = sealed.split('.')[3];
+      const flipped = sealed.slice(0, -body.length) + (body[0] === 'A' ? 'B' : 'A') + body.slice(1);
+      assert.throws(() => reader.open('payments.card', 'pay-1', 'alice', flipped), (e) => e.reason === 'open_failed');
+      // the regular encrypted fields keep working alongside
+      assert.equal(await vault.for('alice').open('notes.text', 'n', await vault.for('alice').seal('notes.text', 'n', 'hi')), 'hi');
+    });
+  }
+
+  test('padding, recipient rotation, and fresh randomness per value', async () => {
+    const both = { recipients: { r1: R1.publicKey, r2: R2.publicKey } };
+    const v1 = createVault({ env: 'test', keys: [{ id: 'k1', key: K1 }], fields: {}, store: memoryKeyStore(), writeOnly: { ...both, fields: { 'p.c': { recipient: 'r1', pad: 32 } } } });
+    const v2 = createVault({ env: 'test', keys: [{ id: 'k1', key: K1 }], fields: {}, store: memoryKeyStore(), writeOnly: { ...both, fields: { 'p.c': { recipient: 'r2', pad: 32 } } } });
+    const old = await v1.for('u').seal('p.c', 'r', '1');
+    assert.equal(old.length, (await v1.for('u').seal('p.c', 'r', '123456789012')).length);
+    assert.notEqual(old, await v1.for('u').seal('p.c', 'r', '1'));
+    const fresh = await v2.for('u').seal('p.c', 'r', 'new');
+    const reader = createSealedReader({ keys: { r1: R1.privateKey, r2: R2.privateKey } });
+    assert.equal(reader.open('p.c', 'r', 'u', old), '1');
+    assert.equal(reader.open('p.c', 'r', 'u', fresh), 'new');
+    assert.throws(() => createSealedReader({ keys: { r2: R2.privateKey } }).open('p.c', 'r', 'u', old), (e) => e.reason === 'unknown_recipient');
+  });
+
+  test('configuration fails closed', () => {
+    const base = { env: 'test', keys: [{ id: 'k1', key: K1 }], store: memoryKeyStore(), fields: { 'a.b': {} } };
+    assert.throws(() => createVault({ ...base, writeOnly: { recipients: {}, fields: { 'p.c': { recipient: 'r9' } } } }), /recipient must name/);
+    assert.throws(() => createVault({ ...base, writeOnly: { recipients: { r1: R1.publicKey }, fields: { 'a.b': { recipient: 'r1' } } } }), /both in fields and in writeOnly/);
+    assert.throws(() => createVault({ ...base, writeOnly: { recipients: { r1: R1.publicKey }, fields: { 'p.c': { recipient: 'r1', padd: 8 } } } }), /unknown .* option "padd"/);
+    assert.throws(() => createVault({ ...base, writeOnly: { recipients: { r1: 'short' }, fields: { 'p.c': { recipient: 'r1' } } } }), /32 bytes/);
+    assert.throws(() => createVault({ ...base, writeOnly: { recipients: { r1: R1.publicKey } } }), /at least one field/);
+    assert.throws(() => createSealedReader({ keys: {} }), /keys must map/);
+    assert.throws(() => createSealedReader({ keys: { r1: R1.privateKey }, extra: 1 }), /unknown sealed reader option/);
   });
 });

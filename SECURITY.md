@@ -23,7 +23,7 @@ Lootless makes specific claims. Breaking any of them is in scope:
 2. **Capability forgery:** a sandbox makes the broker act outside the scope of its signed capability (other user, other op, expired token, replay beyond limits).
 3. **Escape:** code in a cell reaches process-wide APIs that `src/isolation/seal.js` is meant to block, or code in any sandbox reads files, spawns processes, or reads environment secrets.
 4. **Shield:** a request shape Shield documents as blocked reaches the upstream app, or Shield leaks what it documents as hidden.
-5. **Vault:** a value sealed by Vault can be read, or opened as another user, record, or field, without the deployment key; or a broker op's scoped vault opens another user's values; or the key server hands out a key to anyone, or serves values beyond its configured limits.
+5. **Vault:** a value sealed by Vault can be read, or opened as another user, record, or field, without the deployment key; or a broker op's scoped vault opens another user's values; or the key server hands out a key to anyone, or serves values beyond its configured limits; or a write-only value can be opened without its recipient's private key.
 6. **Secure defaults:** a framework default allows XSS, CSRF, injection, path traversal, open redirect, host header attacks, or fails open on bad configuration.
 
 ### Known limitations (not vulnerabilities, documented in the README under "What isolation does not cover")

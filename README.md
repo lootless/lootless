@@ -228,12 +228,22 @@ iso.broker.define('notes.get', { access: 'read', owner: (n) => n.owner, args: { 
 | A broker query that returns another user's rows | An error: the vault a broker op receives opens only its capability's user's values |
 | A value copied into another row, column, or user (with write access to the database) | An error: each value is bound to its owner, field, and record id |
 | A deleted user's data in old backups | `vault.forget(userId)` deletes the user's key, and the key server refuses every copy of it from then on, including copies cached by other app instances or restored from a backup. That refusal lasts while the key server runs; for good, retire the KEK the backups were wrapped under (see key rotation) |
-| Takeover of the app process | No key: the app only asks the key server to seal or open values. While in control, the attacker can open values at the key server's rate: `usersPerMinute` distinct users (default 1,000), beyond which it refuses and raises `vault_rate_limited`. Access ends when the attacker is evicted |
+| Takeover of the app process, write-only fields | Nothing: the app holds only the public key they are sealed to |
+| Takeover of the app process, other fields | No key: the app only asks the key server to seal or open values. While in control, the attacker can open values at the key server's rate: `usersPerMinute` distinct users (default 1,000), beyond which it refuses and raises `vault_rate_limited`. Access ends when the attacker is evicted |
 
 - Set `usersPerMinute` to a little above your peak number of distinct users whose encrypted data is touched per minute. It bounds how fast a takeover can drain data; alert on `vault_rate_limited`.
 - The key server and the app share a token (32 bytes). They prove it to each other on connect and encrypt everything after that under per-connection keys, so a process without the token can neither use the key server nor read or alter traffic, even if it sits on the socket path and relays. Unauthenticated connections get 2 seconds and 512 bytes, and at most 16 wait at once. Put the socket in a directory only the key server's user can write to. Generate keys and tokens with `generateVaultKey()`.
 - `lootless-keyd` reads keys from the environment only and removes them from its environment at startup, so nothing it starts inherits them. On Linux the initial environment stays readable in `/proc/<pid>/environ` to the same user and root: run the key server as its own user.
 - For development, keys can live in the app process: `createVault({ keys: [{ id: 'k1', key }], indexKey, fields, store, env: 'development' })`. In production this is refused unless you pass `unsafeLocal: true`.
+- **Write-only fields** are for values the app collects but never needs to show again, such as card or national id numbers handled by a separate payment or back-office worker. The app seals them to a public key (HPKE, RFC 9180, checked against the RFC's test vectors); only a reader with the private key opens them, so a takeover of the app reads none, at any rate. They are not covered by `forget()`: delete the rows.
+
+  ```js
+  // app
+  createVault({ remote, store, writeOnly: { recipients: { r1: process.env.SEALING_PUBLIC_KEY_R1 }, fields: { 'payments.card': { recipient: 'r1', pad: 32 } } } });
+  // back-office worker, where the private key lives (generateSealingKeyPair() makes a pair)
+  const reader = createSealedReader({ keys: { r1: process.env.SEALING_PRIVATE_KEY_R1 } });
+  const card = reader.open('payments.card', row.id, row.owner, row.card);
+  ```
 - Seal values with a record id that already exists (generate ids, such as UUIDs, before inserting). Only declared fields can be sealed; `null` stays `null`, so it is visible.
 - `pad` rounds the plaintext up to a multiple of that many bytes, so ciphertext length reveals only a bucket.
 - Key rotation: put the new key first and keep the old ones (`keys: [{ id: 'k2', ... }, { id: 'k1', ... }]`). User keys are re-wrapped as they are used, or with `vault.rewrap(userId)`; remove the old key once none is left. Retiring a KEK also makes every backup of the wrapped keys taken before the rotation unreadable, which is how deletions become permanent in old backups: rotate on a schedule shorter than your backup retention.
@@ -273,7 +283,7 @@ Limits: Shield is a filter, not isolation. A vulnerability whose request looks n
 ## Running
 
 ```bash
-npm test          # 230 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
+npm test          # 237 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
 npm run test:os   # Docker: attack suite against a network-less sandbox host (network and memory isolation)
 npm run bench     # isolation performance
 npm run bench:per-request   # per-request isolation: wasm vs cell vs process
