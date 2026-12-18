@@ -1,6 +1,6 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createApp, html, s, HttpError } from '../src/index.js';
@@ -9,6 +9,13 @@ import { start, cookieHeader, SECRET, HOST, silent } from './helpers.js';
 const staticDir = mkdtempSync(path.join(tmpdir(), 'lootless-'));
 writeFileSync(path.join(staticDir, 'hello.txt'), 'hi');
 writeFileSync(path.join(staticDir, '.env'), 'SECRET=1');
+let symlinked = false;
+try {
+  symlinkSync(path.join(staticDir, '.env'), path.join(staticDir, 'alias.txt'));
+  symlinked = true;
+} catch {
+  /* creating symlinks needs a privilege on Windows */
+}
 
 let t;
 const events = [];
@@ -149,6 +156,14 @@ test('path traversal blocked', async () => {
     assert.ok([400, 404].includes(r.status), `${p} -> ${r.status}`);
   }
   assert.equal((await t.request('GET', '/static/.env')).status, 404);
+  // Found by an internal audit (2026-12-18): hidden files reached through an alias. Windows 8.3 short names (ENV~1) and
+  // symlinks resolve to .env inside the root; the resolved path is now checked too.
+  for (const p of ['/static/ENV~1', '/static/hello.txt.', '/static/hello.txt%20']) {
+    const r = await t.request('GET', p);
+    if (process.platform === 'win32') assert.equal(r.status, 404, p);
+    assert.ok(!r.text.includes('SECRET'), p);
+  }
+  if (symlinked) assert.equal((await t.request('GET', '/static/alias.txt')).status, 404);
   const ok = await t.request('GET', '/static/hello.txt');
   assert.equal(ok.status, 200);
   assert.equal(ok.text, 'hi');
@@ -221,4 +236,15 @@ test('signed cookies: tampering detected', async () => {
   } finally {
     await t2.close();
   }
+});
+
+test('rate limits group IPv6 clients by /64 (internal audit, 2026-12-18)', async () => {
+  const { RateLimiter, rateKey } = await import('../src/ratelimit.js');
+  assert.equal(rateKey('2001:db8:1:2:aaaa::1'), rateKey('2001:db8:1:2:ffff:ffff:ffff:ffff'));
+  assert.notEqual(rateKey('2001:db8:1:2::1'), rateKey('2001:db8:1:3::1'));
+  assert.equal(rateKey('::ffff:10.0.0.1'), '10.0.0.1');
+  const limiter = new RateLimiter({ max: 3 });
+  const results = [];
+  for (let i = 0; i < 5; i++) results.push(limiter.hit(`2001:db8:1:2::${(i + 1).toString(16)}`).ok);
+  assert.deepEqual(results, [true, true, true, false, false]);
 });

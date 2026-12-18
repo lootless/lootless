@@ -469,6 +469,21 @@ export class App {
       });
       const unsafeMethod = !SAFE_METHODS.has(req.method);
 
+      // Authentication/authorization (private by default)
+      const authorize = async () => {
+        if (route.options.public) return;
+        const user = await this._authenticate(ctx);
+        if (user === null || user === undefined || user === false) throw new HttpError(401, 'Authentication required');
+        ctx.user = user;
+        if (route.options.allow && (await route.options.allow(user, ctx)) !== true) {
+          this._event('forbidden', ctx, { route: route.pattern });
+          throw new HttpError(403, 'Forbidden');
+        }
+      };
+      // Upload bodies are large: authenticate before reading them, so anonymous clients cannot make the server buffer
+      // megabytes per request (found by an internal audit, 2026-12-18). authenticate() then sees no body for these routes.
+      if (route.upload) await authorize();
+
       // 1. Body (size limit + safe parsing)
       let rawBody = {};
       if (unsafeMethod) {
@@ -489,16 +504,8 @@ export class App {
       // 2. CSRF (applied by default to state-changing methods)
       if (unsafeMethod && route.options.csrf !== false) this.#checkCsrf(ctx, rawBody);
 
-      // 3. Authentication/authorization (private by default)
-      if (!route.options.public) {
-        const user = await this._authenticate(ctx);
-        if (user === null || user === undefined || user === false) throw new HttpError(401, 'Authentication required');
-        ctx.user = user;
-        if (route.options.allow && (await route.options.allow(user, ctx)) !== true) {
-          this._event('forbidden', ctx, { route: route.pattern });
-          throw new HttpError(403, 'Forbidden');
-        }
-      }
+      // 3. Authentication/authorization (upload routes did this before reading the body)
+      if (!route.upload) await authorize();
 
       // 4. Input validation (only validated values go into ctx)
       if (route.schemas.params) {
@@ -528,7 +535,11 @@ export class App {
         throw new TypeError('[lootless] handlers may not return raw strings. Return html`...` or use ctx.text().');
       } else ctx.json(result);
     } catch (err) {
-      this.#handleError(err, req, res, requestId);
+      try {
+        this.#handleError(err, req, res, requestId);
+      } catch {
+        res.destroy(); // error handling must never throw: an unhandled rejection here would exit the process
+      }
     }
   }
 
@@ -548,7 +559,7 @@ export class App {
       status = 400;
       body = { error: 'invalid_input', issues: err.issues };
     } else if (err instanceof HttpError) {
-      status = err.status;
+      status = Number.isInteger(err.status) && err.status >= 400 && err.status <= 599 ? err.status : 500;
       body = { error: err.expose ? err.message : http.STATUS_CODES[status] };
     } else {
       this.logger.error?.(`[lootless] unhandled error (request ${requestId})`, err);

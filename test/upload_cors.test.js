@@ -183,3 +183,29 @@ describe('CORS', () => {
     assert.equal((await t.request('POST', '/write', { headers: { origin: 'https://spa.test', 'sec-fetch-site': 'cross-site' }, body: { a: 'x' } })).status, 403); // still needs the token
   });
 });
+
+// Found by an internal audit (2026-12-18): upload routes buffered the whole body before authenticate() ran.
+describe('upload routes authenticate before reading the body', () => {
+  test('an anonymous client gets 401 without the server waiting for or buffering the body', async () => {
+    const net = await import('node:net');
+    let reads = 0;
+    const t = await start((app) => {
+      app.post('/private-upload', { csrf: false, upload: { types: ['image/png'], maxFileBytes: 8 * 1024 * 1024 } }, () => ({ ok: true }));
+    }, { authenticate: () => { reads++; return null; }, rateLimit: false });
+    try {
+      // declare 8MB but send none of it: the answer must come back anyway
+      const reply = await new Promise((resolve) => {
+        const sock = net.connect(t.port, '127.0.0.1', () => {
+          sock.write(`POST /private-upload HTTP/1.1\r\nHost: ${HOST}\r\nContent-Type: multipart/form-data; boundary=x\r\nContent-Length: 8388608\r\n\r\n`);
+        });
+        let out = '';
+        sock.on('data', (c) => { out += c; if (out.includes('\r\n\r\n')) { sock.destroy(); resolve(out); } });
+        setTimeout(() => { sock.destroy(); resolve(out || 'no response'); }, 2000);
+      });
+      assert.match(reply, /^HTTP\/1\.1 401/);
+      assert.equal(reads, 1);
+    } finally {
+      await t.close();
+    }
+  });
+});

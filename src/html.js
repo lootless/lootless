@@ -41,9 +41,13 @@ function isSafeUrl(url) {
 
 const S = {
   TEXT: 0, TAG_OPEN: 1, TAG: 2, ATTR_NAME: 3, AFTER_ATTR_NAME: 4, BEFORE_VALUE: 5,
-  VALUE_DQ: 6, VALUE_SQ: 7, VALUE_UNQ: 8, COMMENT: 9, BOGUS: 10, RAWTEXT: 11, END_TAG: 12,
+  VALUE_DQ: 6, VALUE_SQ: 7, VALUE_UNQ: 8, COMMENT: 9, BOGUS: 10, RAWTEXT: 11, RCDATA: 12,
 };
-const RAWTEXT_TAGS = new Set(['script', 'style']);
+// Elements whose content browsers do not parse as markup (WHATWG tokenizer). Holes inside RAWTEXT are rejected; RCDATA
+// (textarea, title) takes escaped text. noscript is RAWTEXT when scripting is enabled; plaintext never ends.
+const RAWTEXT_TAGS = new Set(['script', 'style', 'xmp', 'iframe', 'noembed', 'noframes', 'noscript', 'plaintext']);
+const RCDATA_TAGS = new Set(['textarea', 'title']);
+const TAG_STATES = new Set([1, 2, 3, 4, 5, 6, 7, 8]);
 const URL_ATTRS = new Set([
   'href', 'src', 'action', 'formaction', 'poster', 'cite', 'background', 'xlink:href',
   'data', 'ping', 'manifest', 'codebase', 'longdesc', 'icon', 'usemap', 'archive', 'classid', 'lowsrc', 'dynsrc',
@@ -60,10 +64,20 @@ function scan(chunk, st) {
       case S.TEXT:
         if (c === '<') {
           const next = chunk[i + 1];
-          if (chunk.startsWith('!--', i + 1)) { st.s = S.COMMENT; i += 3; }
-          else if (next === '!' || next === '?') st.s = S.BOGUS;
-          else if (next === '/') st.s = S.END_TAG;
-          else if (next === undefined || /[a-zA-Z]/.test(next)) { st.s = S.TAG_OPEN; st.tag = ''; }
+          if (chunk.startsWith('!--', i + 1)) {
+            i += 3;
+            // abrupt comment ends: <!--> and <!--->
+            if (chunk[i + 1] === '>') i += 1;
+            else if (chunk.startsWith('->', i + 1)) i += 2;
+            else st.s = S.COMMENT;
+          } else if (next === '!' || next === '?') st.s = S.BOGUS;
+          else if (next === '/') {
+            const after = chunk[i + 2];
+            // end tags are tokenized like start tags (quoted attribute values included); holes inside them are rejected
+            if (after === undefined || /[a-zA-Z]/.test(after)) { st.s = S.TAG_OPEN; st.tag = ''; st.isEnd = true; i += 1; }
+            else if (after === '>') i += 2;
+            else st.s = S.BOGUS;
+          } else if (next === undefined || /[a-zA-Z]/.test(next)) { st.s = S.TAG_OPEN; st.tag = ''; st.isEnd = false; }
         }
         break;
       case S.TAG_OPEN:
@@ -104,25 +118,38 @@ function scan(chunk, st) {
         break;
       case S.COMMENT:
         if (chunk.startsWith('-->', i)) { st.s = S.TEXT; i += 2; }
+        else if (chunk.startsWith('--!>', i)) { st.s = S.TEXT; i += 3; }
         break;
       case S.BOGUS:
-      case S.END_TAG:
         if (c === '>') st.s = S.TEXT;
         break;
       case S.RAWTEXT:
-        if (c === '<' && chunk.slice(i + 1, i + 2 + st.tag.length).toLowerCase() === `/${st.tag}`) st.s = S.END_TAG;
+      case S.RCDATA: {
+        // the matching end tag must be followed by whitespace, '/' or '>' (</scriptx does not end a script)
+        if (c !== '<' || st.tag === 'plaintext') break;
+        const end = i + 2 + st.tag.length;
+        if (chunk.slice(i + 1, end).toLowerCase() === `/${st.tag}` && end < chunk.length && (WS.test(chunk[end]) || chunk[end] === '/' || chunk[end] === '>')) {
+          st.s = S.TAG;
+          st.isEnd = true;
+          i = end - 1;
+        }
         break;
+      }
     }
   }
 }
 
 function closeTag(st) {
-  st.s = RAWTEXT_TAGS.has(st.tag) ? S.RAWTEXT : S.TEXT;
+  if (st.isEnd) st.s = S.TEXT;
+  else st.s = RAWTEXT_TAGS.has(st.tag) ? S.RAWTEXT : RCDATA_TAGS.has(st.tag) ? S.RCDATA : S.TEXT;
+  st.isEnd = false;
 }
 
 function holeContext(st, nextChunk) {
+  if (st.isEnd && TAG_STATES.has(st.s)) throw new TypeError('html: interpolation inside end tags is forbidden.');
   switch (st.s) {
     case S.TEXT:
+    case S.RCDATA:
       return { kind: 'text' };
     case S.VALUE_DQ:
     case S.VALUE_SQ: {
@@ -155,7 +182,7 @@ function analyze(strings) {
   let plan = planCache.get(strings);
   if (!plan) {
     try {
-      const st = { s: S.TEXT, tag: '', attr: '', val: '' };
+      const st = { s: S.TEXT, tag: '', attr: '', val: '', isEnd: false };
       const holes = [];
       for (let i = 0; i < strings.length; i++) {
         scan(strings[i], st);
@@ -183,6 +210,13 @@ function renderUrl(value, ctx) {
   throw new TypeError('html: unsafe URL produced by interpolation.');
 }
 
+/** Inside attribute values, SafeHtml is escaped again, including inside arrays, so markup cannot leave the attribute. */
+function renderAttr(value) {
+  if (value instanceof SafeHtml) return escapeHtml(value.toString());
+  if (Array.isArray(value)) return value.map(renderAttr).join('');
+  return render(value, 'attr');
+}
+
 function render(value, mode) {
   if (value === null || value === undefined || value === false) return '';
   if (value instanceof SafeHtml) return value.toString();
@@ -205,10 +239,8 @@ export function html(strings, ...values) {
   for (let i = 0; i < values.length; i++) {
     const ctx = holes[i];
     if (ctx.kind === 'url') out += renderUrl(values[i], ctx);
-    else if (ctx.kind === 'attr' && values[i] instanceof SafeHtml) {
-      // Inside attribute values, SafeHtml is escaped again (so markup cannot break out of the attribute)
-      out += escapeHtml(values[i].toString());
-    } else out += render(values[i], ctx.kind);
+    else if (ctx.kind === 'attr') out += renderAttr(values[i]);
+    else out += render(values[i], ctx.kind);
     out += strings[i + 1];
   }
   return new SafeHtml(TOKEN, out);

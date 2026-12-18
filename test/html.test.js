@@ -55,3 +55,39 @@ test('jsonScript prevents </script> escape', () => {
   const out = jsonScript('data', { x: '</script><script>alert(1)</script>' }).toString();
   assert.equal(out.match(/<\/script>/g).length, 1);
 });
+
+// Found by an internal audit (2026-12-18). Each template below parses differently in browsers than the old tokenizer assumed.
+test('SafeHtml inside an array is escaped again in attribute values', () => {
+  const name = ' onmouseover=alert(document.domain) x=';
+  const tags = [html`<a href="/u/${name}">tag</a>`];
+  const out = html`<div title="${tags}">x</div>`.toString();
+  assert.ok(!out.includes('<a '), out);
+  assert.match(out, /^<div title="&lt;a href=&quot;\/u\/ onmouseover=alert\(document\.domain\) x=&quot;&gt;tag&lt;\/a&gt;">x<\/div>$/);
+});
+
+test('tokenizer follows browsers: end tags with quoted attributes, --!> comments, raw text and RCDATA elements', () => {
+  const v = 'alert(1)';
+  const tpl = (parts) => Object.assign([...parts], { raw: [...parts] }); // a template strings array built at runtime
+  // browsers tokenize attributes inside end tags, so the hole below is an unquoted onerror
+  assert.throws(() => html`</p x="><img alt="><img src=x onerror=${v}>">`, /quoted|end tags/);
+  // browsers end comments at --!>, so the hole below is inside <script>
+  assert.throws(() => html`<!-- a --!><script>/* --> */ var v = ${v};</script>`, /<script>/);
+  // abrupt comment ends <!--> and <!--->
+  assert.throws(() => html`<!--><script>${v}</script>`, /<script>/);
+  assert.throws(() => html`<!---><script>${v}</script>`, /<script>/);
+  // </scriptx does not end a script
+  assert.throws(() => html`<script></scriptx>${v}</script>`, /<script>/);
+  // raw text elements: markup inside is not markup, so a hole there is rejected
+  for (const tag of ['noscript', 'xmp', 'iframe', 'noembed', 'noframes']) {
+    assert.throws(() => html(tpl([`<${tag}><p title="</${tag}><img src=x onerror=`, `>"></${tag}>`]), v), new RegExp(`quoted|<${tag}>`), tag);
+  }
+  assert.throws(() => html(tpl(['<plaintext></plaintext><b>', '</b>']), v), /<plaintext>/);
+  // holes inside end tags
+  assert.throws(() => html`</div ${v}>`, /end tags/);
+  // RCDATA takes escaped text, and markup inside it is not parsed
+  assert.equal(html`<textarea>${'</textarea><script>'}</textarea>`.toString(), '<textarea>&lt;/textarea&gt;&lt;script&gt;</textarea>');
+  assert.equal(html`<title>${'a<b'}</title><p>${'c'}</p>`.toString(), '<title>a&lt;b</title><p>c</p>');
+  assert.throws(() => html`<title><a href="</title><img src=x onerror=${v}>"></title>`, /quoted/);
+  // ordinary templates keep working
+  assert.equal(html`<!-- note --><p class="${'x'}">${'y'}</p></p >`.toString(), '<!-- note --><p class="x">y</p></p >');
+});

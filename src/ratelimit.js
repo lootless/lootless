@@ -18,6 +18,22 @@ export function checkKeys(name, obj, allowed) {
   }
 }
 
+/**
+ * Rate-limit key for a client address. One IPv6 client usually controls a whole /64, so IPv6 addresses are grouped by
+ * /64 (found by an internal audit, 2026-12-18: rotating addresses inside a /64 bypassed per-address limits).
+ */
+export function rateKey(ip) {
+  const s = String(ip).split('%')[0];
+  const mapped = s.match(/^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i);
+  if (mapped) return mapped[1];
+  if (!s.includes(':')) return s;
+  const [head, tail] = s.split('::');
+  const h = head ? head.split(':') : [];
+  const t = tail ? tail.split(':') : [];
+  const groups = tail === undefined ? h : [...h, ...Array(Math.max(0, 8 - h.length - t.length)).fill('0'), ...t];
+  return `${groups.slice(0, 4).map((g) => (parseInt(g, 16) || 0).toString(16)).join(':')}::/64`;
+}
+
 export class RateLimiter {
   #map = new Map();
   constructor(options = {}) {
@@ -33,7 +49,8 @@ export class RateLimiter {
     while (this.#map.size >= this.maxKeys) this.#map.delete(this.#map.keys().next().value);
   }
 
-  hit(key) {
+  hit(ip) {
+    const key = rateKey(ip);
     const now = Date.now();
     let e = this.#map.get(key);
     if (!e || e.reset <= now) {

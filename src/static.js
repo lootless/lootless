@@ -22,11 +22,14 @@ const MIME = {
 
 const WIN_RESERVED = /^(con|prn|aux|nul|com\d|lpt\d)(\..*)?$/i;
 const BAD_CHARS = /[\\:*?"<>|\x00-\x1f]/;
+// Windows also resolves 8.3 short names (ENV~1 -> .env) and strips trailing dots and spaces
+const WIN_ALIAS = /~|[. ]$/;
+const hidden = (seg) => seg.startsWith('.');
 
 export async function serveStatic(ctx, root, segments) {
   // Reject hidden files (.env, .git, etc.), Windows reserved names/ADS (:), and backslashes
   for (const seg of segments) {
-    if (!seg || seg.startsWith('.') || BAD_CHARS.test(seg) || WIN_RESERVED.test(seg)) throw new HttpError(404);
+    if (!seg || hidden(seg) || BAD_CHARS.test(seg) || WIN_RESERVED.test(seg) || (process.platform === 'win32' && WIN_ALIAS.test(seg))) throw new HttpError(404);
   }
   const full = path.resolve(root, ...segments);
   if (!full.startsWith(root + path.sep)) throw new HttpError(404);
@@ -38,6 +41,8 @@ export async function serveStatic(ctx, root, segments) {
     const realRoot = await realpath(root);
     real = await realpath(full);
     if (!real.startsWith(realRoot + path.sep)) throw new Error('escape');
+    // Check the resolved path too: the URL may name a file by an alias (8.3 short name, symlink) of a hidden one
+    if (path.relative(realRoot, real).split(path.sep).some(hidden)) throw new Error('hidden');
     info = await stat(real);
   } catch {
     throw new HttpError(404);
