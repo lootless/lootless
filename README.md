@@ -6,6 +6,12 @@
 
 The name: *loot* + *-less*. Instead of promising a wall that stops every attack, Lootless is designed so that code execution gained through a bug reaches as little as possible: no secrets, no network, and only the capability of the request it runs in. The goal and its limits are stated precisely below ([what isolation does not cover](#what-isolation-does-not-cover)).
 
+```bash
+npm install lootless
+```
+
+Releases are published from GitHub Actions with npm trusted publishing (no long-lived tokens) and provenance, after a manual approval. Verify with `npm audit signatures`.
+
 > The safe way should be the easiest way. The dangerous way should require typing the word `unsafe`.
 
 ```js

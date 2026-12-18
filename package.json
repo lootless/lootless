@@ -1,7 +1,28 @@
 {
   "name": "lootless",
   "version": "0.1.0",
-  "description": "Secure-by-default web framework and isolation layer for Node.js. Get breached, lose nothing.",
+  "description": "Get breached. Lose nothing. A secure-by-default web framework and isolation layer for Node.js (experimental).",
+  "keywords": [
+    "security",
+    "web-framework",
+    "sandbox",
+    "isolation",
+    "webassembly",
+    "quickjs",
+    "capability",
+    "csrf",
+    "xss"
+  ],
+  "license": "Apache-2.0",
+  "author": "Sihyeon Park",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sevesiz/lootless.git"
+  },
+  "homepage": "https://github.com/sevesiz/lootless#readme",
+  "bugs": {
+    "url": "https://github.com/sevesiz/lootless/issues"
+  },
   "type": "module",
   "main": "src/index.js",
   "exports": {
@@ -9,8 +30,18 @@
     "./isolation": "./src/isolation/index.js",
     "./cluster": "./src/cluster.js"
   },
+  "files": [
+    "src/",
+    "wasm/",
+    "docs/MIGRATION.md",
+    "SECURITY.md"
+  ],
   "engines": {
     "node": ">=24"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
   },
   "scripts": {
     "test": "node --test \"test/*.test.js\"",
@@ -21,6 +52,5 @@
     "test:os": "docker compose -f test/os/compose.yaml up --build --abort-on-container-exit --exit-code-from app",
     "bench:per-request": "node bench/per-request.bench.js",
     "build:wasm": "sh wasm/build.sh"
-  },
-  "license": "Apache-2.0"
+  }
 }
