@@ -187,10 +187,40 @@ The recommended settings are in [`test/os/compose.yaml`](test/os/compose.yaml). 
 
 Every security claim above is backed by a test in [`test/`](test/); the attack scenarios are in [`test/attack-suite.js`](test/attack-suite.js).
 
+## Shield: put Lootless in front of an existing app
+
+Shield is a hardening reverse proxy for apps you cannot rewrite, in any language (Express, Next.js, Django, Rails, Laravel, ...). Run your app on localhost and Shield in front of it.
+
+```js
+import { createShield } from 'lootless/shield';
+
+await createShield({
+  upstream: 'http://127.0.0.1:3000',   // or { socketPath: '/run/app.sock' }
+  allowedHosts: ['example.com'],
+  trustProxy: true,                     // behind a load balancer that sets X-Forwarded-*
+}).listen(8080);
+```
+
+Or without writing code: `npx lootless-shield shield.json` (the file holds the same options plus `listen: { port, host, workers }`).
+
+What it stops before the request reaches the app:
+
+| Request shape | Examples from recent breaches |
+|---|---|
+| Headers only proxies or frameworks should set (`x-middleware-subrequest`, `x-original-url`, method overrides, spoofed `X-Forwarded-*`) are stripped and logged | Next.js middleware bypass (CVE-2025-29927) |
+| Path manipulation is rejected, not normalized: `..%2f`, `%2e%2e`, `..;/`, `//`, `\`, NUL | Path-confusion auth bypasses in Spring, Tomcat, and proxies |
+| Prototype-pollution keys (`__proto__`, `constructor`, `prototype`) in JSON bodies, form bodies, and query strings; JSON nested deeper than 64 levels | qs / body parser pollution, deep-nesting DoS |
+| `Content-Length` together with `Transfer-Encoding`, unknown methods, protocol upgrades | Request smuggling |
+| Cross-site state-changing requests (Origin, Fetch Metadata), unknown Host headers, oversized bodies, floods | CSRF, DNS rebinding, resource exhaustion |
+
+And on the way back: upstream 5xx bodies are replaced (no stack traces or SQL errors), `Server` and `X-Powered-By` are removed, `nosniff`, `X-Frame-Options`, `Referrer-Policy`, and HSTS are added when the app does not set them, and cookies get `SameSite=Lax` (and `Secure` over https) when missing.
+
+Limits: Shield is a filter, not isolation. A vulnerability whose request looks normal (an IDOR, a logic bug, an SQL injection in an ordinary parameter) still reaches the app. WebSocket upgrades are refused for now. The rate limiter is per process. Measured cost on one core: Shield's own checks are about 4% of its CPU time; the extra proxy hop adds about 3ms p50 and tops out near 6,000 req/s per process, so run several workers (`listen.workers`, or `serveCluster` from `lootless/cluster`) for more.
+
 ## Running
 
 ```bash
-npm test          # 161 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
+npm test          # 178 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
 npm run test:os   # Docker: attack suite against a network-less sandbox host (network and memory isolation)
 npm run bench     # isolation performance
 npm run bench:per-request   # per-request isolation: wasm vs cell vs process

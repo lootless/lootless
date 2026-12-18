@@ -1,0 +1,273 @@
+import { describe, test, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import net from 'node:net';
+import { createShield } from '../src/shield.js';
+
+const HOST = 'app.test';
+
+function request(port, method, path, { headers = {}, body } = {}) {
+  return new Promise((resolve, reject) => {
+    const h = { host: HOST, ...headers };
+    if (body !== undefined) h['content-length'] ??= Buffer.byteLength(body);
+    const req = http.request({ host: '127.0.0.1', port, method, path, headers: h, agent: false }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => {
+        const text = Buffer.concat(chunks).toString('utf8');
+        let json;
+        try { json = JSON.parse(text); } catch { /* not json */ }
+        resolve({ status: res.statusCode, headers: res.headers, text, json });
+      });
+    });
+    req.on('error', reject);
+    if (body !== undefined) req.write(body);
+    req.end();
+  });
+}
+
+function raw(port, text) {
+  return new Promise((resolve) => {
+    const s = net.connect(port, '127.0.0.1', () => s.write(text));
+    let out = '';
+    s.on('data', (c) => (out += c));
+    s.on('close', () => resolve(out));
+    s.on('error', () => resolve(out));
+    setTimeout(() => s.destroy(), 2000);
+  });
+}
+
+describe('shield', () => {
+  let upstream, shieldServer, port;
+  const events = [];
+  const seen = [];
+
+  before(async () => {
+    upstream = http.createServer((req, res) => {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        const body = Buffer.concat(chunks).toString('utf8');
+        seen.push({ method: req.method, url: req.url, headers: req.headers, body });
+        if (req.url === '/boom') {
+          res.writeHead(500, { 'content-type': 'text/plain' });
+          return res.end('Error: relation "users" does not exist\n    at /srv/app/db.js:42:7');
+        }
+        const headers = { 'content-type': 'application/json', server: 'Express', 'x-powered-by': 'Express', 'x-middleware-rewrite': '/internal' };
+        if (req.url === '/cookie') headers['set-cookie'] = ['sid=abc; Path=/; HttpOnly', 'pref=1; SameSite=Strict'];
+        if (req.url === '/framed') headers['content-security-policy'] = "frame-ancestors 'self'";
+        res.writeHead(200, headers);
+        res.end(JSON.stringify({ method: req.method, url: req.url, body }));
+      });
+    });
+    await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
+    const shield = createShield({
+      upstream: `http://127.0.0.1:${upstream.address().port}`,
+      allowedHosts: [HOST],
+      allowedOrigins: ['https://partner.example'],
+      env: 'production',
+      trustProxy: true,
+      limits: { body: 1024 },
+      rateLimit: { windowMs: 60_000, max: 1000 },
+      onEvent: (e) => events.push(e),
+    });
+    shieldServer = await shield.listen(0, '127.0.0.1');
+    port = shieldServer.address().port;
+  });
+
+  after(async () => {
+    await new Promise((r) => shieldServer.close(r));
+    await new Promise((r) => upstream.close(r));
+  });
+
+  const last = () => seen[seen.length - 1];
+  const lastEvent = () => events[events.length - 1];
+
+  test('proxies requests and hardens responses', async () => {
+    const r = await request(port, 'GET', '/hello?x=1');
+    assert.equal(r.status, 200);
+    assert.equal(r.json.url, '/hello?x=1');
+    assert.equal(r.headers['x-content-type-options'], 'nosniff');
+    assert.equal(r.headers['x-frame-options'], 'DENY');
+    assert.equal(r.headers['referrer-policy'], 'strict-origin-when-cross-origin');
+    for (const h of ['server', 'x-powered-by', 'x-middleware-rewrite']) assert.equal(r.headers[h], undefined, h);
+  });
+
+  test('frame-ancestors from the app is respected', async () => {
+    const r = await request(port, 'GET', '/framed');
+    assert.equal(r.headers['x-frame-options'], undefined);
+  });
+
+  test('CVE-2025-29927 class: internal and spoofed headers never reach the app', async () => {
+    const r = await request(port, 'GET', '/admin', {
+      headers: {
+        'x-middleware-subrequest': 'middleware:middleware:middleware:middleware:middleware',
+        'x-original-url': '/public',
+        'x-http-method-override': 'DELETE',
+        'x-forwarded-for': '6.6.6.6',
+        'x-forwarded-host': 'evil.example',
+        'x-real-ip': '6.6.6.6',
+        forwarded: 'for=6.6.6.6',
+      },
+    });
+    assert.equal(r.status, 200);
+    const h = last().headers;
+    for (const k of ['x-middleware-subrequest', 'x-original-url', 'x-http-method-override', 'x-real-ip', 'forwarded']) assert.equal(h[k], undefined, k);
+    // trustProxy: the rightmost x-forwarded-for value is the address the trusted proxy saw
+    assert.equal(h['x-forwarded-for'], '6.6.6.6');
+    assert.equal(h['x-forwarded-host'], HOST);
+    assert.equal(events.find((e) => e.type === 'header_stripped').detail, 'x-middleware-subrequest,x-original-url,x-http-method-override');
+  });
+
+  test('path manipulation is rejected, not normalized', async () => {
+    const before = seen.length;
+    for (const p of ['/admin/..%2fsecret', '/a/%2e%2e/admin', '/a/../admin', '/admin/..;/x', '/admin;jsessionid=1', '//admin', '/a\\..\\admin', '/a/%00', '/a/./b', '/%5c']) {
+      const r = await request(port, 'GET', p);
+      assert.equal(r.status, 400, p);
+    }
+    assert.equal(seen.length, before, 'nothing reached the app');
+    assert.equal(lastEvent().type, 'bad_path');
+  });
+
+  test('prototype pollution keys are rejected in query, JSON, and form bodies', async () => {
+    const before = seen.length;
+    const cases = [
+      ['GET', '/q?__proto__[admin]=1'],
+      ['GET', '/q?user[constructor][prototype][admin]=1'],
+      ['GET', '/q?a.__proto__.b=1'],
+      ['POST', '/j', 'application/json', '{"a":{"b":{"__proto__":{"admin":true}}}}'],
+      ['POST', '/j', 'application/json', '{"constructor":{"prototype":{"admin":true}}}'],
+      ['POST', '/j', 'application/vnd.api+json', '[{"__proto__":1}]'],
+      ['POST', '/f', 'application/x-www-form-urlencoded', 'name=a&__proto__[admin]=1'],
+    ];
+    for (const [method, path, type, body] of cases) {
+      const r = await request(port, method, path, type ? { headers: { 'content-type': type }, body } : {});
+      assert.equal(r.status, 400, `${path} ${body ?? ''}`);
+    }
+    assert.equal(seen.length, before);
+    assert.equal(lastEvent().type, 'pollution_rejected');
+    // deep nesting is rejected before it reaches parsers in the app
+    const deep = '['.repeat(100) + ']'.repeat(100);
+    assert.equal((await request(port, 'POST', '/j', { headers: { 'content-type': 'application/json' }, body: deep })).status, 400);
+  });
+
+  test('clean JSON and form bodies pass through byte for byte', async () => {
+    const body = '{"name":"lee","tags":["a","b"],"nested":{"constructorName":"x"}}';
+    const r = await request(port, 'POST', '/j', { headers: { 'content-type': 'application/json' }, body });
+    assert.equal(r.status, 200);
+    assert.equal(r.json.body, body);
+    const form = 'name=lee&prototypeId=3';
+    assert.equal((await request(port, 'POST', '/f', { headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: form })).json.body, form);
+  });
+
+  test('cross-site state-changing requests are rejected; same-site and allowed origins pass', async () => {
+    assert.equal((await request(port, 'POST', '/transfer', { headers: { origin: 'https://evil.example', 'content-type': 'text/plain' }, body: 'x' })).status, 403);
+    assert.equal((await request(port, 'POST', '/transfer', { headers: { 'sec-fetch-site': 'cross-site', 'content-type': 'text/plain' }, body: 'x' })).status, 403);
+    assert.equal((await request(port, 'POST', '/transfer', { headers: { origin: 'null', 'content-type': 'text/plain' }, body: 'x' })).status, 403);
+    assert.equal((await request(port, 'POST', '/transfer', { headers: { origin: `http://${HOST}`, 'content-type': 'text/plain' }, body: 'x' })).status, 200);
+    assert.equal((await request(port, 'POST', '/transfer', { headers: { origin: 'https://partner.example', 'content-type': 'text/plain' }, body: 'x' })).status, 200);
+    // GET stays allowed cross-site (links, images)
+    assert.equal((await request(port, 'GET', '/page', { headers: { 'sec-fetch-site': 'cross-site' } })).status, 200);
+  });
+
+  test('unknown Host headers are rejected (DNS rebinding)', async () => {
+    const r = await request(port, 'GET', '/', { headers: { host: 'evil.example' } });
+    assert.equal(r.status, 400);
+    assert.equal(lastEvent().type, 'invalid_host');
+  });
+
+  test('unsupported methods and upgrades are rejected', async () => {
+    assert.equal((await request(port, 'TRACE', '/')).status, 405);
+    assert.equal((await request(port, 'PROPFIND', '/')).status, 405);
+    const up = await raw(port, `GET /ws HTTP/1.1\r\nHost: ${HOST}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n`);
+    assert.match(up, /^HTTP\/1\.1 501/);
+  });
+
+  test('request smuggling signals are rejected', async () => {
+    const before = seen.length;
+    const r = await raw(port, `POST /x HTTP/1.1\r\nHost: ${HOST}\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\nGET /admin HTTP/1.1\r\nHost: ${HOST}\r\n\r\n`);
+    assert.match(r, /^HTTP\/1\.1 400/);
+    assert.ok(!r.includes('"/admin"'), 'smuggled request reached the app');
+    assert.equal(seen.length, before);
+  });
+
+  test('oversized bodies are rejected, declared or streamed', async () => {
+    const before = seen.length;
+    assert.equal((await request(port, 'POST', '/up', { headers: { 'content-type': 'application/json' }, body: JSON.stringify({ a: 'x'.repeat(2000) }) })).status, 413);
+    assert.equal(seen.length, before);
+    const chunked = await raw(port, `POST /up HTTP/1.1\r\nHost: ${HOST}\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\n\r\n${(800).toString(16)}\r\n${'x'.repeat(800)}\r\n${(800).toString(16)}\r\n${'x'.repeat(800)}\r\n0\r\n\r\n`);
+    assert.ok(!/^HTTP\/1\.1 200/.test(chunked), chunked.slice(0, 40));
+  });
+
+  test('upstream 5xx bodies are replaced so stack traces and SQL errors do not leak', async () => {
+    const r = await request(port, 'GET', '/boom');
+    assert.equal(r.status, 500);
+    assert.equal(r.text, 'Internal Server Error\n');
+    assert.equal(lastEvent().type, 'upstream_error');
+  });
+
+  test('cookies get SameSite when missing (Secure only over https)', async () => {
+    const r = await request(port, 'GET', '/cookie');
+    assert.deepEqual(r.headers['set-cookie'], ['sid=abc; Path=/; HttpOnly; SameSite=Lax', 'pref=1; SameSite=Strict']);
+    const s = await request(port, 'GET', '/cookie', { headers: { 'x-forwarded-proto': 'https' } });
+    assert.deepEqual(s.headers['set-cookie'], ['sid=abc; Path=/; HttpOnly; Secure; SameSite=Lax', 'pref=1; SameSite=Strict; Secure']);
+    assert.equal(s.headers['strict-transport-security'], 'max-age=63072000; includeSubDomains');
+  });
+});
+
+describe('shield: upstream failures and config', () => {
+  test('a down upstream returns 502', async () => {
+    const srv = net.createServer();
+    await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+    const deadPort = srv.address().port;
+    await new Promise((r) => srv.close(r));
+    const s = await createShield({ upstream: `http://127.0.0.1:${deadPort}`, env: 'test', onEvent: () => {} }).listen(0, '127.0.0.1');
+    try {
+      const r = await request(s.address().port, 'GET', '/', { headers: { host: 'localhost' } });
+      assert.equal(r.status, 502);
+    } finally {
+      await new Promise((r) => s.close(r));
+    }
+  });
+
+  test('smuggling check holds even when mounted on a lenient parser (insecureHTTPParser)', async () => {
+    const seen = [];
+    const up = http.createServer((q, r) => { seen.push(q.url); r.end('ok'); });
+    await new Promise((r) => up.listen(0, '127.0.0.1', r));
+    const shield = createShield({ upstream: `http://127.0.0.1:${up.address().port}`, env: 'test', onEvent: () => {} });
+    const s = http.createServer({ insecureHTTPParser: true }, shield.handle);
+    await new Promise((r) => s.listen(0, '127.0.0.1', r));
+    try {
+      const r = await raw(s.address().port, 'POST /x HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n');
+      assert.match(r, /^HTTP\/1\.1 400/);
+      assert.deepEqual(seen, []);
+    } finally {
+      await new Promise((r) => s.close(r));
+      await new Promise((r) => up.close(r));
+    }
+  });
+
+  test('rate limiting', async () => {
+    const up = http.createServer((q, r) => r.end('ok'));
+    await new Promise((r) => up.listen(0, '127.0.0.1', r));
+    const s = await createShield({ upstream: `http://127.0.0.1:${up.address().port}`, env: 'test', rateLimit: { max: 2 }, onEvent: () => {} }).listen(0, '127.0.0.1');
+    try {
+      const codes = [];
+      for (let i = 0; i < 3; i++) codes.push((await request(s.address().port, 'GET', '/', { headers: { host: 'localhost' } })).status);
+      assert.deepEqual(codes, [200, 200, 429]);
+    } finally {
+      await new Promise((r) => s.close(r));
+      await new Promise((r) => up.close(r));
+    }
+  });
+
+  test('configuration fails closed', () => {
+    assert.throws(() => createShield({ upstream: 'http://127.0.0.1:1', env: 'production' }), /allowedHosts/);
+    assert.throws(() => createShield({ upstream: 'http://127.0.0.1:1', env: 'test', pollutonGuard: false }), /unknown option/);
+    assert.throws(() => createShield({ upstream: 'http://127.0.0.1:1', env: 'test', limits: { body: '10mb' } }), /positive integer/);
+    assert.throws(() => createShield({ upstream: 'https://127.0.0.1:1', env: 'test' }), /http/);
+    assert.throws(() => createShield({ upstream: 'http://127.0.0.1:1/api', env: 'test' }), /plain/);
+    assert.throws(() => createShield({ upstream: 'http://127.0.0.1:1', env: 'test', allowedOrigins: ['*'] }), /exact https/);
+    assert.throws(() => createShield({ env: 'test' }), /upstream/);
+  });
+});

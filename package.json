@@ -28,9 +28,14 @@
   "exports": {
     ".": "./src/index.js",
     "./isolation": "./src/isolation/index.js",
-    "./cluster": "./src/cluster.js"
+    "./cluster": "./src/cluster.js",
+    "./shield": "./src/shield.js"
+  },
+  "bin": {
+    "lootless-shield": "bin/lootless-shield.js"
   },
   "files": [
+    "bin/",
     "src/",
     "wasm/",
     "docs/MIGRATION.md",

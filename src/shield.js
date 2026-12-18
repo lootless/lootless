@@ -1,0 +1,425 @@
+// Shield: a hardening reverse proxy for apps you cannot rewrite (Express, Next.js, Django, Rails, ...).
+//
+//   client ──> Shield ──> your app (on localhost or a Unix socket)
+//
+// Shield blocks request shapes behind recent framework breaches before they reach the app, and hardens responses:
+// - headers only proxies or frameworks should set (x-middleware-subrequest: Next.js CVE-2025-29927; x-original-url,
+//   method overrides, spoofed x-forwarded-*) are stripped, and Shield sets the forwarding headers itself
+// - path manipulation (..%2f, %2e%2e, ..;/, //, backslash, NUL) is rejected instead of normalized
+// - prototype-pollution keys (__proto__, constructor, prototype) in JSON bodies, form bodies, and query strings
+// - request smuggling signals (Content-Length together with Transfer-Encoding), unknown methods, upgrades
+// - cross-site state-changing requests (Fetch Metadata and Origin), unknown Host headers (DNS rebinding)
+// - oversized bodies, slow clients, request floods
+// - upstream 5xx bodies (stack traces, SQL errors) are replaced; Server/X-Powered-By are removed; security headers and
+//   cookie attributes are added when the app does not set them
+// Shield is a filter in front of the app, not isolation: a bug the filter does not recognize still reaches the app.
+// Pair it with the isolation layer for code you control (see README).
+import http from 'node:http';
+import { RateLimiter, positiveInt, checkKeys } from './ratelimit.js';
+
+const KEYS = new Set(['upstream', 'allowedHosts', 'env', 'trustProxy', 'rateLimit', 'limits', 'csrf', 'allowedOrigins', 'paths', 'pollutionGuard', 'hideErrors', 'headers', 'cookies', 'timeouts', 'onEvent']);
+const LIMIT_KEYS = new Set(['body', 'url', 'jsonDepth', 'queryParams']);
+const PATH_KEYS = new Set(['allowSemicolon']);
+const HEADER_KEYS = new Set(['frameOptions', 'hsts', 'referrerPolicy', 'csp', 'cspReportOnly']);
+const COOKIE_KEYS = new Set(['secure', 'sameSite']);
+const TIMEOUT_KEYS = new Set(['headers', 'request', 'upstream']);
+const METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']);
+const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
+const DEV_HOST = /^(localhost|127\.0\.0\.1|\[::1\])(:\d{1,5})?$/;
+const HOP_BY_HOP = new Set(['connection', 'keep-alive', 'proxy-connection', 'transfer-encoding', 'te', 'trailer', 'upgrade', 'proxy-authorization', 'proxy-authenticate']);
+// Request headers clients must not control. Matching ones are dropped; the first group is also reported as an attack signal.
+const SUSPICIOUS_REQUEST = /^(x-middleware-.*|x-nextjs-.*|x-invoke-.*|x-original-url|x-rewrite-url|x-http-method(-override)?|x-method-override)$/;
+const SPOOFABLE_REQUEST = /^(x-forwarded-.*|forwarded|x-real-ip|x-client-ip|true-client-ip|cf-connecting-ip|fastly-client-ip|x-cluster-client-ip)$/;
+const LEAKY_RESPONSE = /^(server|x-powered-by|x-aspnet-version|x-aspnetmvc-version|x-runtime|x-middleware-.*)$/;
+const POLLUTION_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const JSON_TYPE = /^application\/(.+\+)?json\s*(;|$)/i;
+const FORM_TYPE = /^application\/x-www-form-urlencoded\s*(;|$)/i;
+
+class Reject extends Error {
+  constructor(status, message, event, detail) {
+    super(message);
+    this.status = status;
+    this.event = event;
+    this.detail = detail;
+  }
+}
+
+function parseUpstream(u) {
+  if (u && typeof u === 'object' && typeof u.socketPath === 'string') return { socketPath: u.socketPath };
+  let url;
+  try {
+    url = new URL(String(u));
+  } catch {
+    throw new TypeError('[lootless] shield.upstream must be an http:// URL or { socketPath }');
+  }
+  if (url.protocol !== 'http:' || url.pathname !== '/' || url.search || url.username) {
+    throw new TypeError('[lootless] shield.upstream must be a plain http://host:port URL (the app should listen on localhost or a private network)');
+  }
+  return { host: url.hostname.replace(/^\[|\]$/g, ''), port: Number(url.port || 80) };
+}
+
+/** Reject path manipulation instead of normalizing it: the app and Shield must never disagree about which path was asked for. */
+function checkTarget(rawUrl, { maxUrl, allowSemicolon }) {
+  if (typeof rawUrl !== 'string' || !rawUrl.startsWith('/') || rawUrl.length > maxUrl) throw new Reject(400, 'Bad request target', 'bad_path');
+  const q = rawUrl.indexOf('?');
+  const rawPath = q === -1 ? rawUrl : rawUrl.slice(0, q);
+  if (/%2f|%5c|%00/i.test(rawPath) || rawPath.includes('\\')) throw new Reject(400, 'Bad path', 'bad_path', 'encoded separator');
+  if (!allowSemicolon && rawPath.includes(';')) throw new Reject(400, 'Bad path', 'bad_path', 'semicolon');
+  const parts = rawPath === '/' ? [] : rawPath.slice(1).split('/');
+  if (parts.length && parts[parts.length - 1] === '') parts.pop();
+  for (const p of parts) {
+    let seg;
+    try {
+      seg = decodeURIComponent(p);
+    } catch {
+      throw new Reject(400, 'Bad path', 'bad_path', 'encoding');
+    }
+    const bare = seg.split(';')[0];
+    if (seg === '' || bare === '.' || bare === '..' || /[\x00-\x1f\x7f]/.test(seg)) throw new Reject(400, 'Bad path', 'bad_path', 'dot or empty segment');
+  }
+  return q === -1 ? '' : rawUrl.slice(q + 1);
+}
+
+/** qs-style keys: a[__proto__][x], a.constructor.prototype, __proto__ */
+function checkParams(search, maxParams, where) {
+  let n = 0;
+  for (const key of new URLSearchParams(search).keys()) {
+    if (++n > maxParams) throw new Reject(400, 'Too many parameters', 'too_many_params', where);
+    for (const token of key.split(/[[\].]+/)) {
+      if (POLLUTION_KEYS.has(token)) throw new Reject(400, 'Bad request', 'pollution_rejected', `${where} key`);
+    }
+  }
+}
+
+function checkJson(buf, maxDepth) {
+  let value;
+  try {
+    value = JSON.parse(buf.toString('utf8'));
+  } catch {
+    throw new Reject(400, 'Malformed JSON', 'bad_json');
+  }
+  const stack = [[value, 0]];
+  while (stack.length) {
+    const [v, depth] = stack.pop();
+    if (v === null || typeof v !== 'object') continue;
+    if (depth >= maxDepth) throw new Reject(400, 'JSON too deep', 'bad_json', 'depth');
+    for (const k of Object.keys(v)) {
+      if (POLLUTION_KEYS.has(k)) throw new Reject(400, 'Bad request', 'pollution_rejected', 'json key');
+      stack.push([v[k], depth + 1]);
+    }
+  }
+}
+
+export class Shield {
+  #o;
+  #upstream;
+  #agent;
+  #limiter;
+  #hosts;
+  #origins;
+  #onEvent;
+
+  constructor(options = {}) {
+    checkKeys('shield', options, KEYS);
+    const env = options.env ?? process.env.NODE_ENV ?? 'development';
+    const dev = env === 'development' || env === 'test';
+    if (options.upstream === undefined) throw new Error('[lootless] shield.upstream is required');
+    this.#upstream = parseUpstream(options.upstream);
+    if (!dev && !options.allowedHosts?.length) throw new Error('[lootless] shield.allowedHosts is required outside development (Host header / DNS rebinding protection)');
+    this.#hosts = options.allowedHosts ? new Set(options.allowedHosts.map((h) => String(h).toLowerCase())) : null;
+    for (const o of options.allowedOrigins ?? []) {
+      if (!/^https:\/\/[a-z0-9.-]+(:\d{1,5})?$/i.test(o) && !(dev && /^http:\/\/(localhost|127\.0\.0\.1)(:\d{1,5})?$/.test(o))) {
+        throw new Error(`[lootless] shield.allowedOrigins entries must be exact https origins (got ${JSON.stringify(o)})`);
+      }
+    }
+    this.#origins = new Set((options.allowedOrigins ?? []).map((o) => o.toLowerCase()));
+    const limits = options.limits ?? {};
+    checkKeys('shield.limits', limits, LIMIT_KEYS);
+    const paths = options.paths ?? {};
+    checkKeys('shield.paths', paths, PATH_KEYS);
+    const headers = options.headers ?? {};
+    checkKeys('shield.headers', headers, HEADER_KEYS);
+    const cookies = options.cookies ?? {};
+    checkKeys('shield.cookies', cookies, COOKIE_KEYS);
+    const timeouts = options.timeouts ?? {};
+    checkKeys('shield.timeouts', timeouts, TIMEOUT_KEYS);
+    for (const k of ['csrf', 'pollutionGuard', 'hideErrors', 'trustProxy']) {
+      if (options[k] !== undefined && typeof options[k] !== 'boolean') throw new TypeError(`[lootless] shield.${k} must be a boolean`);
+    }
+    if (headers.frameOptions !== undefined && !['DENY', 'SAMEORIGIN', false].includes(headers.frameOptions)) throw new TypeError("[lootless] shield.headers.frameOptions must be 'DENY', 'SAMEORIGIN', or false");
+    if (cookies.sameSite !== undefined && !['Lax', 'Strict', false].includes(cookies.sameSite)) throw new TypeError("[lootless] shield.cookies.sameSite must be 'Lax', 'Strict', or false");
+    this.#o = {
+      dev,
+      trustProxy: options.trustProxy === true,
+      csrf: options.csrf !== false,
+      pollutionGuard: options.pollutionGuard !== false,
+      hideErrors: options.hideErrors ?? !dev,
+      maxBody: positiveInt('shield.limits.body', limits.body ?? 1024 * 1024),
+      maxUrl: positiveInt('shield.limits.url', limits.url ?? 8192),
+      maxDepth: positiveInt('shield.limits.jsonDepth', limits.jsonDepth ?? 64),
+      maxParams: positiveInt('shield.limits.queryParams', limits.queryParams ?? 256),
+      allowSemicolon: paths.allowSemicolon === true,
+      frameOptions: headers.frameOptions ?? 'DENY',
+      hsts: headers.hsts !== false,
+      referrerPolicy: headers.referrerPolicy ?? 'strict-origin-when-cross-origin',
+      csp: headers.csp,
+      cspReportOnly: headers.cspReportOnly === true,
+      cookieSecure: cookies.secure !== false,
+      sameSite: cookies.sameSite ?? 'Lax',
+      headersTimeout: positiveInt('shield.timeouts.headers', timeouts.headers ?? 10_000),
+      requestTimeout: positiveInt('shield.timeouts.request', timeouts.request ?? 30_000),
+      upstreamTimeout: positiveInt('shield.timeouts.upstream', timeouts.upstream ?? 30_000),
+    };
+    if (options.csp !== undefined) throw new Error('[lootless] use shield.headers.csp');
+    if (this.#o.csp !== undefined && (typeof this.#o.csp !== 'string' || /[\r\n]/.test(this.#o.csp))) throw new TypeError('[lootless] shield.headers.csp must be a single-line string');
+    this.#limiter = options.rateLimit === false ? null : new RateLimiter(options.rateLimit ?? { max: 600 });
+    if (options.onEvent !== undefined && typeof options.onEvent !== 'function') throw new TypeError('[lootless] shield.onEvent must be a function');
+    this.#onEvent = options.onEvent ?? ((e) => process.stderr.write(`[lootless:shield] ${JSON.stringify(e)}\n`));
+    this.#agent = new http.Agent({ keepAlive: true, maxSockets: 256 });
+  }
+
+  #event(type, req, detail) {
+    try {
+      this.#onEvent({ type, ip: this.#clientIp(req), method: req.method, path: String(req.url ?? '').slice(0, 200), ...(detail === undefined ? {} : { detail }) });
+    } catch {
+      /* a failing logger must not break request handling */
+    }
+  }
+
+  #clientIp(req) {
+    if (this.#o.trustProxy) {
+      const xff = String(req.headers['x-forwarded-for'] ?? '').split(',').map((s) => s.trim()).filter(Boolean);
+      if (xff.length) return xff[xff.length - 1];
+    }
+    return req.socket.remoteAddress ?? 'unknown';
+  }
+
+  #secure(req) {
+    if (req.socket.encrypted) return true;
+    return this.#o.trustProxy && String(req.headers['x-forwarded-proto'] ?? '').split(',')[0].trim() === 'https';
+  }
+
+  #checkRequest(req) {
+    if (!METHODS.has(req.method)) throw new Reject(405, 'Method not allowed', 'bad_method');
+    const host = String(req.headers.host ?? '').toLowerCase();
+    if (!host || !(this.#hosts ? this.#hosts.has(host) : DEV_HOST.test(host))) throw new Reject(400, 'Invalid Host header', 'invalid_host', host.slice(0, 100));
+    if (req.headers.upgrade) throw new Reject(501, 'Upgrades are not supported', 'upgrade_rejected');
+    if (req.headers['transfer-encoding'] !== undefined && req.headers['content-length'] !== undefined) throw new Reject(400, 'Bad request', 'smuggling_rejected', 'content-length with transfer-encoding');
+    if (req.headers['transfer-encoding'] !== undefined && req.headers['transfer-encoding'].toLowerCase() !== 'chunked') throw new Reject(400, 'Bad request', 'smuggling_rejected', 'transfer-encoding');
+    const cl = req.headers['content-length'];
+    if (cl !== undefined && (!/^\d{1,15}$/.test(cl))) throw new Reject(400, 'Bad request', 'smuggling_rejected', 'content-length');
+    if (cl !== undefined && Number(cl) > this.#o.maxBody) throw new Reject(413, 'Payload too large', 'too_large');
+    const search = checkTarget(req.url, this.#o);
+    if (this.#o.pollutionGuard && search) checkParams(search, this.#o.maxParams, 'query');
+    if (this.#o.csrf && !SAFE_METHODS.has(req.method)) this.#checkCsrf(req, host);
+  }
+
+  #checkCsrf(req, host) {
+    const origin = req.headers.origin;
+    if (origin !== undefined) {
+      const o = String(origin).toLowerCase();
+      const self = `${this.#secure(req) ? 'https' : 'http'}://${host}`;
+      if (o === self || this.#origins.has(o)) return;
+      throw new Reject(403, 'Cross-site request rejected', 'csrf_rejected', 'origin');
+    }
+    if (req.headers['sec-fetch-site'] === 'cross-site') throw new Reject(403, 'Cross-site request rejected', 'csrf_rejected', 'sec-fetch-site');
+  }
+
+  #forwardHeaders(req, bodyLength) {
+    const out = {};
+    const suspicious = [];
+    const listed = new Set(String(req.headers.connection ?? '').toLowerCase().split(',').map((s) => s.trim()).filter(Boolean));
+    for (const [k, v] of Object.entries(req.headers)) {
+      if (HOP_BY_HOP.has(k) || listed.has(k) || SPOOFABLE_REQUEST.test(k)) continue;
+      if (SUSPICIOUS_REQUEST.test(k)) {
+        suspicious.push(k);
+        continue;
+      }
+      out[k] = v;
+    }
+    if (suspicious.length) this.#event('header_stripped', req, suspicious.join(',').slice(0, 200));
+    out['x-forwarded-for'] = this.#clientIp(req);
+    out['x-forwarded-proto'] = this.#secure(req) ? 'https' : 'http';
+    out['x-forwarded-host'] = req.headers.host;
+    if (bodyLength !== undefined) {
+      out['content-length'] = String(bodyLength);
+    } else if (req.headers['content-length'] !== undefined) {
+      out['content-length'] = req.headers['content-length'];
+    } else if (req.headers['transfer-encoding'] !== undefined) {
+      out['transfer-encoding'] = 'chunked';
+    }
+    return out;
+  }
+
+  #readBody(req) {
+    return new Promise((resolve, reject) => {
+      const chunks = [];
+      let size = 0;
+      req.on('data', (c) => {
+        size += c.length;
+        if (size > this.#o.maxBody) {
+          reject(new Reject(413, 'Payload too large', 'too_large'));
+          req.destroy();
+          return;
+        }
+        chunks.push(c);
+      });
+      req.on('end', () => resolve(Buffer.concat(chunks)));
+      req.on('error', reject);
+    });
+  }
+
+  #securityHeaders(req, headers) {
+    const has = (k) => headers[k] !== undefined;
+    if (!has('x-content-type-options')) headers['x-content-type-options'] = 'nosniff';
+    if (this.#o.referrerPolicy && !has('referrer-policy')) headers['referrer-policy'] = this.#o.referrerPolicy;
+    const csp = String(headers['content-security-policy'] ?? '');
+    if (this.#o.frameOptions && !has('x-frame-options') && !/frame-ancestors/i.test(csp)) headers['x-frame-options'] = this.#o.frameOptions;
+    if (this.#o.hsts && this.#secure(req) && !has('strict-transport-security')) headers['strict-transport-security'] = 'max-age=63072000; includeSubDomains';
+    if (this.#o.csp) {
+      const name = this.#o.cspReportOnly ? 'content-security-policy-report-only' : 'content-security-policy';
+      if (!has(name)) headers[name] = this.#o.csp;
+    }
+    const cookies = headers['set-cookie'];
+    if (cookies) {
+      const secure = this.#o.cookieSecure && this.#secure(req);
+      headers['set-cookie'] = [].concat(cookies).map((c) => {
+        let v = String(c);
+        if (secure && !/;\s*secure\s*(;|$)/i.test(v)) v += '; Secure';
+        if (this.#o.sameSite && !/;\s*samesite\s*=/i.test(v)) v += `; SameSite=${this.#o.sameSite}`;
+        return v;
+      });
+    }
+    return headers;
+  }
+
+  #deny(req, res, err) {
+    const status = err instanceof Reject ? err.status : 500;
+    if (err instanceof Reject) this.#event(err.event, req, err.detail);
+    else this.#event('shield_error', req, String(err?.message ?? err).slice(0, 200));
+    if (res.headersSent) {
+      res.destroy();
+      return;
+    }
+    const body = `${err instanceof Reject ? err.message : 'Internal Server Error'}\n`;
+    res.writeHead(status, this.#securityHeaders(req, {
+      'content-type': 'text/plain; charset=utf-8',
+      'content-length': String(Buffer.byteLength(body)),
+      'cache-control': 'no-store',
+      ...(status === 405 ? { allow: [...METHODS].join(', ') } : {}),
+      ...(status === 413 || status === 400 ? { connection: 'close' } : {}),
+    }));
+    res.end(req.method === 'HEAD' ? undefined : body);
+  }
+
+  /** Request handler: usable with http.createServer, or mounted in an existing server. */
+  handle = async (req, res) => {
+    try {
+      this.#checkRequest(req);
+      if (this.#limiter) {
+        const r = this.#limiter.hit(this.#clientIp(req));
+        if (!r.ok) {
+          res.setHeader('retry-after', String(r.retryAfter));
+          throw new Reject(429, 'Too many requests', 'rate_limited');
+        }
+      }
+      const type = String(req.headers['content-type'] ?? '');
+      const inspect = this.#o.pollutionGuard && !SAFE_METHODS.has(req.method) && (JSON_TYPE.test(type) || FORM_TYPE.test(type));
+      let body;
+      if (inspect) {
+        body = await this.#readBody(req);
+        if (body.length) {
+          if (JSON_TYPE.test(type)) checkJson(body, this.#o.maxDepth);
+          else checkParams(body.toString('utf8'), this.#o.maxParams, 'form');
+        }
+      }
+      await this.#proxy(req, res, body);
+    } catch (err) {
+      this.#deny(req, res, err);
+    }
+  };
+
+  #proxy(req, res, body) {
+    return new Promise((resolve, reject) => {
+      const up = http.request({
+        ...this.#upstream,
+        agent: this.#agent,
+        method: req.method,
+        path: req.url,
+        headers: this.#forwardHeaders(req, body?.length),
+        timeout: this.#o.upstreamTimeout,
+      });
+      let failed = false;
+      const fail = (err) => {
+        if (failed) return;
+        failed = true;
+        up.destroy();
+        reject(err);
+      };
+      up.on('timeout', () => fail(new Reject(504, 'Upstream timeout', 'upstream_timeout')));
+      up.on('error', () => fail(new Reject(502, 'Bad gateway', 'upstream_unavailable')));
+      up.on('response', (ur) => {
+        const status = ur.statusCode ?? 502;
+        if (this.#o.hideErrors && status >= 500) {
+          ur.resume();
+          this.#event('upstream_error', req, status);
+          const text = `${http.STATUS_CODES[status] ?? 'Error'}\n`;
+          res.writeHead(status, this.#securityHeaders(req, { 'content-type': 'text/plain; charset=utf-8', 'content-length': String(Buffer.byteLength(text)), 'cache-control': 'no-store' }));
+          res.end(req.method === 'HEAD' ? undefined : text);
+          resolve();
+          return;
+        }
+        const headers = {};
+        const listed = new Set(String(ur.headers.connection ?? '').toLowerCase().split(',').map((s) => s.trim()).filter(Boolean));
+        for (const [k, v] of Object.entries(ur.headers)) {
+          if (HOP_BY_HOP.has(k) || listed.has(k) || LEAKY_RESPONSE.test(k)) continue;
+          headers[k] = v;
+        }
+        res.writeHead(status, this.#securityHeaders(req, headers));
+        ur.pipe(res);
+        ur.on('end', resolve);
+        ur.on('error', () => {
+          res.destroy();
+          resolve();
+        });
+      });
+      if (body !== undefined) {
+        up.end(body);
+        return;
+      }
+      // Stream other bodies (uploads) with a running size check
+      let size = 0;
+      req.on('data', (c) => {
+        size += c.length;
+        if (size > this.#o.maxBody) {
+          req.unpipe(up);
+          fail(new Reject(413, 'Payload too large', 'too_large'));
+          req.destroy();
+        }
+      });
+      req.on('error', () => fail(new Reject(400, 'Bad request', 'client_aborted')));
+      req.pipe(up);
+    });
+  }
+
+  /** Create an http.Server running this shield, with slow-client timeouts set. */
+  createServer() {
+    const server = http.createServer({ requestTimeout: this.#o.requestTimeout, headersTimeout: this.#o.headersTimeout }, this.handle);
+    server.on('upgrade', (req, socket) => {
+      this.#event('upgrade_rejected', req);
+      socket.end('HTTP/1.1 501 Not Implemented\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+    });
+    server.on('close', () => this.#agent.destroy());
+    return server;
+  }
+
+  listen(port, host) {
+    const server = this.createServer();
+    return new Promise((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(port, host, () => resolve(server));
+    });
+  }
+}
+
+export const createShield = (options) => new Shield(options);
