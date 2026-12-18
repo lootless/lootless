@@ -1,0 +1,10 @@
+node_modules/
+coverage/
+*.log
+.env
+.env.*
+!.env.example
+.DS_Store
+Thumbs.db
+# 조사 원본 노트(서브 리서치 산출물). 정리된 결과는 reports/에 있음
+research_notes/

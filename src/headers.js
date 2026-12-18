@@ -1,0 +1,47 @@
+// 모든 응답에 붙는 보안 헤더. 끄려면 명시적으로 설정해야 한다.
+
+export function buildCsp(nonce, overrides, secure) {
+  const directives = {
+    'default-src': ["'self'"],
+    'script-src': [`'nonce-${nonce}'`, "'strict-dynamic'"],
+    'style-src': ["'self'", `'nonce-${nonce}'`],
+    'img-src': ["'self'", 'data:'],
+    'font-src': ["'self'"],
+    'connect-src': ["'self'"],
+    'object-src': ["'none'"],
+    'base-uri': ["'none'"],
+    'frame-ancestors': ["'none'"],
+    'form-action': ["'self'"],
+  };
+  if (secure) directives['upgrade-insecure-requests'] = [];
+
+  for (const [key, value] of Object.entries(overrides)) {
+    if (value === false) delete directives[key];
+    else directives[key] = [].concat(value).map((v) => String(v).replaceAll('{nonce}', `'nonce-${nonce}'`));
+  }
+  return Object.entries(directives)
+    .map(([k, v]) => (v.length ? `${k} ${v.join(' ')}` : k))
+    .join('; ');
+}
+
+export const PROTECTED_HEADERS = new Set([
+  'content-security-policy',
+  'strict-transport-security',
+  'x-content-type-options',
+  'x-frame-options',
+  'cross-origin-opener-policy',
+  'cross-origin-resource-policy',
+  'set-cookie',
+]);
+
+export function applySecurityHeaders(res, { csp, secure }) {
+  res.setHeader('Content-Security-Policy', csp);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
+  res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=(), usb=()');
+  res.setHeader('Cache-Control', 'no-store');
+  if (secure) res.setHeader('Strict-Transport-Security', 'max-age=63072000; includeSubDomains');
+}

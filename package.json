@@ -1,0 +1,21 @@
+{
+  "name": "bastion",
+  "version": "0.1.0",
+  "description": "Secure-by-default web framework for Node.js. Unsafe things are opt-in, loudly.",
+  "type": "module",
+  "main": "src/index.js",
+  "exports": {
+    ".": "./src/index.js",
+    "./isolation": "./src/isolation/index.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test \"test/*.test.js\"",
+    "example": "node examples/app.js",
+    "bench": "node bench/isolation.bench.js",
+    "demo": "node examples/isolation-demo.js"
+  },
+  "license": "MIT"
+}
