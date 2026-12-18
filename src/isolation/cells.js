@@ -32,6 +32,8 @@ const KEYS = new Set([
 ]);
 /** Upper bound on remembered suspects and refused sessions (oldest forgotten first). */
 const MAX_TRACKED = 100_000;
+/** Shard deaths this close together are treated as one infrastructure failure when deciding whom to refuse. */
+const CRASH_WINDOW_MS = 1_000;
 
 /** djb2: session -> shard assignment (users cannot choose the session value: session = authenticated user id) */
 function hash(s) {
@@ -53,6 +55,10 @@ export class CellPool {
   /** session -> until: proven to have crashed a shard on its own */
   #refused = new Map();
   #caseSeq = 0;
+  /** suspects per quarantine shard */
+  #qCount;
+  /** recent shard deaths: { shard, sessions, at } */
+  #crashes = [];
   #seq = 0;
   #closed = false;
   #launch;
@@ -93,6 +99,7 @@ export class CellPool {
     this.#onEvent = onEvent;
     this.#shards = Array.from({ length: this.#o.shards }, (_, i) => this.#spawn(i));
     this.#quarantine = new Array(this.#o.quarantineShards).fill(null);
+    this.#qCount = new Array(this.#o.quarantineShards).fill(0);
   }
 
   /** Broker op access ('read' | 'write' | undefined), used to validate routes at definition time */
@@ -138,7 +145,7 @@ export class CellPool {
       serialization: 'json',
       stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
     });
-    const shard = { index, quarantined, child, sessions: new Set(), pending: new Map(), dead: false, logWindow: 0, logLeft: 0, logNotice: false, channel: new SecureChannel('app') };
+    const shard = { index, quarantined, child, sessions: new Set(), seen: new Map(), pending: new Map(), dead: false, retired: false, tampered: false, logWindow: 0, logLeft: 0, logNotice: false, channel: new SecureChannel('app') };
     for (const s of [child.stdout, child.stderr]) {
       s.on('data', (c) => {
         if (!this.#allowLog(shard, c.length)) return;
@@ -151,7 +158,7 @@ export class CellPool {
     });
     shard.ready.catch(() => {});
     child.on('message', (frame) => this.#onFrame(shard, frame));
-    child.on('exit', () => this.#onExit(shard));
+    child.on('exit', (code, signal) => this.#onExit(shard, code, signal));
     child.on('error', () => child.kill('SIGKILL'));
     return shard;
   }
@@ -204,48 +211,92 @@ export class CellPool {
    * A shard died without being asked to. Its sessions become one case of suspects, scattered over quarantine shards.
    * When a quarantine shard dies, the culprit was among its sessions: suspects of the same case placed elsewhere are
    * cleared, and the shard's sessions are scattered again, so every crash shrinks the group the culprit can hurt.
+   * Membership comes from the app's own record of what it sent to the shard, never from the shard's reports.
    */
-  #quarantineAfterCrash(shard, sessions) {
+  #quarantineAfterCrash(shard, sessions, crash) {
     if (sessions.length === 0) return;
     const until = Date.now() + this.#o.quarantineMs;
-    const remember = (map, key, value) => {
-      map.delete(key);
-      map.set(key, value);
-      if (map.size > MAX_TRACKED) map.delete(map.keys().next().value);
-    };
     const crashed = new Set(sessions);
     const cases = new Set(sessions.map((x) => this.#suspects.get(x)?.case).filter((c) => c !== undefined));
-    for (const [session, s] of this.#suspects) {
+    for (const [session, s] of [...this.#suspects]) {
       if (cases.has(s.case) && !crashed.has(session)) this.#clear(session, s);
     }
-    // Alone on a shard that died after an earlier crash already pointed at it. (One crash is not proof on its own:
-    // the sandbox host restarting kills every shard.)
+    // Alone on a shard that died after an earlier crash already pointed at it: refused at once, so it cannot keep
+    // crashing shards. If another shard it was not on died around the same time, the cause was not this session
+    // (a sandbox host restart or out of memory kills many shards), and the refusal is lifted.
     if (sessions.length === 1 && this.#suspects.has(sessions[0])) {
-      this.#suspects.delete(sessions[0]);
-      remember(this.#refused, sessions[0], until);
-      this.#onEvent({ type: 'cell_session_refused', session: sessions[0], shard: shard.index });
+      const session = sessions[0];
+      this.#dropSuspect(session);
+      this.#refuse(session, until);
+      this.#onEvent({ type: 'cell_session_refused', session, shard: shard.index });
+      setTimeout(() => {
+        if (this.#closed || this.#refused.get(session) !== until) return;
+        const exculpated = this.#crashes.some((c) => c !== crash && Math.abs(c.at - crash.at) <= CRASH_WINDOW_MS && !c.sessions.has(session));
+        if (!exculpated) return;
+        this.#refused.delete(session);
+        this.#setSuspect(session, { q: randomInt(this.#o.quarantineShards), until, case: ++this.#caseSeq });
+        this.#onEvent({ type: 'cell_session_refusal_lifted', session, reason: 'other_shards_failed' });
+      }, CRASH_WINDOW_MS + 50).unref();
       return;
     }
     const kase = ++this.#caseSeq;
-    for (const session of sessions) remember(this.#suspects, session, { q: randomInt(this.#o.quarantineShards), until, case: kase });
+    for (const session of sessions) this.#setSuspect(session, { q: randomInt(this.#o.quarantineShards), until, case: kase });
     this.#onEvent({ type: 'shard_crashed', shard: shard.index, quarantined: sessions.length });
+  }
+
+  #refuse(session, until) {
+    this.#refused.delete(session);
+    this.#refused.set(session, until);
+    if (this.#refused.size > MAX_TRACKED) this.#refused.delete(this.#refused.keys().next().value);
+  }
+
+  #setSuspect(session, entry) {
+    this.#dropSuspect(session);
+    this.#suspects.set(session, entry);
+    this.#qCount[entry.q]++;
+    if (this.#suspects.size > MAX_TRACKED) this.#dropSuspect(this.#suspects.keys().next().value);
+  }
+
+  /** Forget a suspect; a quarantine shard nobody is placed on any more is shut down. */
+  #dropSuspect(session) {
+    const s = this.#suspects.get(session);
+    if (!s) return;
+    this.#suspects.delete(session);
+    if (--this.#qCount[s.q] > 0) return;
+    const q = this.#quarantine[s.q];
+    this.#quarantine[s.q] = null;
+    if (q && !q.dead) {
+      q.retired = true;
+      q.child.kill('SIGKILL');
+    }
   }
 
   /** Take a session out of quarantine; its cell on the quarantine shard is disposed of. */
   #clear(session, s) {
-    this.#suspects.delete(session);
     const old = this.#quarantine[s.q];
     if (old && !old.dead && old.sessions.delete(session)) this.#send(old, { t: 'kill', session, reason: 'released' });
+    this.#dropSuspect(session);
   }
+
 
 
   async run({ user, session, handler, ops, request }) {
     if (this.#closed) throw new HttpError(503, 'Service unavailable');
     const shard = this.#shardFor(session);
-    await shard.ready;
+    try {
+      await shard.ready;
+    } catch {
+      throw new HttpError(503, 'Service unavailable');
+    }
     const cap = this.#issue({ sub: user.id, sid: session, ops, aud: 'data-broker' });
     const id = ++this.#seq;
     shard.sessions.add(session);
+    shard.seen.delete(session);
+    shard.seen.set(session, Date.now());
+    if (shard.seen.size > this.#o.maxCellsPerShard * 2) {
+      const stale = Date.now() - this.#o.idleMs;
+      for (const [k, t] of shard.seen) if (t < stale) shard.seen.delete(k); else break;
+    }
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         // infinite loop: terminate only that cell (worker.terminate also stops running JS)
@@ -288,6 +339,7 @@ export class CellPool {
     } catch {
       // A forged, replayed, or garbled frame: a cell is writing to the shard's IPC descriptor. Kill the shard.
       this.#onEvent({ type: 'shard_channel_tampered', shard: shard.index });
+      shard.tampered = true;
       shard.dead = true;
       shard.child.kill('SIGKILL');
     }
@@ -330,9 +382,23 @@ export class CellPool {
     }
   }
 
-  #onExit(shard) {
+  #onExit(shard, code, signal) {
     shard.dead = true;
-    if (!this.#closed) this.#quarantineAfterCrash(shard, [...new Set([...shard.sessions, ...[...shard.pending.values()].map((p) => p.session)])]);
+    if (!this.#closed && !shard.retired) {
+      // Who could have caused it: sessions the app sent work to recently (their cells may still be alive) and those
+      // with requests in flight. The shard's own reports are not used: a compromised shard could lie.
+      const now = Date.now();
+      const stale = now - this.#o.idleMs;
+      const sessions = new Set([...shard.pending.values()].map((p) => p.session));
+      for (const [k, t] of shard.seen) if (t >= stale) sessions.add(k);
+      const crash = { shard, sessions, at: now };
+      this.#crashes = this.#crashes.filter((c) => now - c.at <= 2 * CRASH_WINDOW_MS);
+      this.#crashes.push(crash);
+      // A remote shard whose sandbox host connection dropped reports no exit code or signal: the host went away
+      // (restart, network), which says nothing about who was on the shard.
+      if (shard.tampered || code !== null || signal !== null) this.#quarantineAfterCrash(shard, [...sessions], crash);
+      else this.#onEvent({ type: 'shard_lost', shard: shard.index });
+    }
     for (const p of shard.pending.values()) {
       clearTimeout(p.timer);
       p.reject(new HttpError(503, 'Service unavailable'));
