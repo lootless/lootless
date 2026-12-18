@@ -68,7 +68,9 @@ const iso = createIsolation();
 iso.broker.define('notes.list', {}, (cap) => notes.filter((n) => n.owner === cap.sub));
 const warmPool = iso.pool({ module: new URL('../test/fixtures/handlers.js', import.meta.url), size: 8, maxRequests: 1_000_000 });
 const noPool = iso.pool({ module: new URL('../test/fixtures/handlers.js', import.meta.url), size: 0 });
+const cellPool = iso.cells({ module: new URL('../test/fixtures/handlers.js', import.meta.url), shards: 2, maxRequests: 1_000_000 });
 await warmPool.warm();
+await cellPool.warm();
 
 const app = createApp({
   env: 'production',
@@ -81,24 +83,33 @@ const app = createApp({
 app.get('/plain', {}, (ctx) => notes.filter((n) => n.owner === String(ctx.user.id)));
 app.get('/iso', { isolate: { pool: warmPool, handler: 'listNotes', ops: ['notes.list'] } });
 app.get('/iso-nopool', { isolate: { pool: noPool, handler: 'listNotes', ops: ['notes.list'] } });
+app.get('/cell', { isolate: { pool: cellPool, handler: 'listNotes', ops: ['notes.list'] } });
 const server = await app.listen(0);
 const port = server.address().port;
 
 // 워밍업
 await sequential(port, '/plain', 300, () => 1);
 await sequential(port, '/iso', 300, (i) => i % 5);
+await sequential(port, '/cell', 300, (i) => i % 5);
 
 const rows = [];
 rows.push(summarize('plain (기준선)', await sequential(port, '/plain', N, (i) => i % 5)));
 rows.push(summarize('isolated, 배정된 샌드박스', await sequential(port, '/iso', N, (i) => i % 5)));
+rows.push(summarize('cell, 배정된 셀', await sequential(port, '/cell', N, (i) => i % 5)));
+const settle = () => new Promise((r) => setTimeout(r, 3000)); // 백그라운드 풀 재충전이 끝날 때까지
 let u = 1000;
+rows.push(summarize('cell, 새 사용자', await sequential(port, '/cell', 100, () => u++)));
+await settle();
 rows.push(summarize('isolated, 새 사용자 (데운 풀)', await sequential(port, '/iso', 100, () => u++)));
+await settle();
 rows.push(summarize('isolated, 새 사용자 (풀 없음)', await sequential(port, '/iso-nopool', 30, () => u++)));
 console.table(rows.map((r) => ({ 경로: r.name, n: r.n, 'p50 ms': r.p50, 'p99 ms': r.p99, 'mean ms': r.mean })));
 
+await settle();
 const tPlain = await throughput(port, '/plain', N * 2, 32, (i) => i % 5);
 const tIso = await throughput(port, '/iso', N * 2, 32, (i) => i % 5);
-console.log(`처리량 (동시 32, 사용자 5명): plain ${tPlain} req/s, isolated ${tIso} req/s`);
+const tCell = await throughput(port, '/cell', N * 2, 32, (i) => i % 5);
+console.log(`처리량 (동시 32, 사용자 5명): plain ${tPlain} req/s, process ${tIso} req/s, cell ${tCell} req/s`);
 
 server.close();
 agent.destroy();

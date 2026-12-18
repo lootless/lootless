@@ -1,0 +1,227 @@
+// 셀 등급 격리: 샤드 프로세스 N개 × 사용자별 셀(워커 isolate).
+//
+//   프로세스 등급(pool.js): 사용자당 OS 프로세스. 가장 강하지만 사용자당 약 38MB.
+//   셀 등급(이 파일):       사용자당 V8 isolate. 약 9MB, 생성 약 3ms, 왕복 약 0.05ms.
+//
+// 셀 탈출(V8 버그 등)이 일어나면 피해는 그 샤드 프로세스로 한정된다: 그 샤드에 지금 배정된 사용자들,
+// 그리고 그들의 수명 짧은 capability뿐. 샤드 수를 늘리면 피해 범위가 줄고, 샤드당 사용자 1명이면
+// 프로세스 등급과 같은 경계가 된다.
+import { fork } from 'node:child_process';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import path from 'node:path';
+import { HttpError } from '../errors.js';
+import { positiveInt } from '../ratelimit.js';
+import { minimalEnv, sanitizeLogText, assertNoSecretsReadable } from './util.js';
+
+const SHARD_RUNTIME = fileURLToPath(new URL('./shard-runtime.js', import.meta.url));
+const ISOLATION_DIR = fileURLToPath(new URL('.', import.meta.url));
+const SRC_DIR = fileURLToPath(new URL('..', import.meta.url));
+const KEYS = new Set([
+  'module', 'allowRead', 'shards', 'cellMemoryMb', 'externalMemoryMb', 'maxCellsPerShard', 'shardMemoryMb',
+  'idleMs', 'maxRequests', 'timeoutMs', 'maxMessageBytes', 'logBytes', 'log', 'wasm', 'watchdogMs', 'warmCells',
+]);
+
+/** djb2: 세션 → 샤드 배정 (사용자는 세션 값을 고를 수 없다: 세션 = 인증된 사용자 id) */
+function hash(s) {
+  let h = 5381;
+  for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) >>> 0;
+  return h;
+}
+
+export class CellPool {
+  #o;
+  #issue;
+  #broker;
+  #onEvent;
+  #shards;
+  #seq = 0;
+  #closed = false;
+
+  constructor(options, { issue, broker, onEvent }) {
+    for (const k of Object.keys(options)) if (!KEYS.has(k)) throw new Error(`[lootless] unknown cell pool option "${k}"`);
+    const modulePath = options.module instanceof URL ? fileURLToPath(options.module) : path.resolve(String(options.module));
+    const allowRead = [...new Set([SRC_DIR, path.dirname(modulePath), ...(options.allowRead ?? []).map((p) => path.resolve(p))])];
+    assertNoSecretsReadable(allowRead.filter((d) => d !== SRC_DIR));
+    if (options.wasm !== undefined && typeof options.wasm !== 'boolean') throw new TypeError('[lootless] cells.wasm must be a boolean');
+    if (options.log !== undefined && typeof options.log !== 'function') throw new TypeError('[lootless] cells.log must be a function');
+    this.#o = {
+      modulePath,
+      allowRead,
+      shards: positiveInt('cells.shards', options.shards ?? 2),
+      cellMemoryMb: positiveInt('cells.cellMemoryMb', options.cellMemoryMb ?? 32),
+      externalMemoryMb: positiveInt('cells.externalMemoryMb', options.externalMemoryMb ?? 64),
+      maxCellsPerShard: positiveInt('cells.maxCellsPerShard', options.maxCellsPerShard ?? 1_000),
+      shardMemoryMb: positiveInt('cells.shardMemoryMb', options.shardMemoryMb ?? 256),
+      idleMs: positiveInt('cells.idleMs', options.idleMs ?? 300_000),
+      maxRequests: positiveInt('cells.maxRequests', options.maxRequests ?? 10_000),
+      timeoutMs: positiveInt('cells.timeoutMs', options.timeoutMs ?? 5_000),
+      maxMessageBytes: positiveInt('cells.maxMessageBytes', options.maxMessageBytes ?? 256 * 1024),
+      logBytes: positiveInt('cells.logBytes', options.logBytes ?? 16 * 1024),
+      watchdogMs: positiveInt('cells.watchdogMs', options.watchdogMs ?? 100),
+      warmCells: options.warmCells ?? 2,
+      wasm: options.wasm === true,
+      log: options.log ?? ((line) => process.stderr.write(`${line}\n`)),
+    };
+    if (!Number.isSafeInteger(this.#o.warmCells) || this.#o.warmCells < 0) throw new TypeError('[lootless] cells.warmCells must be a non-negative integer');
+    this.#issue = issue;
+    this.#broker = broker;
+    this.#onEvent = onEvent;
+    this.#shards = Array.from({ length: this.#o.shards }, (_, i) => this.#spawn(i));
+  }
+
+  async warm() {
+    await Promise.all(this.#shards.map((s) => s.ready));
+  }
+
+  get stats() {
+    return { shards: this.#shards.length, cells: this.#shards.reduce((n, s) => n + s.sessions.size, 0) };
+  }
+
+  #spawn(index) {
+    const o = this.#o;
+    const child = fork(SHARD_RUNTIME, [pathToFileURL(o.modulePath).href, JSON.stringify({
+      cellMemoryMb: o.cellMemoryMb, externalMemoryMb: o.externalMemoryMb, maxCells: o.maxCellsPerShard,
+      idleMs: o.idleMs, maxRequests: o.maxRequests, logBytes: o.logBytes, watchdogMs: o.watchdogMs, wasm: o.wasm, warmCells: o.warmCells,
+    })], {
+      env: minimalEnv(),
+      execArgv: [
+        '--permission',
+        '--allow-worker',
+        ...o.allowRead.map((p) => `--allow-fs-read=${p}`),
+        `--allow-fs-read=${ISOLATION_DIR}`,
+        `--max-old-space-size=${o.shardMemoryMb}`,
+        '--disable-warning=SecurityWarning',
+        '--disable-warning=ExperimentalWarning', // node:wasi 봉인 시 경고(PID 포함) 방지
+      ],
+      serialization: 'json',
+      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+    });
+    const shard = { index, child, sessions: new Set(), pending: new Map(), dead: false, logWindow: 0, logLeft: 0, logNotice: false };
+    for (const s of [child.stdout, child.stderr]) {
+      s.on('data', (c) => {
+        if (!this.#allowLog(shard, c.length)) return;
+        for (const line of sanitizeLogText(c.toString('utf8', 0, 4096)).split('\n')) if (line) o.log(`[shard#${index}] ${line}`);
+      });
+    }
+    shard.ready = new Promise((resolve, reject) => {
+      const onMsg = (m) => {
+        if (m?.t === 'ready') {
+          child.off('message', onMsg);
+          resolve();
+        }
+      };
+      child.on('message', onMsg);
+      child.once('exit', (code) => reject(new Error(`shard exited during startup (code ${code})`)));
+    });
+    shard.ready.catch(() => {});
+    child.on('message', (m) => this.#onMessage(shard, m));
+    child.on('exit', () => this.#onExit(shard));
+    child.on('error', () => child.kill('SIGKILL'));
+    return shard;
+  }
+
+  /** 샤드 단위 로그 한도 (분당 logBytes × 8). 셀별 한도를 우회하는 경로가 생겨도 호스트 로그를 지킨다. */
+  #allowLog(shard, bytes) {
+    const now = Date.now();
+    if (now - shard.logWindow >= 60_000) {
+      shard.logWindow = now;
+      shard.logLeft = this.#o.logBytes * 8;
+      shard.logNotice = false;
+    }
+    if (shard.logLeft <= 0) {
+      if (!shard.logNotice) {
+        shard.logNotice = true;
+        this.#o.log(`[shard#${shard.index}] (log rate limit reached; dropping output for up to 60s)`);
+      }
+      return false;
+    }
+    shard.logLeft -= bytes;
+    return true;
+  }
+
+  #shardFor(session) {
+    const i = hash(session) % this.#shards.length;
+    if (this.#shards[i].dead) this.#shards[i] = this.#spawn(i);
+    return this.#shards[i];
+  }
+
+  async run({ user, session, handler, ops, request }) {
+    if (this.#closed) throw new HttpError(503, 'Service unavailable');
+    const shard = this.#shardFor(session);
+    await shard.ready;
+    const cap = this.#issue({ sub: user.id, sid: session, ops, aud: 'data-broker' });
+    const id = ++this.#seq;
+    shard.sessions.add(session);
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        // 무한 루프: 그 셀만 종료 (worker.terminate는 실행 중인 JS도 중단시킨다)
+        shard.pending.delete(id);
+        this.#onEvent({ type: 'cell_timeout', session });
+        this.#send(shard, { t: 'kill', session, reason: 'timeout' });
+        reject(new HttpError(503, 'Service unavailable'));
+      }, this.#o.timeoutMs);
+      shard.pending.set(id, { resolve, reject, timer });
+      if (!this.#send(shard, { t: 'req', id, session, cap, payload: { handler, user: { id: user.id }, ...request } })) {
+        clearTimeout(timer);
+        shard.pending.delete(id);
+        reject(new HttpError(503, 'Service unavailable'));
+      }
+    });
+  }
+
+  #send(shard, msg) {
+    if (shard.dead || !shard.child.connected) return false;
+    try {
+      shard.child.send(msg);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async #onMessage(shard, m) {
+    if (!m || typeof m !== 'object') return;
+    if (m.t === 'res') {
+      const p = shard.pending.get(m.id);
+      if (!p) return;
+      shard.pending.delete(m.id);
+      clearTimeout(p.timer);
+      if (m.ok === true) p.resolve(m.value ?? null);
+      else p.reject(new HttpError(m.status ?? 500, m.status && m.status < 500 ? 'Request failed' : undefined));
+    } else if (m.t === 'call') {
+      // 샤드도 완전히 믿지 않는다: 주장한 세션이 실제로 이 샤드에 배정된 세션이어야 하고, cap.sid와 같아야 한다.
+      let reply;
+      try {
+        if (typeof m.session !== 'string' || !shard.sessions.has(m.session)) throw Object.assign(new Error('session'), { status: 403, reason: 'session_not_on_shard' });
+        if (JSON.stringify(m.args ?? null).length > this.#o.maxMessageBytes) throw Object.assign(new Error('too large'), { status: 413 });
+        const value = await this.#broker.call(m.cap, m.op, m.args, { expectSid: m.session });
+        reply = { t: 'ret', id: m.id, session: m.session, ok: true, value: value === undefined ? null : value };
+      } catch (e) {
+        const status = Number.isInteger(e?.status) ? e.status : 500;
+        reply = { t: 'ret', id: m.id, session: m.session, ok: false, status, error: status < 500 ? e.reason ?? 'denied' : 'internal error' };
+      }
+      this.#send(shard, reply);
+    } else if (m.t === 'cell-exit') {
+      shard.sessions.delete(m.session);
+      if (m.reason === 'external_memory') this.#onEvent({ type: 'cell_memory_exceeded', session: m.session });
+    } else if (m.t === 'log' && typeof m.line === 'string') {
+      // 샤드가 이미 정화·제한했지만, 샤드가 장악된 경우를 대비해 한 번 더 (정화 + 샤드 단위 분당 한도)
+      if (this.#allowLog(shard, m.line.length)) this.#o.log(sanitizeLogText(m.line.slice(0, 2000)));
+    }
+  }
+
+  #onExit(shard) {
+    shard.dead = true;
+    for (const p of shard.pending.values()) {
+      clearTimeout(p.timer);
+      p.reject(new HttpError(503, 'Service unavailable'));
+    }
+    shard.pending.clear();
+    shard.sessions.clear();
+  }
+
+  async close() {
+    this.#closed = true;
+    await Promise.all(this.#shards.map((s) => (s.dead ? null : new Promise((r) => { s.child.once('exit', r); s.child.kill('SIGKILL'); }))));
+  }
+}

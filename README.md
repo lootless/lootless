@@ -105,18 +105,29 @@ const pool = iso.pool({ module: new URL('./handlers.js', import.meta.url) });
 app.get('/notes', { isolate: { pool, handler: 'listNotes', ops: ['notes.list'] } });
 ```
 
+격리 등급은 두 가지이고, 라우트마다 고를 수 있습니다.
+
+| | `iso.pool()` 프로세스 등급 | `iso.cells()` 셀 등급 |
+|---|---|---|
+| 단위 | 사용자당 OS 프로세스 | 샤드 프로세스 안의 사용자당 V8 isolate |
+| 사용자당 메모리 | 약 38MB | 약 10MB |
+| 탈출 시 피해 범위 | 그 사용자 | 같은 샤드에 지금 배정된 사용자들 |
+| 용도 | 결제·개인정보 | 일반 라우트 |
+
+셀은 프로세스 전역 API(V8 플래그, kill, 중첩 워커, sqlite 등)를 봉인합니다. 봉인은 차단 목록 방식이라, **API 표면 감사 테스트**가 셀에서 보이는 모든 API를 검토된 스냅샷과 비교합니다. 그래서 Node 업그레이드로 새 API가 생기면 테스트가 실패합니다.
+
 `test/isolation.test.js`에는 **일부러 RCE를 심은 엔드포인트**가 있습니다. 공격 코드는 다음을 시도하고, 모두 실패하는 것을 검증합니다.
 - `.env` 읽기, 웹셸 쓰기, 명령 실행
 - 토큰을 위조해 다른 사용자 데이터 요청
 - 백도어를 심어 다른 사용자 요청 가로채기
 
-> ⚠ 외부 네트워크 차단은 Node 24 권한 모델에 없어서 OS 계층(컨테이너 `--network none`, Linux netns)이 필요합니다.
+> ⚠ OS 계층이 필요한 것: 외부 네트워크 차단(Node 권한 모델에 없음), 프로세스 등급의 힙 바깥 메모리(Buffer) 제한.
 > 설계와 성능 측정은 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)를 참고하세요.
 
 ## 실행
 
 ```bash
-npm test          # 52개 테스트 (보안 회귀 + 격리 공격 시나리오)
+npm test          # 78개 테스트 (보안 회귀 + 두 격리 등급 공격 시나리오 + API 표면 감사)
 npm run bench     # 격리 계층 성능 측정
 npm run example   # 방명록 예제 → http://localhost:3000
 ```

@@ -7,6 +7,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import path from 'node:path';
 import { HttpError } from '../errors.js';
 import { positiveInt } from '../ratelimit.js';
+import { assertNoSecretsReadable } from './util.js';
 
 const RUNTIME = fileURLToPath(new URL('./runtime.js', import.meta.url));
 const SRC_DIR = fileURLToPath(new URL('..', import.meta.url));
@@ -36,6 +37,8 @@ export class SandboxPool {
   constructor(options, { issue, broker, onEvent }) {
     for (const k of Object.keys(options)) if (!POOL_KEYS.has(k)) throw new Error(`[lootless] unknown sandbox pool option "${k}"`);
     const modulePath = options.module instanceof URL ? fileURLToPath(options.module) : path.resolve(String(options.module));
+    const extraRead = (options.allowRead ?? []).map((p) => path.resolve(p));
+    assertNoSecretsReadable([path.dirname(modulePath), ...extraRead]);
     this.#opts = {
       modulePath,
       allowRead: [...new Set([SRC_DIR, path.dirname(modulePath), ...(options.allowRead ?? []).map((p) => path.resolve(p))])],

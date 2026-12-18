@@ -1,6 +1,7 @@
 import { CapabilityIssuer, CapabilityVerifier } from './capability.js';
 import { Broker } from './broker.js';
 import { SandboxPool } from './pool.js';
+import { CellPool } from './cells.js';
 
 /**
  * 격리 계층 생성.
@@ -20,8 +21,15 @@ export function createIsolation({ capability = {}, onEvent = () => {} } = {}) {
   return {
     broker,
     issuer,
+    /** 프로세스 등급: 사용자당 OS 프로세스. 결제·개인정보 등 높은 보증이 필요한 라우트용. */
     pool(options) {
       const p = new SandboxPool(options, { issue: (c) => issuer.issue(c), broker, onEvent });
+      pools.add(p);
+      return p;
+    },
+    /** 셀 등급: 샤드 프로세스 안의 사용자별 V8 isolate. 약 4배 가볍고 빠르지만 경계가 한 단계 약하다. */
+    cells(options) {
+      const p = new CellPool(options, { issue: (c) => issuer.issue(c), broker, onEvent });
       pools.add(p);
       return p;
     },
@@ -32,5 +40,6 @@ export function createIsolation({ capability = {}, onEvent = () => {} } = {}) {
 }
 
 export { SandboxPool } from './pool.js';
+export { CellPool } from './cells.js';
 export { Broker, BrokerError } from './broker.js';
 export { CapabilityIssuer, CapabilityVerifier, CapabilityError } from './capability.js';
