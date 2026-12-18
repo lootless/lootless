@@ -5,6 +5,7 @@ import { toSchema, validate } from '../validate.js';
 import { CapabilityError } from './capability.js';
 
 const OP_NAME = /^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*){0,3}$/;
+const DEFINE_KEYS = new Set(['access', 'owner', 'shared', 'args']);
 
 export class BrokerError extends Error {
   constructor(reason, status = 403) {
@@ -27,19 +28,46 @@ export class Broker {
   }
 
   /**
-   * broker.define('notes.list', {}, (cap) => db.notes.filter((n) => n.owner === cap.sub))
+   * broker.define('notes.list', { access: 'read', owner: (row) => row.ownerId },
+   *   (cap) => db.notes.where({ ownerId: cap.sub }))
+   *
    * fn receives (cap, args). cap.sub is the user of this call.
+   * Every op must declare:
+   *   access: 'read' | 'write'  GET routes may only be granted read ops (a payload running in a read route
+   *                             has no write channel to smuggle data out through).
+   *   owner(row) or shared:true Moving authorization from handlers into the broker does not make it disappear;
+   *                             a buggy broker query is still an IDOR. With `owner`, the broker checks every
+   *                             returned row and refuses to return rows that belong to someone else.
+   *                             `shared: true` states explicitly that the op returns data visible to everyone.
    */
   define(name, options, fn) {
     if (!OP_NAME.test(name)) throw new Error(`[lootless] invalid broker op name: ${name}`);
     if (this.#ops.has(name)) throw new Error(`[lootless] broker op already defined: ${name}`);
     if (typeof fn !== 'function') throw new TypeError('[lootless] broker op handler must be a function');
-    this.#ops.set(name, { args: toSchema(options.args ?? {}), fn });
+    if (!options || typeof options !== 'object') throw new TypeError(`[lootless] broker op ${name}: options are required`);
+    for (const k of Object.keys(options)) {
+      if (!DEFINE_KEYS.has(k)) throw new Error(`[lootless] broker op ${name}: unknown option "${k}"`);
+    }
+    if (options.access !== 'read' && options.access !== 'write') {
+      throw new TypeError(`[lootless] broker op ${name}: access must be 'read' or 'write'`);
+    }
+    const hasOwner = typeof options.owner === 'function';
+    if (options.owner !== undefined && !hasOwner) throw new TypeError(`[lootless] broker op ${name}: owner must be a function (row) => ownerId`);
+    if (options.shared !== undefined && options.shared !== true) throw new TypeError(`[lootless] broker op ${name}: shared can only be true`);
+    if (hasOwner === (options.shared === true)) {
+      throw new Error(`[lootless] broker op ${name}: declare exactly one of owner: (row) => ownerId, or shared: true`);
+    }
+    this.#ops.set(name, { args: toSchema(options.args ?? {}), fn, access: options.access, owner: options.owner ?? null });
     return this;
   }
 
   has(name) {
     return this.#ops.has(name);
+  }
+
+  /** 'read' | 'write' | undefined (unknown op) */
+  accessOf(name) {
+    return this.#ops.get(name)?.access;
   }
 
   /**
@@ -57,7 +85,27 @@ export class Broker {
     }
     if (expectSid !== undefined && cap.sid !== expectSid) throw this.#deny('session_mismatch', { op, sub: cap.sub });
     const args = validate(def.args, rawArgs ?? {});
-    return def.fn(cap, args);
+    const result = await def.fn(cap, args);
+    if (def.owner) this.#checkOwnership(op, def.owner, cap, result);
+    return result;
+  }
+
+  /** Safety net for IDOR bugs in broker functions: every returned row must belong to cap.sub. */
+  #checkOwnership(op, owner, cap, result) {
+    if (result === null || result === undefined || typeof result !== 'object') return;
+    const rows = Array.isArray(result) ? result : [result];
+    for (const row of rows) {
+      let id;
+      try {
+        id = owner(row);
+      } catch {
+        id = undefined;
+      }
+      if (id === undefined || id === null || String(id) !== cap.sub) {
+        this.#onEvent({ type: 'broker_cross_user_result', op, sub: cap.sub });
+        throw new BrokerError('cross_user_result', 500);
+      }
+    }
   }
 
   #deny(reason, detail) {

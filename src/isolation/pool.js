@@ -12,7 +12,7 @@ import { remoteLauncher } from './remote.js';
 
 const RUNTIME = fileURLToPath(new URL('./runtime.js', import.meta.url));
 const SRC_DIR = fileURLToPath(new URL('..', import.meta.url));
-const POOL_KEYS = new Set(['module', 'allowRead', 'size', 'maxRequests', 'idleMs', 'timeoutMs', 'maxMessageBytes', 'env', 'memoryLimitMb', 'logBytes', 'log', 'remote']);
+const POOL_KEYS = new Set(['module', 'allowRead', 'size', 'maxRequests', 'idleMs', 'timeoutMs', 'maxMessageBytes', 'env', 'memoryLimitMb', 'logBytes', 'log', 'remote', 'unsafeLocal']);
 let sandboxSeq = 0;
 
 /** Only the minimal variables node.exe needs to start on Windows. Nothing that could be a secret. */
@@ -36,7 +36,7 @@ export class SandboxPool {
   #sweeper;
   #launch;
 
-  constructor(options, { issue, broker, onEvent }) {
+  constructor(options, { issue, broker, onEvent, production = false }) {
     for (const k of Object.keys(options)) if (!POOL_KEYS.has(k)) throw new Error(`[lootless] unknown sandbox pool option "${k}"`);
     const modulePath = options.module instanceof URL ? fileURLToPath(options.module) : path.resolve(String(options.module));
     const extraRead = (options.allowRead ?? []).map((p) => path.resolve(p));
@@ -59,6 +59,7 @@ export class SandboxPool {
     // remote: socket path of the remote sandbox host (runs in a container with no network; src/isolation/remote.js)
     if (options.remote !== undefined && typeof options.remote !== 'string') throw new TypeError('[lootless] pool.remote must be a socket path');
     this.#launch = options.remote ? remoteLauncher(options.remote) : null;
+    if (production && !options.remote && options.unsafeLocal !== true) throw new Error('[lootless] local isolation is not a security boundary in production: the Node permission model does not stop malicious code. Run sandboxes on a remote sandbox host (remote: socketPath, see docs/ARCHITECTURE.md §3.7), or pass unsafeLocal: true to accept the risk');
     if (typeof this.#opts.log !== 'function') throw new TypeError('[lootless] pool.log must be a function');
     if (!Number.isSafeInteger(this.#opts.size) || this.#opts.size < 0) throw new TypeError('[lootless] pool.size must be a non-negative integer');
     this.#issue = issue;
@@ -67,6 +68,17 @@ export class SandboxPool {
     this.#refill();
     this.#sweeper = setInterval(() => this.#sweepIdle(), Math.min(this.#opts.idleMs, 30_000));
     this.#sweeper.unref();
+  }
+
+  /** Broker op access ('read' | 'write' | undefined), used to validate routes at definition time */
+  accessOf(op) {
+    return this.#broker.accessOf(op);
+  }
+
+  /** Dispose of the sandbox assigned to a session (fresh sandboxes, transformers) */
+  release(session) {
+    const sb = this.#bySession.get(session);
+    if (sb) this.#retire(sb);
   }
 
   /** Wait until all pre-warmed sandboxes are ready (for benchmarks/tests) */

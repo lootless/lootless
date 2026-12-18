@@ -19,7 +19,7 @@ const APP_OPTIONS = new Set([
 ]);
 const LIMIT_KEYS = new Set(['body', 'params']);
 const ROUTE_OPTIONS = new Set(['public', 'allow', 'body', 'query', 'params', 'csrf', 'rateLimit', 'bodyLimit', 'isolate']);
-const ISOLATE_KEYS = new Set(['pool', 'handler', 'ops', 'session']);
+const ISOLATE_KEYS = new Set(['pool', 'handler', 'ops', 'session', 'fresh']);
 const DEFAULT_PARAM = /^[A-Za-z0-9._~-]{1,200}$/;
 const DEV_HOST = /^(localhost|127\.0\.0\.1|\[::1\])(:\d{1,5})?$/;
 
@@ -259,18 +259,33 @@ export class App {
     if (!Array.isArray(iso.ops) || iso.ops.some((o) => typeof o !== 'string')) throw new TypeError(`[lootless] isolate.ops must list broker ops (${where})`);
     if (options.public) throw new Error(`[lootless] isolated routes need an authenticated user (${where})`);
     if (iso.session !== undefined && typeof iso.session !== 'function') throw new TypeError(`[lootless] isolate.session must be a function (${where})`);
+    if (iso.fresh !== undefined && typeof iso.fresh !== 'boolean') throw new TypeError(`[lootless] isolate.fresh must be a boolean (${where})`);
+    if (iso.fresh && iso.session) throw new Error(`[lootless] isolate.fresh and isolate.session cannot be combined (${where})`);
+    // Every granted op must exist (catches typos) and GET/HEAD routes may only hold read ops: code running in a
+    // read route (including a stored second-order payload) then has no write channel to move data through.
+    for (const op of iso.ops) {
+      const access = typeof iso.pool.accessOf === 'function' ? iso.pool.accessOf(op) : undefined;
+      if (access === undefined) throw new Error(`[lootless] ${where}: unknown broker op "${op}" (define broker ops before routes)`);
+      if (SAFE_METHODS.has(method) && access !== 'read') throw new Error(`[lootless] ${where}: ${method} routes may only be granted read ops ("${op}" is ${access})`);
+    }
     const ops = Object.freeze([...iso.ops]);
     return async (ctx) => {
       if (ctx.user?.id === undefined || ctx.user?.id === null) throw new Error('[lootless] authenticate() must return a user with an id for isolated routes');
-      // Default isolation unit: user. Sessions of one user may share a sandbox without leaving the scope of "their own data".
-      const session = String(iso.session ? iso.session(ctx) : ctx.user.id);
-      const value = await iso.pool.run({
-        user: ctx.user,
-        session,
-        handler: iso.handler,
-        ops,
-        request: { method: ctx.method, params: ctx.params, query: ctx.query, body: ctx.body },
-      });
+      // Default isolation unit: user. fresh: a disposable sandbox per request, so a payload that runs while
+      // processing data written by another user (second-order) cannot persist into this user's later requests.
+      const session = iso.fresh ? `fresh:${randomUUID()}` : String(iso.session ? iso.session(ctx) : ctx.user.id);
+      let value;
+      try {
+        value = await iso.pool.run({
+          user: ctx.user,
+          session,
+          handler: iso.handler,
+          ops,
+          request: { method: ctx.method, params: ctx.params, query: ctx.query, body: ctx.body },
+        });
+      } finally {
+        if (iso.fresh) iso.pool.release(session);
+      }
       // Sandbox output is untrusted "data". A compromised sandbox may return HTML, so
       // never render it as HTML; always emit it as JSON (safe serialization) only.
       ctx.json(value);

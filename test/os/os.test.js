@@ -11,6 +11,7 @@ if (!existsSync(SOCK)) throw new Error(`sandbox host socket not found: ${SOCK}`)
 defineAttackSuite({
   tier: 'process, remote + OS isolation',
   makePool: (iso, logs) => iso.pool({ module: HANDLERS, size: 2, timeoutMs: 3_000, log: (l) => logs.push(l), remote: SOCK }),
+  makeTransformer: (iso, logs) => iso.transformer({ tier: 'process', module: HANDLERS, size: 2, timeoutMs: 3_000, log: (l) => logs.push(l), remote: SOCK }),
   offHeapBombContained: true,
   networkContained: true,
 });
@@ -18,6 +19,7 @@ defineAttackSuite({
 defineAttackSuite({
   tier: 'cell, remote + OS isolation',
   makePool: (iso, logs) => iso.cells({ module: HANDLERS, shards: 1, timeoutMs: 3_000, log: (l) => logs.push(l), remote: SOCK }),
+  makeTransformer: (iso, logs) => iso.transformer({ module: HANDLERS, shards: 1, timeoutMs: 3_000, log: (l) => logs.push(l), remote: SOCK }),
   offHeapBombContained: true,
   networkContained: true,
 });

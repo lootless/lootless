@@ -19,7 +19,7 @@ const ISOLATION_DIR = fileURLToPath(new URL('.', import.meta.url));
 const SRC_DIR = fileURLToPath(new URL('..', import.meta.url));
 const KEYS = new Set([
   'module', 'allowRead', 'shards', 'cellMemoryMb', 'externalMemoryMb', 'maxCellsPerShard', 'shardMemoryMb',
-  'idleMs', 'maxRequests', 'timeoutMs', 'maxMessageBytes', 'logBytes', 'log', 'wasm', 'watchdogMs', 'warmCells', 'remote',
+  'idleMs', 'maxRequests', 'timeoutMs', 'maxMessageBytes', 'logBytes', 'log', 'wasm', 'watchdogMs', 'warmCells', 'remote', 'unsafeLocal',
 ]);
 
 /** djb2: session -> shard assignment (users cannot choose the session value: session = authenticated user id) */
@@ -39,7 +39,7 @@ export class CellPool {
   #closed = false;
   #launch;
 
-  constructor(options, { issue, broker, onEvent }) {
+  constructor(options, { issue, broker, onEvent, production = false }) {
     for (const k of Object.keys(options)) if (!KEYS.has(k)) throw new Error(`[lootless] unknown cell pool option "${k}"`);
     const modulePath = options.module instanceof URL ? fileURLToPath(options.module) : path.resolve(String(options.module));
     const allowRead = [...new Set([SRC_DIR, path.dirname(modulePath), ...(options.allowRead ?? []).map((p) => path.resolve(p))])];
@@ -67,10 +67,24 @@ export class CellPool {
     if (!Number.isSafeInteger(this.#o.warmCells) || this.#o.warmCells < 0) throw new TypeError('[lootless] cells.warmCells must be a non-negative integer');
     if (options.remote !== undefined && typeof options.remote !== 'string') throw new TypeError('[lootless] cells.remote must be a socket path');
     this.#launch = options.remote ? remoteLauncher(options.remote) : null;
+    if (production && !options.remote && options.unsafeLocal !== true) throw new Error('[lootless] local isolation is not a security boundary in production: the Node permission model does not stop malicious code. Run sandboxes on a remote sandbox host (remote: socketPath, see docs/ARCHITECTURE.md §3.7), or pass unsafeLocal: true to accept the risk');
     this.#issue = issue;
     this.#broker = broker;
     this.#onEvent = onEvent;
     this.#shards = Array.from({ length: this.#o.shards }, (_, i) => this.#spawn(i));
+  }
+
+  /** Broker op access ('read' | 'write' | undefined), used to validate routes at definition time */
+  accessOf(op) {
+    return this.#broker.accessOf(op);
+  }
+
+  /** Dispose of the cell assigned to a session (fresh sandboxes, transformers) */
+  release(session) {
+    const shard = this.#shards[hash(session) % this.#shards.length];
+    if (!shard || shard.dead) return;
+    shard.sessions.delete(session);
+    this.#send(shard, { t: 'kill', session, reason: 'released' });
   }
 
   async warm() {

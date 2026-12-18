@@ -19,7 +19,7 @@ Please include:
 
 Lootless makes specific claims. Breaking any of them is in scope:
 
-1. **Isolation:** code running inside a sandbox (process or cell) obtains data, capabilities, or secrets that belong to *another* user, or affects another user's sandbox.
+1. **Isolation:** code running inside a sandbox (process or cell) obtains data, capabilities, or secrets beyond the capability of the request it is processing, or affects another user's sandbox. This includes payloads that persist in a `fresh` sandbox or a transformer, or that escape a transformer's lack of capability.
 2. **Capability forgery:** a sandbox makes the broker act outside the scope of its signed capability (other user, other op, expired token, replay beyond limits).
 3. **Escape:** code in a cell reaches process-wide APIs that `src/isolation/seal.js` is meant to block, or code in any sandbox reads files, spawns processes, or reads environment secrets.
 4. **Secure defaults:** a framework default allows XSS, CSRF, injection, path traversal, open redirect, host header attacks, or fails open on bad configuration.
@@ -27,6 +27,8 @@ Lootless makes specific claims. Breaking any of them is in scope:
 ### Known limitations (not vulnerabilities, documented in `docs/ARCHITECTURE.md`)
 - Outbound network access from sandboxes, and off-heap memory limits for the process tier, require the OS layer (see `docs/ARCHITECTURE.md` §3.3, §3.6). Bypasses of the documented OS-layer recipe **are** in scope.
 - The cell tier shares a process per shard; V8 engine bugs and Spectre-class side channels are a documented residual risk of that tier.
+- A second-order payload in a route that is neither `fresh` nor a transformer can reuse the victim's later capabilities (documented in `docs/ARCHITECTURE.md` §3.8 and demonstrated by a control test).
+- The Node permission model is not a security boundary; local isolation is a defense-in-depth layer. The supported production boundary is the remote sandbox host container.
 
 ## Response
 

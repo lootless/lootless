@@ -12,6 +12,7 @@ import { defineAttackSuite, HANDLERS } from './attack-suite.js';
 defineAttackSuite({
   tier: 'cell',
   makePool: (iso, logs) => iso.cells({ module: HANDLERS, shards: 1, timeoutMs: 3_000, log: (l) => logs.push(l) }),
+  makeTransformer: (iso, logs) => iso.transformer({ module: HANDLERS, shards: 1, timeoutMs: 3_000, log: (l) => logs.push(l) }),
   offHeapBombContained: true,
 });
 
@@ -22,7 +23,7 @@ describe('[cell] cell → host escape paths', () => {
     cells.run({ user: { id: user }, session: String(user), handler: 'rce', ops: [], request: { body: { code } } });
 
   before(async () => {
-    iso = createIsolation();
+    iso = createIsolation({ env: 'test' });
     cells = iso.cells({ module: HANDLERS, shards: 1, log: () => {} });
     await cells.warm();
   });
@@ -87,7 +88,7 @@ describe('[cell] cell → host escape paths', () => {
   });
 
   test('wasm option: WebAssembly is available only when explicitly allowed', async () => {
-    const iso2 = createIsolation();
+    const iso2 = createIsolation({ env: 'test' });
     const withWasm = iso2.cells({ module: HANDLERS, shards: 1, wasm: true, log: () => {} });
     try {
       assert.equal(await withWasm.run({ user: { id: 1 }, session: '1', handler: 'rce', ops: [], request: { body: { code: 'return typeof WebAssembly' } } }), 'object');
@@ -142,7 +143,7 @@ describe('startup safety check: configurations where the sandbox can read secret
     test(`both tiers refuse to start if the handler directory contains ${name}`, () => {
       const p = path.join(dir, file);
       writeFileSync(p, 'secret');
-      const iso = createIsolation();
+      const iso = createIsolation({ env: 'test' });
       try {
         assert.throws(() => iso.pool({ module: path.join(dir, 'handlers.js'), size: 0 }), /secret-looking files/);
         assert.throws(() => iso.cells({ module: path.join(dir, 'handlers.js'), shards: 1 }), /secret-looking files/);
@@ -154,7 +155,7 @@ describe('startup safety check: configurations where the sandbox can read secret
 
   test('.env.example is allowed', async () => {
     writeFileSync(path.join(dir, '.env.example'), 'KEY=');
-    const iso = createIsolation();
+    const iso = createIsolation({ env: 'test' });
     const p = iso.pool({ module: path.join(dir, 'handlers.js'), size: 0 });
     assert.ok(p);
     await iso.close();

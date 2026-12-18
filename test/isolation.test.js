@@ -7,6 +7,7 @@ import { defineAttackSuite, HANDLERS } from './attack-suite.js';
 defineAttackSuite({
   tier: 'process',
   makePool: (iso, logs) => iso.pool({ module: HANDLERS, size: 2, timeoutMs: 3_000, log: (l) => logs.push(l) }),
+  makeTransformer: (iso, logs) => iso.transformer({ tier: 'process', module: HANDLERS, size: 2, timeoutMs: 3_000, log: (l) => logs.push(l) }),
   offHeapBombContained: false,
 });
 

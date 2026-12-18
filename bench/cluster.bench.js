@@ -53,8 +53,8 @@ if (cluster.isPrimary) {
 } else {
   serveCluster(async () => {
     const notes = Array.from({ length: 20 }, (_, i) => ({ id: i, owner: String(i % 5), text: `note ${i}` }));
-    const iso = createIsolation();
-    iso.broker.define('notes.list', {}, (cap) => notes.filter((n) => n.owner === cap.sub));
+    const iso = createIsolation({ env: 'test' });
+    iso.broker.define('notes.list', { access: 'read', owner: (n) => n.owner }, (cap) => notes.filter((n) => n.owner === cap.sub));
     const pool = iso.pool({ module: new URL('../test/fixtures/handlers.js', import.meta.url), size: 2, maxRequests: 1_000_000 });
     await pool.warm();
     const app = createApp({

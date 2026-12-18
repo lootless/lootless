@@ -4,7 +4,7 @@
 
 **A secure-by-default web framework and isolation layer for Node.js.** Zero dependencies (Node ≥ 24).
 
-The name: *loot* + *-less*. Instead of promising a wall that stops every attack, Lootless makes sure that a successful attack has nothing to take.
+The name: *loot* + *-less*. Instead of promising a wall that stops every attack, Lootless is designed so that code execution gained through a bug reaches as little as possible: no secrets, no network, and only the capability of the request it runs in. The goal and its limits are stated precisely below ([what isolation does not cover](#what-isolation-does-not-cover)).
 
 > The safe way should be the easiest way. The dangerous way should require typing the word `unsafe`.
 
@@ -88,7 +88,7 @@ html`${jsonScript('state', data)}
      <script nonce="${ctx.nonce}">const state = JSON.parse(document.getElementById('state').textContent)</script>`
 ```
 
-## Isolation (experimental): a breach yields only your own data
+## Isolation (experimental): limit what a breach can reach
 
 Handlers run in a **per-user sandbox** instead of the main process:
 - The environment is empty (no secrets), and only the allowed code directories are readable.
@@ -99,7 +99,8 @@ Handlers run in a **per-user sandbox** instead of the main process:
 import { createIsolation } from 'lootless/isolation';
 
 const iso = createIsolation();
-iso.broker.define('notes.list', {}, (cap) => db.notes.where({ owner: cap.sub }));  // scope comes from the signed token
+iso.broker.define('notes.list', { access: 'read', owner: (n) => n.ownerId },       // every returned row must belong to cap.sub
+  (cap) => db.notes.where({ ownerId: cap.sub }));                                   // scope comes from the signed token
 const pool = iso.pool({ module: new URL('./handlers.js', import.meta.url) });
 
 app.get('/notes', { isolate: { pool, handler: 'listNotes', ops: ['notes.list'] } });
@@ -121,6 +122,29 @@ Cells seal process-wide APIs (V8 flags, kill, nested workers, sqlite, and more).
 - forging a token to request another user's data
 - planting a backdoor to capture other users' requests
 - memory bombs, infinite loops, log injection
+- second-order: a payload stored in a comment by one user runs while another user renders the feed
+
+**The precise claim.** Code that runs in a sandbox (through a framework bug, a parser bug, or a dependency) can act only within the capability of the request being processed: the ops granted to that route, for the user that request belongs to, for a few seconds. It finds no secrets, no files beyond the handler code, and, with the OS layer, no network.
+
+Tools that keep that capability small:
+- **Broker ops declare `access` and `owner`.** GET routes can only be granted `read` ops (checked at startup). With `owner`, the broker refuses to return rows that belong to someone else, which catches IDOR bugs inside broker functions.
+- **`fresh: true`** gives a route a disposable sandbox per request, so a payload cannot persist into the user's later requests.
+- **`iso.transformer()`** interprets data written by *other* users (markdown, rich text, images) with no capability at all, in a fresh sandbox per call.
+
+```js
+app.get('/feed', { isolate: { pool, handler: 'renderFeed', ops: ['comments.list'], fresh: true } });
+
+const md = iso.transformer({ module: new URL('./render.js', import.meta.url) });
+const html = await md.run('renderMarkdown', comment.text);   // no capability, no persistence
+```
+
+### What isolation does not cover
+
+- **Second-order payloads.** A payload stored in shared data (a comment, a message, an uploaded file) runs in the *victim's* sandbox with the *victim's* capability when the victim's handler processes it. It cannot reach other users, but it can use whatever the route grants. A read route holds only read ops, and without a network there is no channel out. In a shared (non-fresh) sandbox, though, the payload can wait for the victim's later write requests and reuse them. The attack suite includes a control test that demonstrates exactly this. Use `fresh` or a transformer for any route that interprets other users' data.
+- **The Node permission model is not a security boundary.** Node's documentation says it does not protect against malicious code. In Lootless it is one layer. The boundary is the container: a remote sandbox host with no network, no secrets, and a read-only filesystem. In production, local (non-remote) isolation refuses to start unless you pass `unsafeLocal: true`.
+- **Cells share a process.** The cell tier's sealing is a deny list, and the API surface audit catches new APIs, not V8 memory-safety bugs. A V8 escape reaches every user currently assigned to that shard (and their short-lived capabilities). Use the process tier for high-assurance routes.
+- **The main process is not isolated.** The router, parsers, authentication, and brokers run with full privileges; only handler code is isolated. Authorization moves into broker functions; it does not disappear. Keep brokers small and declare `owner` on every op that returns per-user data.
+- **Cost.** About 38MB per active user in the process tier, about 10MB in the cell tier. Isolate the routes that need it, not everything.
 
 ### Production: a sandbox host without a network
 

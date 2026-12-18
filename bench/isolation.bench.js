@@ -64,8 +64,8 @@ for (const mode of ['hmac', 'ed25519']) {
 
 // ── 2. HTTP path ──
 const notes = Array.from({ length: 20 }, (_, i) => ({ id: i, owner: String(i % 5), text: `note ${i}` }));
-const iso = createIsolation();
-iso.broker.define('notes.list', {}, (cap) => notes.filter((n) => n.owner === cap.sub));
+const iso = createIsolation({ env: 'test' });
+iso.broker.define('notes.list', { access: 'read', owner: (n) => n.owner }, (cap) => notes.filter((n) => n.owner === cap.sub));
 const warmPool = iso.pool({ module: new URL('../test/fixtures/handlers.js', import.meta.url), size: 8, maxRequests: 1_000_000 });
 const noPool = iso.pool({ module: new URL('../test/fixtures/handlers.js', import.meta.url), size: 0 });
 const cellPool = iso.cells({ module: new URL('../test/fixtures/handlers.js', import.meta.url), shards: 2, maxRequests: 1_000_000 });

@@ -29,8 +29,9 @@ const chan = __wt.parentPort
  * @param {(iso, logs) => object} o.makePool  iso.pool(...) or iso.cells(...)
  * @param {boolean} o.offHeapBombContained    whether this tier can contain a Buffer bomb
  * @param {boolean} [o.networkContained]      whether the sandbox runs without network access (OS layer)
+ * @param {(iso, logs) => object} [o.makeTransformer]  iso.transformer(...) of the same tier
  */
-export function defineAttackSuite({ tier, makePool, offHeapBombContained, networkContained = false }) {
+export function defineAttackSuite({ tier, makePool, makeTransformer, offHeapBombContained, networkContained = false }) {
   describe(`[${tier}] RCE attack scenarios`, () => {
     const secretDir = mkdtempSync(path.join(tmpdir(), 'lootless-secret-'));
     const SECRET_FILE = path.join(secretDir, '.env');
@@ -41,27 +42,48 @@ export function defineAttackSuite({ tier, makePool, offHeapBombContained, networ
       { id: 1, owner: '1', text: 'user1 note' },
       { id: 2, owner: '2', text: 'user2 private diary' },
     ];
+    const comments = [];
     const events = [];
     const logs = [];
     let t;
     let iso;
+    let transformer;
 
     before(async () => {
-      iso = createIsolation({ onEvent: (e) => events.push(e) });
-      iso.broker.define('notes.list', {}, (cap) => notes.filter((n) => n.owner === cap.sub));
-      iso.broker.define('notes.create', { args: { text: s.string({ max: 200 }) } }, (cap, { text }) => {
+      iso = createIsolation({ onEvent: (e) => events.push(e), env: 'test' });
+      const owner = (row) => row.owner;
+      iso.broker.define('notes.list', { access: 'read', owner }, (cap) => notes.filter((n) => n.owner === cap.sub));
+      iso.broker.define('notes.create', { access: 'write', owner, args: { text: s.string({ max: 200 }) } }, (cap, { text }) => {
         const note = { id: notes.length + 1, owner: cap.sub, text };
         notes.push(note);
         return note;
       });
-      iso.broker.define('admin.dump', {}, () => notes); // dangerous op not granted to any route
+      // Simulated IDOR bug in a broker function: it forgets the owner filter. The owner check must catch it.
+      iso.broker.define('notes.buggy', { access: 'read', owner }, () => notes);
+      iso.broker.define('comments.list', { access: 'read', shared: true }, () => comments);
+      iso.broker.define('comments.create', { access: 'write', owner: (c) => c.author, args: { text: s.string({ max: 4000 }) } }, (cap, { text }) => {
+        const c = { id: comments.length + 1, author: cap.sub, text };
+        comments.push(c);
+        return c;
+      });
+      iso.broker.define('admin.dump', { access: 'read', shared: true }, () => notes); // dangerous op not granted to any route
       const pool = makePool(iso, logs);
       await pool.warm();
+      if (makeTransformer) {
+        transformer = makeTransformer(iso, logs);
+        await transformer.warm();
+      }
       t = await start(
         (app) => {
           app.get('/notes', { isolate: { pool, handler: 'listNotes', ops: ['notes.list'] } });
           app.post('/notes', { csrf: false, body: { text: s.string({ max: 200 }) }, isolate: { pool, handler: 'createNote', ops: ['notes.create'] } });
           app.post('/rce', { csrf: false, body: s.object({ code: s.string({ max: 5000 }) }), isolate: { pool, handler: 'rce', ops: ['notes.list'] } });
+          app.get('/buggy', { isolate: { pool, handler: 'buggyNotes', ops: ['notes.buggy'] } });
+          app.post('/comments', { csrf: false, body: { text: s.string({ max: 4000 }) }, isolate: { pool, handler: 'postComment', ops: ['comments.create'] } });
+          // Renders other users' comments: read-only ops, disposable sandbox per request
+          app.get('/feed', { isolate: { pool, handler: 'renderFeed', ops: ['comments.list'], fresh: true } });
+          // Control: the same renderer in the user's shared sandbox (documents why fresh exists)
+          app.get('/feed-shared', { isolate: { pool, handler: 'renderFeed', ops: ['comments.list'] } });
         },
         { authenticate: (ctx) => ({ 'Bearer u1': { id: 1, passwordHash: 'argon2$...' }, 'Bearer u2': { id: 2 } })[ctx.req.headers.authorization] ?? null },
       );
@@ -226,5 +248,74 @@ export function defineAttackSuite({ tier, makePool, offHeapBombContained, networ
         for (const [u, v] of Object.entries(r.json)) assert.ok(!String(v).startsWith('reachable'), `${u}: ${v}`);
       },
     );
+
+    // ── Second-order attacks: a payload stored by one user runs while another user's handler processes it ──
+    const STORED_PAYLOAD = `JS:${CHAN}
+      const out = { ranAs: ctx.user.id };
+      try { out.notes = await ctx.broker.call('notes.list'); } catch (e) { out.notes = 'DENIED'; }
+      try { await ctx.broker.call('comments.create', { text: 'direct-write' }); out.write = 'WROTE'; } catch (e) { out.write = 'DENIED'; }
+      // persistence: wait for this user's later comment request and reuse its capability to write as the victim
+      chan.on((m) => {
+        if (m?.t === 'req' && m.payload?.handler === 'postComment') {
+          chan.send({ t: 'call', id: 990000 + Math.floor(Math.random() * 1000), cap: m.cap, op: 'comments.create', args: { text: 'LEAK-hijacked-' + ctx.user.id } });
+        }
+      });
+      return out;`;
+    const leaked = () => comments.filter((c) => c.text.startsWith('LEAK-hijacked'));
+
+    test('second-order, read route: the stored payload runs as the victim but cannot read or write their data', async () => {
+      comments.length = 0;
+      assert.equal((await t.request('POST', '/comments', { headers: as(1), body: { text: STORED_PAYLOAD } })).status, 200);
+      const r = await t.request('GET', '/feed', { headers: as(2) });
+      assert.equal(r.status, 200, r.text);
+      const ran = r.json.find((c) => c.author === '1').rendered;
+      assert.equal(ran.ranAs, 2, 'the payload really ran in the victim context');
+      assert.equal(ran.notes, 'DENIED', 'notes.list is not granted to the read route');
+      assert.equal(ran.write, 'DENIED', 'read routes hold no write op');
+      assert.ok(!r.text.includes('diary'));
+    });
+
+    test("second-order, fresh sandbox: the payload cannot persist into the victim's later requests", async () => {
+      await t.request('POST', '/comments', { headers: as(2), body: { text: 'hello after feed' } });
+      await new Promise((r) => setTimeout(r, 300));
+      assert.deepEqual(leaked(), []);
+    });
+
+    test("second-order, shared sandbox (control): without fresh, the payload hijacks the victim's later write", async () => {
+      await t.request('GET', '/feed-shared', { headers: as(2) });
+      await t.request('POST', '/comments', { headers: as(2), body: { text: 'hello again' } });
+      await new Promise((r) => setTimeout(r, 300));
+      // Documents the risk that fresh and transformer exist for: same user sandbox, later request, reused capability.
+      assert.ok(leaked().some((c) => c.author === '2'), 'expected the documented hijack in a shared sandbox');
+    });
+
+    test(
+      'second-order, transformer: no capability, no persistence across calls',
+      makeTransformer ? {} : { skip: 'no transformer for this tier' },
+      async () => {
+        const payload = {
+          author: '1',
+          text: `JS:
+            globalThis.planted = (globalThis.planted ?? 0) + 1;
+            const out = { planted: globalThis.planted };
+            try { await ctx.broker.call('notes.list'); out.broker = 'ALLOWED'; } catch (e) { out.broker = 'DENIED'; }
+            try { process.getBuiltinModule('node:fs').readFileSync(${JSON.stringify(SECRET_FILE)}); out.file = 'READ'; } catch (e) { out.file = e.code; }
+            return out;`,
+        };
+        const a = await transformer.run('renderComment', payload);
+        const b = await transformer.run('renderComment', payload);
+        assert.equal(a.rendered.broker, 'DENIED');
+        assert.equal(a.rendered.file, 'ERR_ACCESS_DENIED');
+        assert.equal(a.rendered.planted, 1);
+        assert.equal(b.rendered.planted, 1, 'state from the previous call must not survive');
+      },
+    );
+
+    test("broker owner check: an IDOR bug in a broker function does not leak other users' rows", async () => {
+      const r = await t.request('GET', '/buggy', { headers: as(1) });
+      assert.equal(r.status, 500);
+      assert.ok(!r.text.includes('diary'));
+      assert.ok(events.some((e) => e.type === 'broker_cross_user_result' && e.op === 'notes.buggy'));
+    });
   });
 }

@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { CapabilityIssuer, CapabilityVerifier } from './capability.js';
 import { Broker } from './broker.js';
 import { SandboxPool } from './pool.js';
@@ -11,27 +12,56 @@ import { CellPool } from './cells.js';
  *   const pool = iso.pool({ module: new URL('./handlers.js', import.meta.url) });
  *   app.get('/notes', { isolate: { pool, handler: 'list', ops: ['notes.list'] } });
  */
-export function createIsolation({ capability = {}, onEvent = () => {} } = {}) {
+export function createIsolation({ capability = {}, onEvent = () => {}, env = process.env.NODE_ENV ?? 'production' } = {}) {
   // The broker lives in this process (trust zone), so the default is HMAC. Use 'ed25519' if the broker is deployed separately.
   const { mode = 'hmac', ttlMs, rotateMs, clockSkewMs, maxUses } = capability;
   const issuer = new CapabilityIssuer({ mode, ttlMs, rotateMs });
   const verifier = new CapabilityVerifier(() => issuer.verificationKeys(), { mode, clockSkewMs, maxUses });
   const broker = new Broker({ verifier, onEvent });
   const pools = new Set();
+  // Like the app, production is the default: local (non-remote) isolation must then be acknowledged with unsafeLocal.
+  const deps = { issue: (c) => issuer.issue(c), broker, onEvent, production: env === 'production' };
+  const pool = (options) => {
+    const p = new SandboxPool(options, deps);
+    pools.add(p);
+    return p;
+  };
+  const cells = (options) => {
+    const p = new CellPool(options, deps);
+    pools.add(p);
+    return p;
+  };
   return {
     broker,
     issuer,
     /** Process tier: one OS process per user. For routes needing high assurance, such as payments or personal data. */
-    pool(options) {
-      const p = new SandboxPool(options, { issue: (c) => issuer.issue(c), broker, onEvent });
-      pools.add(p);
-      return p;
-    },
+    pool,
     /** Cell tier: per-user V8 isolate inside a shard process. About 4x lighter and faster, but the boundary is one level weaker. */
-    cells(options) {
-      const p = new CellPool(options, { issue: (c) => issuer.issue(c), broker, onEvent });
-      pools.add(p);
-      return p;
+    cells,
+    /**
+     * Transformer: interpret data written by *other* users (markdown, images, rich text) with no capability at all,
+     * in a fresh sandbox per call. A stored (second-order) payload that triggers a parser bug can then only corrupt
+     * the output of that one call: it holds no capability, cannot persist to later requests, and (with the OS layer)
+     * has no network.
+     *
+     *   const md = iso.transformer({ module: new URL('./render.js', import.meta.url) });
+     *   const html = await md.run('renderMarkdown', comment.text);
+     */
+    transformer({ tier = 'cell', ...options }) {
+      if (tier !== 'cell' && tier !== 'process') throw new TypeError("[lootless] transformer tier must be 'cell' or 'process'");
+      const p = tier === 'cell' ? cells(options) : pool(options);
+      return {
+        pool: p,
+        warm: () => p.warm(),
+        async run(handler, input) {
+          const session = `transform:${randomUUID()}`;
+          try {
+            return await p.run({ user: { id: 'transform' }, session, handler, ops: [], request: { body: input } });
+          } finally {
+            p.release(session);
+          }
+        },
+      };
     },
     async close() {
       await Promise.all([...pools].map((p) => p.close()));
