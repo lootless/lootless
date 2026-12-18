@@ -1,0 +1,40 @@
+# CI 하드닝 원칙 (공급망 조사 근거: tj-actions, Ultralytics, TanStack 사례)
+# - pull_request_target 금지: 외부 PR 코드가 시크릿·쓰기 토큰과 함께 실행되는 것을 막는다
+# - 모든 액션은 커밋 SHA로 고정 (태그는 옮겨질 수 있다)
+# - 토큰 권한은 읽기 전용, checkout 자격증명은 남기지 않는다
+# - 의존성 설치 단계 없음 (런타임 의존성 0개)
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: test (${{ matrix.os }}, node ${{ matrix.node }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        # macOS: 검토된 셀 API 표면 스냅샷(node-v24-darwin.json)이 생기면 추가한다.
+        os: [ubuntu-latest, windows-latest]
+        # Node는 정확한 버전으로 고정한다. 셀 API 표면 감사(test/cells.test.js)가 버전마다 노출 API를 비교하므로
+        # 버전을 올릴 때: 여기 버전 변경 → 감사 실패 목록 검토 → 필요하면 seal.js 반영 → 스냅샷 갱신.
+        node: ['24.24.0']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.node }}
+      - run: npm test

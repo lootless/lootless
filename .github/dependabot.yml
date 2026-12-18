@@ -1,0 +1,12 @@
+# 런타임 의존성은 0개이므로 업데이트 대상은 GitHub Actions뿐이다.
+# 공급망 조사 결과(새 버전이 탈취된 경우 노출 시간이 대부분 3시간~하루 이내)에 따라 7일 cooldown을 둔다.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: ci

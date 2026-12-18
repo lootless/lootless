@@ -10,7 +10,7 @@
     "./cluster": "./src/cluster.js"
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=24"
   },
   "scripts": {
     "test": "node --test \"test/*.test.js\"",

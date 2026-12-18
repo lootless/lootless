@@ -113,10 +113,11 @@ describe('[cell] 셀 → 호스트 탈출 경로', () => {
       return out;`);
     const major = process.versions.node.split('.')[0];
     const dir = fileURLToPath(new URL('./fixtures/cell-surface/', import.meta.url));
-    const file = path.join(dir, `node-v${major}.json`);
+    // 플랫폼마다 보이는 API가 다르다 (POSIX 전용 API·상수). CI는 Node 정확한 버전을 고정하고, 버전을 올릴 때 이 감사가 검토를 강제한다.
+    const file = path.join(dir, `node-v${major}-${process.platform}.json`);
     if (process.env.LOOTLESS_UPDATE_SURFACE === '1') {
       mkdirSync(dir, { recursive: true });
-      writeFileSync(file, `${JSON.stringify(surface, null, 2)}\n`);
+      writeFileSync(file, `${JSON.stringify({ node: process.version, ...surface }, null, 2)}\n`);
       return;
     }
     assert.ok(existsSync(file), `Node ${major}용 검토된 셀 API 스냅샷이 없습니다. 셀 표면을 검토한 뒤 LOOTLESS_UPDATE_SURFACE=1 npm test 로 생성하세요.`);

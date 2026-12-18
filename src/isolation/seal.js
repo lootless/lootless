@@ -33,6 +33,8 @@ export const PROCESS_DENY = Object.freeze([
   '_debugEnd',
   '_startProfilerIdleNotifier',
   '_stopProfilerIdleNotifier',
+  // POSIX 프로세스 신원 변경: 셀 하나가 샤드 전체의 uid/gid를 바꿀 수 있다 (워커에서 대부분 미지원이지만 이중 방어)
+  'setuid', 'setgid', 'seteuid', 'setegid', 'setgroups', 'initgroups',
   'loadEnvFile',
   'dlopen',
   'binding',

@@ -2,7 +2,7 @@
 
 > **Get breached. Lose nothing.** — 뚫려도, 가져갈 게 없다.
 
-**기본값이 안전한(secure-by-default) Node.js 웹 프레임워크이자 격리 계층.** 의존성 없음 (Node ≥ 20).
+**기본값이 안전한(secure-by-default) Node.js 웹 프레임워크이자 격리 계층.** 의존성 없음 (Node ≥ 24).
 
 이름의 뜻: *loot*(전리품) + *-less*(없음). 모든 공격을 막는 벽을 약속하는 대신, 공격이 성공해도 공격자가 얻을 것이 없게 만듭니다.
 
