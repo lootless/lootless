@@ -33,7 +33,8 @@
     "./vault": "./src/vault.js"
   },
   "bin": {
-    "lootless-shield": "bin/lootless-shield.js"
+    "lootless-shield": "bin/lootless-shield.js",
+    "lootless-keyd": "bin/lootless-keyd.js"
   },
   "files": [
     "bin/",

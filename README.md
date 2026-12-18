@@ -191,19 +191,27 @@ Every security claim above is backed by a test in [`test/`](test/); the attack s
 
 ## Vault: encrypt fields per user
 
-Isolation limits what a compromised handler can reach. Vault covers data that leaves by another door: a database dump, a leaked backup, a stolen replica credential, an admin console. Declared fields are encrypted with a key per user (AES-256-GCM); user keys are stored wrapped by a deployment key (KEK) that never goes into the database.
+Isolation limits what a compromised handler can reach. Vault covers data that leaves by another door: a database dump, a leaked backup, a stolen replica credential, an admin console. Declared fields are encrypted with a key per user (AES-256-GCM); user keys are stored wrapped by a deployment key (KEK) that never goes into the database. In production every key lives in a separate key server, never in the app process.
+
+```sh
+# the key server: its own process, ideally its own container and user
+LOOTLESS_VAULT_KEYS="k1:<base64>" LOOTLESS_VAULT_INDEX_KEY="<base64>" LOOTLESS_VAULT_TOKEN="<base64>" npx lootless-keyd keyd.json
+```
+
+```json
+{
+  "socketPath": "/run/lootless/keyd.sock",
+  "fields": { "users.email": { "index": true, "normalize": "email" }, "notes.text": { "pad": 64 } },
+  "limits": { "usersPerMinute": 1000, "opsPerUserPerMinute": 1000, "indexPerMinute": 6000 }
+}
+```
 
 ```js
 import { createVault } from 'lootless/vault';
 
 const vault = createVault({
-  keys: [{ id: 'k1', key: process.env.VAULT_KEY_K1 }],     // 32 bytes, base64; current key first
-  indexKey: process.env.VAULT_INDEX_KEY,                  // only if a field has index: true
+  remote: { socketPath: '/run/lootless/keyd.sock', token: process.env.VAULT_TOKEN },
   store: userKeyStore,                                    // get / create / replace / delete wrapped user keys (your DB)
-  fields: {
-    'users.email': { index: true, normalize: (e) => e.trim().toLowerCase() },
-    'notes.text': { pad: 64 },
-  },
 });
 const iso = createIsolation({ vault });
 
@@ -220,13 +228,16 @@ iso.broker.define('notes.get', { access: 'read', owner: (n) => n.owner, args: { 
 | A broker query that returns another user's rows | An error: the vault a broker op receives opens only its capability's user's values |
 | A value copied into another row, column, or user (with write access to the database) | An error: each value is bound to its owner, field, and record id |
 | A deleted user's data in old backups | Nothing: `vault.forget(userId)` deletes the user's key (crypto-shredding) |
-| Compromise of the app process | The deployment key and every user key. Moving keys out of the app process is planned |
+| Takeover of the app process | No key: the app only asks the key server to seal or open values. While in control, the attacker can open values at the key server's rate: `usersPerMinute` distinct users (default 1,000), beyond which it refuses and raises `vault_rate_limited`. Access ends when the attacker is evicted |
 
+- Set `usersPerMinute` to a little above your peak number of distinct users whose encrypted data is touched per minute. It bounds how fast a takeover can drain data; alert on `vault_rate_limited`.
+- The key server and the app share a token (32 bytes) and prove it to each other on connect, so neither a sandbox nor a process that grabs the socket path can use or impersonate the key server. Generate keys and tokens with `generateVaultKey()`. Keys are read from the environment only and removed from it at startup.
+- For development, keys can live in the app process: `createVault({ keys: [{ id: 'k1', key }], indexKey, fields, store, env: 'development' })`. In production this is refused unless you pass `unsafeLocal: true`.
 - Seal values with a record id that already exists (generate ids, such as UUIDs, before inserting). Only declared fields can be sealed; `null` stays `null`, so it is visible.
 - `pad` rounds the plaintext up to a multiple of that many bytes, so ciphertext length reveals only a bucket.
 - Key rotation: put the new key first and keep the old ones (`keys: [{ id: 'k2', ... }, { id: 'k1', ... }]`). User keys are re-wrapped as they are used, or with `vault.rewrap(userId)`; remove the old key once none is left.
 - Blind indexes (`vault.index('users.email', email)`) allow equality lookups without storing the value. Declare them only where lookup is needed.
-- Cost: about 6µs to seal and 5µs to open a 200-byte value; about 20µs on first use of a user key.
+- Cost: about 57µs to seal or open a 200-byte value through the key server (about 60,000 operations per second over one connection); 5–7µs with keys in the app process.
 
 ## Shield: put Lootless in front of an existing app
 
@@ -261,7 +272,7 @@ Limits: Shield is a filter, not isolation. A vulnerability whose request looks n
 ## Running
 
 ```bash
-npm test          # 206 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
+npm test          # 224 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
 npm run test:os   # Docker: attack suite against a network-less sandbox host (network and memory isolation)
 npm run bench     # isolation performance
 npm run bench:per-request   # per-request isolation: wasm vs cell vs process
@@ -275,7 +286,7 @@ Moving an existing app? See [docs/MIGRATION.md](docs/MIGRATION.md) for every kno
 
 - The rate limiter and the example session store are in memory. Multi-instance deployments need a shared store.
 - The cell tier shares a process per shard. V8 engine bugs and Spectre-class side channels are a documented residual risk; use the process tier for high-assurance routes.
-- Vault keys live in the app process: an attacker who controls the app process can decrypt everything. Vault protects data outside the process (dumps, backups, replicas, deleted users).
+- Vault cannot tell an attacker who controls the app process from the app: such an attacker opens values at the key server's rate limit until evicted. It never obtains keys.
 - No external security audit yet.
 
 ## Security

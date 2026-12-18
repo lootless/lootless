@@ -1,22 +1,46 @@
 // Vault: per-user field encryption. The question each test asks: when data leaves by another door (a DB dump, a
-// backup, a buggy query, a row edited directly in the database), does anything readable leave with it?
-import { describe, test } from 'node:test';
+// backup, a buggy query, a row edited directly in the database, a takeover of the app process), does anything
+// readable leave with it? Every scenario runs twice: keys in the app process, and keys in a separate key server.
+import { describe, test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
-import { createVault, memoryKeyStore, generateVaultKey, VaultError } from '../src/vault.js';
+import net from 'node:net';
+import path from 'node:path';
+import { tmpdir } from 'node:os';
+import { spawn } from 'node:child_process';
+import { randomUUID, randomBytes } from 'node:crypto';
+import { writeFileSync, mkdtempSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { createVault, startKeyServer, memoryKeyStore, generateVaultKey, VaultError } from '../src/vault.js';
 import { createIsolation } from '../src/isolation/index.js';
 import { HANDLERS } from './attack-suite.js';
 
 const K1 = generateVaultKey();
 const K2 = generateVaultKey();
 const IDX = generateVaultKey();
+const TOKEN = generateVaultKey();
 const FIELDS = {
   'notes.text': {},
-  'users.email': { index: true, normalize: (e) => String(e).trim().toLowerCase() },
+  'users.email': { index: true, normalize: 'email' },
   'users.ssn': { pad: 32 },
 };
-const make = (o = {}) => createVault({ keys: [{ id: 'k1', key: K1 }], indexKey: IDX, store: memoryKeyStore(), fields: FIELDS, ...o });
+const quiet = { info() {}, warn() {}, error() {} };
+const sockPath = () => (process.platform === 'win32' ? `\\\\.\\pipe\\lootless-keyd-${randomUUID()}` : path.join(tmpdir(), `lk-${randomBytes(6).toString('hex')}.sock`));
 const rejectsWith = (p, reason) => assert.rejects(p, (e) => e instanceof VaultError && e.reason === reason);
+
+const closers = [];
+after(async () => {
+  for (const c of closers.reverse()) await c();
+});
+
+/** Build a vault with keys in this process ('local') or behind a key server ('remote'). */
+async function makeVault(mode, { keys = [{ id: 'k1', key: K1 }], indexKey = IDX, fields = FIELDS, store = memoryKeyStore(), onEvent, limits, serverEvents } = {}) {
+  if (mode === 'local') return createVault({ env: 'test', keys, indexKey, fields, store, onEvent });
+  const socketPath = sockPath();
+  const server = await startKeyServer({ socketPath, token: TOKEN, keys, indexKey, fields, limits, logger: quiet, onEvent: (e) => serverEvents?.push(e) });
+  const vault = createVault({ remote: { socketPath, token: TOKEN }, store, onEvent });
+  closers.push(() => server.close(), () => vault.close());
+  return vault;
+}
 
 /** A tiny "database": the broker writes and reads it; tests dump it like an attacker would. */
 function notesApp(vault, events = []) {
@@ -24,8 +48,7 @@ function notesApp(vault, events = []) {
   const iso = createIsolation({ env: 'test', vault, onEvent: (e) => events.push(e) });
   iso.broker.define('notes.create', { access: 'write', owner: (n) => n.owner, args: {} }, async (cap, _args, { vault: v }) => {
     const id = randomUUID();
-    const row = { id, owner: cap.sub, text: await v.seal('notes.text', id, `diary of ${cap.sub}: the vault code is 0451`) };
-    db.notes.push(row);
+    db.notes.push({ id, owner: cap.sub, text: await v.seal('notes.text', id, `diary of ${cap.sub}: the vault code is 0451`) });
     return { id, owner: cap.sub };
   });
   iso.broker.define('notes.list', { access: 'read', owner: (n) => n.owner }, async (cap, _args, { vault: v }) => {
@@ -39,156 +62,269 @@ function notesApp(vault, events = []) {
   return { db, iso, call };
 }
 
-describe('vault', () => {
-  test('round trip keeps JSON types; null stays null; undefined and undeclared fields are refused', async () => {
-    const v = make().for('u1');
-    for (const value of ['text', 42, true, { a: [1, 'b'] }, '', 'ünïcödé ✓']) {
-      assert.deepEqual(await v.open('notes.text', 'r1', await v.seal('notes.text', 'r1', value)), value);
-    }
-    assert.equal(await v.seal('notes.text', 'r1', null), null);
-    assert.equal(await v.open('notes.text', 'r1', null), null);
-    await assert.rejects(v.seal('notes.text', 'r1', undefined), /undefined/);
-    await assert.rejects(v.seal('notes.txt', 'r1', 'x'), /undeclared field "notes.txt"/);
-    await assert.rejects(v.seal('notes.text', '', 'x'), /record id/);
-    const a = await v.seal('notes.text', 'r1', 'same');
-    assert.notEqual(a, await v.seal('notes.text', 'r1', 'same'), 'random nonce per value');
+for (const mode of ['local', 'remote']) {
+  const make = (o) => makeVault(mode, o);
+
+  describe(`vault (${mode} keys)`, () => {
+    test('round trip keeps JSON types; null stays null; undefined and undeclared fields are refused', async () => {
+      const v = (await make()).for('u1');
+      for (const value of ['text', 42, true, { a: [1, 'b'] }, '', 'ünïcödé ✓']) {
+        assert.deepEqual(await v.open('notes.text', 'r1', await v.seal('notes.text', 'r1', value)), value);
+      }
+      assert.equal(await v.seal('notes.text', 'r1', null), null);
+      assert.equal(await v.open('notes.text', 'r1', null), null);
+      await assert.rejects(v.seal('notes.text', 'r1', undefined), /undefined/);
+      await assert.rejects(v.seal('notes.txt', 'r1', 'x'), /undeclared field "notes.txt"/);
+      await assert.rejects(v.seal('notes.text', '', 'x'), /record id/);
+      const a = await v.seal('notes.text', 'r1', 'same');
+      assert.notEqual(a, await v.seal('notes.text', 'r1', 'same'), 'random nonce per value');
+    });
+
+    test('a DB and key-store dump contains no plaintext', async () => {
+      const store = memoryKeyStore();
+      const { db, iso, call } = notesApp(await make({ store }));
+      try {
+        for (const u of ['alice', 'bob']) await call(u, 'notes.create');
+        assert.match((await call('alice', 'notes.list'))[0].text, /diary of alice/);
+        const dump = JSON.stringify({ db, keys: store.entries() });
+        for (const secret of ['diary', '0451', K1, Buffer.from(K1, 'base64').toString('hex')]) assert.ok(!dump.includes(secret), `dump leaks ${secret}`);
+      } finally {
+        await iso.close();
+      }
+    });
+
+    test("a broker op that returns other users' rows cannot decrypt them", async () => {
+      const events = [];
+      const { iso, call } = notesApp(await make({ onEvent: (e) => events.push(e) }), events);
+      try {
+        await call('alice', 'notes.create');
+        await call('bob', 'notes.create');
+        await assert.rejects(call('bob', 'notes.buggy_all'), (e) => e.reason === 'open_failed');
+        assert.ok(events.some((e) => e.type === 'vault_open_failed' && e.sub === 'bob'));
+      } finally {
+        await iso.close();
+      }
+    });
+
+    test('values copied to another user, row, or column do not open', async () => {
+      const vault = await make();
+      const alice = vault.for('alice');
+      const bob = vault.for('bob');
+      const sealed = await alice.seal('users.ssn', 'row-a', '123-45-6789');
+      await bob.seal('users.ssn', 'row-b', 'bob'); // bob has a key of his own
+      await rejectsWith(bob.open('users.ssn', 'row-a', sealed), 'open_failed');
+      await rejectsWith(alice.open('users.ssn', 'row-other', sealed), 'open_failed');
+      await rejectsWith(alice.open('notes.text', 'row-a', sealed), 'open_failed');
+      assert.equal(await alice.open('users.ssn', 'row-a', sealed), '123-45-6789');
+    });
+
+    test('tampered, truncated, or foreign values are refused', async () => {
+      const v = (await make()).for('u1');
+      const sealed = await v.seal('notes.text', 'r', 'hello');
+      const body = sealed.split('.')[2];
+      const flipped = `${sealed.slice(0, -body.length)}${body[0] === 'A' ? 'B' : 'A'}${body.slice(1)}`;
+      await rejectsWith(v.open('notes.text', 'r', flipped), 'open_failed');
+      await rejectsWith(v.open('notes.text', 'r', sealed.slice(0, -4)), 'open_failed');
+      for (const junk of ['hello', 'lv1..', 'lv2' + sealed.slice(3), 42, {}]) await rejectsWith(v.open('notes.text', 'r', junk), 'malformed');
+      const other = (await make({ keys: [{ id: 'k1', key: K2 }] })).for('u1');
+      await other.seal('notes.text', 'x', 'x');
+      await rejectsWith(other.open('notes.text', 'r', sealed), 'open_failed');
+    });
+
+    test('a wrapped key copied to another user in the key store does not unwrap', async () => {
+      const store = memoryKeyStore();
+      const sealed = await (await make({ store })).for('alice').seal('notes.text', 'r', 'alice secret');
+      await store.replace('mallory', await store.get('alice'));
+      await rejectsWith((await make({ store })).for('mallory').open('notes.text', 'r', sealed), 'key_unwrap_failed');
+    });
+
+    test("forget makes a user's data unreadable, including copies in old backups", async () => {
+      const store = memoryKeyStore();
+      const vault = await make({ store });
+      const backup = await vault.for('alice').seal('notes.text', 'r', 'old diary');
+      await vault.for('bob').seal('notes.text', 'r', 'bob stays');
+      await vault.forget('alice');
+      await rejectsWith(vault.for('alice').open('notes.text', 'r', backup), 'no_key');
+      await rejectsWith((await make({ store })).for('alice').open('notes.text', 'r', backup), 'no_key');
+      assert.equal(store.entries().length, 1, "only bob's key is left");
+    });
+
+    test('forget during a key load does not leave the key cached', async () => {
+      const inner = memoryKeyStore();
+      let slow = false;
+      const store = { ...inner, get: async (sub) => { const v = await inner.get(sub); if (slow) await new Promise((r) => setTimeout(r, 50)); return v; } };
+      const sealed = await (await make({ store })).for('alice').seal('notes.text', 'r', 'x');
+      const v2 = await make({ store }); // a second instance with nothing cached
+      slow = true;
+      const loading = v2.for('alice').open('notes.text', 'r', sealed);
+      await v2.forget('alice');
+      assert.equal(await loading, 'x'); // the in-flight call may finish
+      slow = false;
+      await rejectsWith(v2.for('alice').open('notes.text', 'r', sealed), 'no_key'); // but nothing stays cached
+    });
+
+    test('key rotation: old data opens with the new key list and is re-wrapped lazily', async () => {
+      const store = memoryKeyStore();
+      const events = [];
+      const sealed = await (await make({ store })).for('alice').seal('notes.text', 'r', 'before rotation');
+      assert.match(await store.get('alice'), /^ldk1\.k1\./);
+      const rotated = await make({ keys: [{ id: 'k2', key: K2 }, { id: 'k1', key: K1 }], store, onEvent: (e) => events.push(e) });
+      assert.equal(await rotated.for('alice').open('notes.text', 'r', sealed), 'before rotation');
+      assert.match(await store.get('alice'), /^ldk1\.k2\./);
+      assert.ok(events.some((e) => e.type === 'vault_key_rewrapped' && e.from === 'k1'));
+      assert.equal(await (await make({ keys: [{ id: 'k2', key: K2 }], store })).for('alice').open('notes.text', 'r', sealed), 'before rotation');
+      await rejectsWith((await make({ store })).for('alice').open('notes.text', 'r', sealed), 'unknown_kek');
+    });
+
+    test('blind index: deterministic, normalized, separate per field and per index key', async () => {
+      const vault = await make();
+      const a = await vault.index('users.email', 'Alice@Example.com ');
+      assert.equal(a, await vault.index('users.email', 'alice@example.com'));
+      assert.notEqual(a, await vault.index('users.email', 'bob@example.com'));
+      assert.ok(!a.includes('alice'));
+      assert.notEqual(a, await (await make({ indexKey: generateVaultKey() })).index('users.email', 'alice@example.com'));
+      await rejectsWith(vault.index('notes.text', 'x'), 'not_indexed');
+    });
+
+    test('pad hides length within a bucket', async () => {
+      const v = (await make()).for('u1');
+      const len = async (s) => (await v.seal('users.ssn', 'r', s)).length;
+      assert.equal(await len('1'), await len('123-45-6789'));
+      assert.notEqual(await len('1'), await len('x'.repeat(40)));
+      assert.equal(await v.open('users.ssn', 'r', await v.seal('users.ssn', 'r', 'abc')), 'abc');
+    });
+
+    test('concurrent first use creates one key per user', async () => {
+      const store = memoryKeyStore();
+      const v = (await make({ store })).for('alice');
+      const sealed = await Promise.all(Array.from({ length: 20 }, (_, i) => v.seal('notes.text', `r${i}`, i)));
+      const other = (await make({ store })).for('alice');
+      assert.deepEqual(await Promise.all(sealed.map((s, i) => other.open('notes.text', `r${i}`, s))), [...Array(20).keys()]);
+      assert.equal(store.entries().length, 1);
+    });
+  });
+}
+
+describe('vault key server', () => {
+  test("a takeover of the app cannot drain every user's data at once", async () => {
+    const serverEvents = [];
+    const vault = await makeVault('remote', { limits: { usersPerMinute: 3 }, serverEvents });
+    const sealed = {};
+    for (const u of ['a', 'b', 'c']) sealed[u] = await vault.for(u).seal('notes.text', 'r', `secret of ${u}`);
+    // a fourth distinct user within the minute is refused and alerted; users already served keep working
+    await assert.rejects(vault.for('d').seal('notes.text', 'r', 'x'), (e) => e.reason === 'rate_limited' && e.status === 503);
+    assert.ok(serverEvents.some((e) => e.type === 'vault_rate_limited' && e.kind === 'users'));
+    assert.equal(await vault.for('a').open('notes.text', 'r', sealed.a), 'secret of a');
   });
 
-  test('a DB and key-store dump contains no plaintext', async () => {
-    const store = memoryKeyStore();
-    const { db, iso, call } = notesApp(make({ store }));
-    try {
-      for (const u of ['alice', 'bob']) await call(u, 'notes.create');
-      assert.match((await call('alice', 'notes.list'))[0].text, /diary of alice/);
-      const dump = JSON.stringify({ db, keys: store.entries() });
-      for (const secret of ['diary', '0451', K1, Buffer.from(K1, 'base64').toString('hex')]) assert.ok(!dump.includes(secret), `dump leaks ${secret}`);
-    } finally {
-      await iso.close();
-    }
+  test('per-user and index limits', async () => {
+    const serverEvents = [];
+    const vault = await makeVault('remote', { limits: { opsPerUserPerMinute: 3, indexPerMinute: 2 }, serverEvents });
+    const v = vault.for('a');
+    const s = await v.seal('notes.text', 'r', 1); // newKey + seal = 2 ops
+    await v.open('notes.text', 'r', s);
+    await rejectsWith(v.open('notes.text', 'r', s), 'rate_limited');
+    assert.ok(serverEvents.some((e) => e.type === 'vault_rate_limited' && e.kind === 'user' && e.sub === 'a'));
+    await vault.index('users.email', 'x@y.z');
+    await vault.index('users.email', 'x@y.z');
+    await rejectsWith(vault.index('users.email', 'x@y.z'), 'rate_limited');
   });
 
-  test('a broker op that returns other users\' rows cannot decrypt them', async () => {
-    const events = [];
-    const { iso, call } = notesApp(make({ onEvent: (e) => events.push(e) }), events);
-    try {
-      await call('alice', 'notes.create');
-      await call('bob', 'notes.create');
-      await assert.rejects(call('bob', 'notes.buggy_all'), (e) => e.reason === 'open_failed');
-      assert.ok(events.some((e) => e.type === 'vault_open_failed' && e.sub === 'bob'));
-    } finally {
-      await iso.close();
-    }
+  test('clients must prove the token; a server that cannot prove it is refused', async () => {
+    const serverEvents = [];
+    const socketPath = sockPath();
+    const server = await startKeyServer({ socketPath, token: TOKEN, keys: [{ id: 'k1', key: K1 }], fields: { 'n.t': {} }, logger: quiet, onEvent: (e) => serverEvents.push(e) });
+    closers.push(() => server.close());
+    // wrong token: refused, and the server reports it
+    const wrong = createVault({ remote: { socketPath, token: generateVaultKey(), timeoutMs: 1_000 }, store: memoryKeyStore() });
+    await assert.rejects(wrong.for('a').seal('n.t', 'r', 'x'), (e) => e instanceof VaultError && e.status === 503);
+    await wrong.close();
+    assert.ok(serverEvents.some((e) => e.type === 'vault_keyd_auth_failed'));
+    // a raw client that skips authentication gets no answer
+    const answered = await new Promise((resolve) => {
+      const s = net.createConnection(socketPath);
+      const body = Buffer.from(JSON.stringify({ id: 1, op: 'newKey', sub: 'a' }));
+      const head = Buffer.alloc(4);
+      head.writeUInt32BE(body.length);
+      let bytes = 0;
+      s.on('data', (d) => (bytes += d.length));
+      s.on('error', () => {});
+      s.on('connect', () => s.write(Buffer.concat([head, body])));
+      s.on('close', () => resolve(bytes));
+    });
+    assert.ok(answered < 100, 'only the hello frame may arrive');
+    // an impostor holding the socket path, without the token, cannot collect values
+    const fakePath = sockPath();
+    const received = [];
+    const fake = net.createServer((s) => {
+      s.on('error', () => {});
+      const send = (o) => { const b = Buffer.from(JSON.stringify(o)); const h = Buffer.alloc(4); h.writeUInt32BE(b.length); s.write(Buffer.concat([h, b])); };
+      send({ t: 'hello', nonce: 'n'.repeat(22) });
+      s.on('data', (d) => {
+        received.push(d.toString());
+        send({ t: 'ok', mac: 'x'.repeat(43) });
+      });
+    });
+    await new Promise((r) => fake.listen(fakePath, r));
+    closers.push(() => new Promise((r) => fake.close(r)));
+    const victim = createVault({ remote: { socketPath: fakePath, token: TOKEN, timeoutMs: 1_000 }, store: memoryKeyStore() });
+    await assert.rejects(victim.for('a').seal('n.t', 'r', 'TOP SECRET'), (e) => e.reason === 'keyd_auth_failed');
+    await victim.close();
+    assert.ok(!received.join('').includes('TOP SECRET'));
   });
 
-  test('values copied to another user, row, or column do not open', async () => {
-    const vault = make();
-    const alice = vault.for('alice');
-    const bob = vault.for('bob');
-    const sealed = await alice.seal('users.ssn', 'row-a', '123-45-6789');
-    await bob.seal('users.ssn', 'row-b', 'bob'); // bob has a key of his own
-    await rejectsWith(bob.open('users.ssn', 'row-a', sealed), 'open_failed'); // copied into bob's row as-is
-    await rejectsWith(alice.open('users.ssn', 'row-other', sealed), 'open_failed'); // moved to another of alice's rows
-    await rejectsWith(alice.open('notes.text', 'row-a', sealed), 'open_failed'); // moved to another column
-    assert.equal(await alice.open('users.ssn', 'row-a', sealed), '123-45-6789');
+  test('the app reconnects after the key server restarts', async () => {
+    const socketPath = sockPath();
+    const opts = { socketPath, token: TOKEN, keys: [{ id: 'k1', key: K1 }], fields: { 'n.t': {} }, logger: quiet };
+    let server = await startKeyServer(opts);
+    const vault = createVault({ remote: { socketPath, token: TOKEN, timeoutMs: 1_000 }, store: memoryKeyStore() });
+    closers.push(() => vault.close());
+    const s = await vault.for('a').seal('n.t', 'r', 'kept');
+    await server.close();
+    await assert.rejects(vault.for('a').open('n.t', 'r', s), (e) => e.status === 503);
+    server = await startKeyServer(opts);
+    closers.push(() => server.close());
+    assert.equal(await vault.for('a').open('n.t', 'r', s), 'kept');
   });
 
-  test('tampered, truncated, or foreign values are refused', async () => {
-    const v = make().for('u1');
-    const sealed = await v.seal('notes.text', 'r', 'hello');
-    const body = sealed.split('.')[2];
-    const flipped = `${sealed.slice(0, -body.length)}${body[0] === 'A' ? 'B' : 'A'}${body.slice(1)}`;
-    await rejectsWith(v.open('notes.text', 'r', flipped), 'open_failed');
-    await rejectsWith(v.open('notes.text', 'r', sealed.slice(0, -4)), 'open_failed');
-    for (const junk of ['hello', 'lv1..', 'lv2' + sealed.slice(3), 42, {}]) await rejectsWith(v.open('notes.text', 'r', junk), 'malformed');
-    // the same value under a different deployment key
-    const other = createVault({ keys: [{ id: 'k1', key: K2 }], store: memoryKeyStore(), fields: { 'notes.text': {} } }).for('u1');
-    await other.seal('notes.text', 'x', 'x');
-    await rejectsWith(other.open('notes.text', 'r', sealed), 'open_failed');
+  test('lootless-keyd takes keys only from the environment; the app holds none', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'keyd-'));
+    const socketPath = sockPath();
+    const config = path.join(dir, 'keyd.json');
+    writeFileSync(config, JSON.stringify({ socketPath, fields: { 'users.email': { index: true, normalize: 'email' }, 'n.t': {} } }));
+    const bin = fileURLToPath(new URL('../bin/lootless-keyd.js', import.meta.url));
+    const child = spawn(process.execPath, [bin, config], {
+      env: { ...process.env, LOOTLESS_VAULT_KEYS: `k1:${K1}`, LOOTLESS_VAULT_INDEX_KEY: IDX, LOOTLESS_VAULT_TOKEN: TOKEN },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    closers.push(() => new Promise((r) => { if (child.exitCode !== null) return r(); child.once('exit', r); child.kill(); }));
+    await new Promise((resolve, reject) => {
+      for (const s of [child.stdout, child.stderr]) s.on('data', (d) => d.toString().includes('listening') && resolve());
+      child.once('exit', (code) => reject(new Error(`keyd exited ${code}`)));
+    });
+    const vault = createVault({ remote: { socketPath, token: TOKEN }, store: memoryKeyStore() });
+    closers.push(() => vault.close());
+    const s = await vault.for('a').seal('n.t', 'r', 'via keyd');
+    assert.equal(await vault.for('a').open('n.t', 'r', s), 'via keyd');
+    assert.equal(await vault.index('users.email', ' A@B.C'), await vault.index('users.email', 'a@b.c'));
+    // keys in the config file are refused
+    writeFileSync(config, JSON.stringify({ socketPath: sockPath(), keys: [], fields: {} }));
+    const bad = spawn(process.execPath, [bin, config], { stdio: ['ignore', 'ignore', 'pipe'] });
+    let err = '';
+    bad.stderr.on('data', (d) => (err += d));
+    assert.notEqual(await new Promise((r) => bad.once('exit', r)), 0);
+    assert.match(err, /must come from the environment/);
   });
 
-  test('a wrapped key copied to another user in the key store does not unwrap', async () => {
-    const store = memoryKeyStore();
-    const vault = make({ store });
-    const sealed = await vault.for('alice').seal('notes.text', 'r', 'alice secret');
-    await store.replace('mallory', await store.get('alice'));
-    await assert.rejects(make({ store }).for('mallory').open('notes.text', 'r', sealed), (e) => e.reason === 'key_unwrap_failed');
-  });
-
-  test('forget makes a user\'s data unreadable, including copies in old backups', async () => {
-    const store = memoryKeyStore();
-    const vault = make({ store });
-    const v = vault.for('alice');
-    const backup = await v.seal('notes.text', 'r', 'old diary');
-    await vault.for('bob').seal('notes.text', 'r', 'bob stays');
-    await vault.forget('alice');
-    await rejectsWith(v.open('notes.text', 'r', backup), 'no_key');
-    await rejectsWith(make({ store }).for('alice').open('notes.text', 'r', backup), 'no_key');
-    assert.equal(store.entries().length, 1, 'only bob\'s key is left');
-  });
-
-  test('forget during a key load does not leave the key cached', async () => {
-    const inner = memoryKeyStore();
-    let slow = false;
-    const store = { ...inner, get: async (sub) => { const v = await inner.get(sub); if (slow) await new Promise((r) => setTimeout(r, 50)); return v; } };
-    const vault = make({ store });
-    const sealed = await vault.for('alice').seal('notes.text', 'r', 'x');
-    const v2 = make({ store }); // a second instance with nothing cached
-    slow = true;
-    const loading = v2.for('alice').open('notes.text', 'r', sealed);
-    await v2.forget('alice');
-    assert.equal(await loading, 'x'); // the in-flight call may finish
-    slow = false;
-    await rejectsWith(v2.for('alice').open('notes.text', 'r', sealed), 'no_key'); // but nothing stays cached
-  });
-
-  test('key rotation: old data opens with the new key list and is re-wrapped lazily', async () => {
-    const store = memoryKeyStore();
-    const events = [];
-    const old = createVault({ keys: [{ id: 'k1', key: K1 }], store, fields: FIELDS, indexKey: IDX });
-    const sealed = await old.for('alice').seal('notes.text', 'r', 'before rotation');
-    assert.match(await store.get('alice'), /^ldk1\.k1\./);
-    const rotated = createVault({ keys: [{ id: 'k2', key: K2 }, { id: 'k1', key: K1 }], store, fields: FIELDS, indexKey: IDX, onEvent: (e) => events.push(e) });
-    assert.equal(await rotated.for('alice').open('notes.text', 'r', sealed), 'before rotation');
-    assert.match(await store.get('alice'), /^ldk1\.k2\./);
-    assert.ok(events.some((e) => e.type === 'vault_key_rewrapped' && e.from === 'k1' && e.to === 'k2'));
-    const k2only = createVault({ keys: [{ id: 'k2', key: K2 }], store, fields: FIELDS, indexKey: IDX });
-    assert.equal(await k2only.for('alice').open('notes.text', 'r', sealed), 'before rotation');
-    const k1only = createVault({ keys: [{ id: 'k1', key: K1 }], store, fields: FIELDS, indexKey: IDX });
-    await assert.rejects(k1only.for('alice').open('notes.text', 'r', sealed), (e) => e.reason === 'unknown_kek');
-  });
-
-  test('blind index: deterministic, normalized, separate per field and per index key', () => {
-    const vault = make();
-    const a = vault.index('users.email', 'Alice@Example.com ');
-    assert.equal(a, vault.index('users.email', 'alice@example.com'));
-    assert.notEqual(a, vault.index('users.email', 'bob@example.com'));
-    assert.ok(!a.includes('alice'));
-    assert.notEqual(a, make({ indexKey: generateVaultKey() }).index('users.email', 'alice@example.com'));
-    assert.throws(() => vault.index('notes.text', 'x'), /not declared with index: true/);
-    assert.throws(() => createVault({ keys: [{ id: 'k1', key: K1 }], store: memoryKeyStore(), fields: { 'u.e': { index: true } } }), /vault.indexKey must be 32 bytes/);
-  });
-
-  test('pad hides length within a bucket', async () => {
-    const v = make().for('u1');
-    const len = async (s) => (await v.seal('users.ssn', 'r', s)).length;
-    assert.equal(await len('1'), await len('123-45-6789'));
-    assert.notEqual(await len('1'), await len('x'.repeat(40)));
-    assert.equal(await v.open('users.ssn', 'r', await v.seal('users.ssn', 'r', 'abc')), 'abc');
-  });
-
-  test('concurrent first use creates one key per user', async () => {
-    const store = memoryKeyStore();
-    const vault = make({ store });
-    const v = vault.for('alice');
-    const sealed = await Promise.all(Array.from({ length: 20 }, (_, i) => v.seal('notes.text', `r${i}`, i)));
-    // a second instance sharing the store opens everything
-    const other = make({ store }).for('alice');
-    assert.deepEqual(await Promise.all(sealed.map((s, i) => other.open('notes.text', `r${i}`, s))), [...Array(20).keys()]);
-    assert.equal(store.entries().length, 1);
+  test('production refuses keys in the app process unless acknowledged', () => {
+    const base = { keys: [{ id: 'k1', key: K1 }], fields: {}, store: memoryKeyStore() };
+    assert.throws(() => createVault({ ...base, env: 'production' }), /keys in the app process/);
+    assert.ok(createVault({ ...base, env: 'production', unsafeLocal: true }));
+    assert.throws(() => createVault({ remote: { socketPath: 'x', token: TOKEN }, keys: base.keys, store: base.store }), /belongs to the key server/);
   });
 
   test('configuration fails closed', () => {
-    const base = { keys: [{ id: 'k1', key: K1 }], store: memoryKeyStore(), fields: {} };
+    const base = { env: 'test', keys: [{ id: 'k1', key: K1 }], store: memoryKeyStore(), fields: {} };
     assert.throws(() => createVault({ ...base, kek: 'x' }), /unknown vault option "kek"/);
     assert.throws(() => createVault({ ...base, keys: [] }), /non-empty array/);
     assert.throws(() => createVault({ ...base, keys: [{ id: 'k1', key: 'c2hvcnQ=' }] }), /32 bytes/);
@@ -198,11 +334,14 @@ describe('vault', () => {
     assert.throws(() => createVault({ ...base, fields: undefined }), /declare every encrypted field/);
     assert.throws(() => createVault({ ...base, fields: { 'a.b': { idx: true } } }), /unknown option "idx"/);
     assert.throws(() => createVault({ ...base, fields: { 'a.b': { pad: 0 } } }), /pad/);
+    assert.throws(() => createVault({ ...base, fields: { 'a.b': { normalize: 'upper' } } }), /normalize must be/);
+    assert.throws(() => createVault({ ...base, fields: { 'u.e': { index: true } } }), /indexKey must be 32 bytes/);
+    assert.throws(() => createVault({ remote: { socketPath: 'x', token: 'short' }, store: memoryKeyStore() }), /token must be 32 bytes/);
     assert.throws(() => createIsolation({ env: 'test', vault: {} }), /vault must come from createVault/);
   });
 
-  test('end to end: a sandboxed handler gets its own user\'s decrypted data through the broker, and nothing else', async () => {
-    const vault = make();
+  test("end to end: a sandboxed handler gets its own user's decrypted data through the broker, and nothing else", async () => {
+    const vault = await makeVault('remote');
     const iso = createIsolation({ env: 'test', vault });
     const db = [];
     for (const owner of ['1', '2']) {

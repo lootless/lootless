@@ -30,7 +30,7 @@ const RUNTIMES = {
 
 // ───────── Framing: 4-byte length + JSON ─────────
 
-function writeFrame(socket, obj) {
+export function writeFrame(socket, obj) {
   if (socket.destroyed) return false;
   const body = Buffer.from(JSON.stringify(obj));
   const head = Buffer.alloc(4);
@@ -39,7 +39,7 @@ function writeFrame(socket, obj) {
   return true;
 }
 
-function onFrames(socket, handler) {
+export function onFrames(socket, handler) {
   let buf = Buffer.alloc(0);
   socket.on('data', (chunk) => {
     buf = Buffer.concat([buf, chunk]);
