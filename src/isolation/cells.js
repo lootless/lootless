@@ -12,13 +12,14 @@ import path from 'node:path';
 import { HttpError } from '../errors.js';
 import { positiveInt } from '../ratelimit.js';
 import { minimalEnv, sanitizeLogText, assertNoSecretsReadable } from './util.js';
+import { remoteLauncher } from './remote.js';
 
 const SHARD_RUNTIME = fileURLToPath(new URL('./shard-runtime.js', import.meta.url));
 const ISOLATION_DIR = fileURLToPath(new URL('.', import.meta.url));
 const SRC_DIR = fileURLToPath(new URL('..', import.meta.url));
 const KEYS = new Set([
   'module', 'allowRead', 'shards', 'cellMemoryMb', 'externalMemoryMb', 'maxCellsPerShard', 'shardMemoryMb',
-  'idleMs', 'maxRequests', 'timeoutMs', 'maxMessageBytes', 'logBytes', 'log', 'wasm', 'watchdogMs', 'warmCells',
+  'idleMs', 'maxRequests', 'timeoutMs', 'maxMessageBytes', 'logBytes', 'log', 'wasm', 'watchdogMs', 'warmCells', 'remote',
 ]);
 
 /** djb2: 세션 → 샤드 배정 (사용자는 세션 값을 고를 수 없다: 세션 = 인증된 사용자 id) */
@@ -36,6 +37,7 @@ export class CellPool {
   #shards;
   #seq = 0;
   #closed = false;
+  #launch;
 
   constructor(options, { issue, broker, onEvent }) {
     for (const k of Object.keys(options)) if (!KEYS.has(k)) throw new Error(`[lootless] unknown cell pool option "${k}"`);
@@ -63,6 +65,8 @@ export class CellPool {
       log: options.log ?? ((line) => process.stderr.write(`${line}\n`)),
     };
     if (!Number.isSafeInteger(this.#o.warmCells) || this.#o.warmCells < 0) throw new TypeError('[lootless] cells.warmCells must be a non-negative integer');
+    if (options.remote !== undefined && typeof options.remote !== 'string') throw new TypeError('[lootless] cells.remote must be a socket path');
+    this.#launch = options.remote ? remoteLauncher(options.remote) : null;
     this.#issue = issue;
     this.#broker = broker;
     this.#onEvent = onEvent;
@@ -79,10 +83,12 @@ export class CellPool {
 
   #spawn(index) {
     const o = this.#o;
-    const child = fork(SHARD_RUNTIME, [pathToFileURL(o.modulePath).href, JSON.stringify({
+    const shardConfig = {
       cellMemoryMb: o.cellMemoryMb, externalMemoryMb: o.externalMemoryMb, maxCells: o.maxCellsPerShard,
       idleMs: o.idleMs, maxRequests: o.maxRequests, logBytes: o.logBytes, watchdogMs: o.watchdogMs, wasm: o.wasm, warmCells: o.warmCells,
-    })], {
+    };
+    // 원격 모드: 실행 플래그는 샌드박스 호스트가 자기 설정으로 만든다
+    const child = this.#launch ? this.#launch('shard', o.modulePath, shardConfig) : fork(SHARD_RUNTIME, [pathToFileURL(o.modulePath).href, JSON.stringify(shardConfig)], {
       env: minimalEnv(),
       execArgv: [
         '--permission',

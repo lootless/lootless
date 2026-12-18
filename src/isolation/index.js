@@ -41,5 +41,6 @@ export function createIsolation({ capability = {}, onEvent = () => {} } = {}) {
 
 export { SandboxPool } from './pool.js';
 export { CellPool } from './cells.js';
+export { startSandboxHost } from './remote.js';
 export { Broker, BrokerError } from './broker.js';
 export { CapabilityIssuer, CapabilityVerifier, CapabilityError } from './capability.js';

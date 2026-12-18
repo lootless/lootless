@@ -8,10 +8,11 @@ import path from 'node:path';
 import { HttpError } from '../errors.js';
 import { positiveInt } from '../ratelimit.js';
 import { assertNoSecretsReadable } from './util.js';
+import { remoteLauncher } from './remote.js';
 
 const RUNTIME = fileURLToPath(new URL('./runtime.js', import.meta.url));
 const SRC_DIR = fileURLToPath(new URL('..', import.meta.url));
-const POOL_KEYS = new Set(['module', 'allowRead', 'size', 'maxRequests', 'idleMs', 'timeoutMs', 'maxMessageBytes', 'env', 'memoryLimitMb', 'logBytes', 'log']);
+const POOL_KEYS = new Set(['module', 'allowRead', 'size', 'maxRequests', 'idleMs', 'timeoutMs', 'maxMessageBytes', 'env', 'memoryLimitMb', 'logBytes', 'log', 'remote']);
 let sandboxSeq = 0;
 
 /** Windows에서 node.exe 기동에 필요한 최소 변수만. 시크릿이 될 수 있는 값은 넣지 않는다. */
@@ -33,6 +34,7 @@ export class SandboxPool {
   #reqSeq = 0;
   #closed = false;
   #sweeper;
+  #launch;
 
   constructor(options, { issue, broker, onEvent }) {
     for (const k of Object.keys(options)) if (!POOL_KEYS.has(k)) throw new Error(`[lootless] unknown sandbox pool option "${k}"`);
@@ -54,6 +56,9 @@ export class SandboxPool {
       logBytes: positiveInt('pool.logBytes', options.logBytes ?? 16 * 1024),
       log: options.log ?? ((line) => process.stderr.write(`${line}\n`)),
     };
+    // remote: 원격 샌드박스 호스트의 소켓 경로 (네트워크 없는 컨테이너에서 실행; src/isolation/remote.js)
+    if (options.remote !== undefined && typeof options.remote !== 'string') throw new TypeError('[lootless] pool.remote must be a socket path');
+    this.#launch = options.remote ? remoteLauncher(options.remote) : null;
     if (typeof this.#opts.log !== 'function') throw new TypeError('[lootless] pool.log must be a function');
     if (!Number.isSafeInteger(this.#opts.size) || this.#opts.size < 0) throw new TypeError('[lootless] pool.size must be a non-negative integer');
     this.#issue = issue;
@@ -79,12 +84,15 @@ export class SandboxPool {
       ...this.#opts.allowRead.map((p) => `--allow-fs-read=${p}`),
       `--max-old-space-size=${this.#opts.memoryLimitMb}`,
     ];
-    const child = fork(RUNTIME, [pathToFileURL(this.#opts.modulePath).href], {
-      env: this.#opts.env,
-      execArgv,
-      serialization: 'json',
-      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
-    });
+    // 원격 모드: 실행 플래그는 샌드박스 호스트가 자기 설정으로 만든다 (여기서 계산한 execArgv는 쓰지 않음)
+    const child = this.#launch
+      ? this.#launch('sandbox', this.#opts.modulePath)
+      : fork(RUNTIME, [pathToFileURL(this.#opts.modulePath).href], {
+          env: this.#opts.env,
+          execArgv,
+          serialization: 'json',
+          stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+        });
     const sb = { id: ++sandboxSeq, child, session: null, requests: 0, lastUsed: Date.now(), pending: new Map(), dead: false, logLeft: this.#opts.logBytes };
     for (const stream of [child.stdout, child.stderr]) stream.on('data', (chunk) => this.#log(sb, chunk));
     sb.ready = new Promise((resolve, reject) => {

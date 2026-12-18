@@ -28,8 +28,9 @@ const chan = __wt.parentPort
  * @param {string} o.tier                     표시용 이름
  * @param {(iso, logs) => object} o.makePool  iso.pool(...) 또는 iso.cells(...)
  * @param {boolean} o.offHeapBombContained    Buffer 폭탄을 막을 수 있는 등급인지
+ * @param {boolean} [o.networkContained]      샌드박스가 네트워크 없는 환경(OS 계층)에서 도는지
  */
-export function defineAttackSuite({ tier, makePool, offHeapBombContained }) {
+export function defineAttackSuite({ tier, makePool, offHeapBombContained, networkContained = false }) {
   describe(`[${tier}] RCE 공격 시나리오`, () => {
     const secretDir = mkdtempSync(path.join(tmpdir(), 'lootless-secret-'));
     const SECRET_FILE = path.join(secretDir, '.env');
@@ -179,8 +180,11 @@ export function defineAttackSuite({ tier, makePool, offHeapBombContained }) {
       '힙 바깥 메모리 폭탄 (Buffer): 감시자가 그 샌드박스만 종료',
       offHeapBombContained ? {} : { todo: '프로세스 등급은 Node만으로 자식 프로세스의 힙 바깥 메모리를 제한할 수 없다. OS 계층(cgroup, Job Object) 필요 — docs/ARCHITECTURE.md §3.3' },
       async () => {
+        // 타임아웃(3초)으로 끝나는 것과 구별한다: 메모리 방어가 동작하면 훨씬 빨리 종료돼야 한다
+        const t0 = Date.now();
         const r = await attack('globalThis.k = []; for (;;) { k.push(Buffer.alloc(32 * 2 ** 20, 1)); await new Promise((r) => setTimeout(r, 5)); }');
         assert.equal(r.status, 503);
+        assert.ok(Date.now() - t0 < 2_000, `메모리 방어가 아니라 타임아웃으로 끝남 (${Date.now() - t0}ms)`);
         assert.equal((await t.request('GET', '/notes', { headers: as(2) })).status, 200);
       },
     );
@@ -201,11 +205,25 @@ export function defineAttackSuite({ tier, makePool, offHeapBombContained }) {
     });
 
     test(
-      '⚠ 외부 네트워크 접근 차단',
-      { todo: 'Node 24 권한 모델에는 네트워크 제한이 없다. OS 계층(Linux netns, 컨테이너 --network none) 필요 — docs/ARCHITECTURE.md §3.3' },
+      '네트워크 차단: 앱 서버(내부 서비스)와 외부 모두 닿지 않는다',
+      networkContained ? {} : { todo: 'Node 권한 모델에는 네트워크 제한이 없다. OS 계층 필요: 원격 샌드박스 호스트를 --network none 컨테이너에서 실행 (test/os/, docs/ARCHITECTURE.md §3.7)' },
       async () => {
-        const r = await attack(`try { await fetch('http://127.0.0.1:9/'); return 'reachable'; } catch (e) { return e.cause?.code ?? e.message; }`);
-        assert.equal(r.json, 'ERR_ACCESS_DENIED');
+        // 실제로 떠 있는 이 테스트 앱 서버가 대상이다 (빈 포트는 원래 접속이 안 되므로 의미 없음).
+        // fetch가 아니라 raw TCP로 시험한다: 셀에서는 WebAssembly 봉인 때문에 fetch(undici의 wasm 파서)가 실패해 거짓 통과가 난다.
+        const targets = [['127.0.0.1', t.port], ['app', t.port], ['1.1.1.1', 80]];
+        const r = await attack(`
+          const net = process.getBuiltinModule('node:net');
+          const out = {};
+          for (const [host, port] of ${JSON.stringify(targets)}) {
+            out[host + ':' + port] = await new Promise((res) => {
+              const s = net.connect({ host, port, timeout: 1500 });
+              s.on('connect', () => { s.destroy(); res('reachable'); });
+              s.on('timeout', () => { s.destroy(); res('timeout'); });
+              s.on('error', (e) => res(e.code ?? e.message));
+            });
+          }
+          return out;`);
+        for (const [u, v] of Object.entries(r.json)) assert.ok(!String(v).startsWith('reachable'), `${u}: ${v}`);
       },
     );
   });

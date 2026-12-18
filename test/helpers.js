@@ -12,6 +12,7 @@ export async function start(configure, options = {}) {
   const port = server.address().port;
   return {
     app,
+    port,
     close: () => new Promise((r) => server.close(r)),
     /** 헤더(Host 포함)를 자유롭게 지정할 수 있는 저수준 요청 */
     request(method, path, { headers = {}, body } = {}) {

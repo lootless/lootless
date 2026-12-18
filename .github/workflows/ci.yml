@@ -38,3 +38,16 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
       - run: npm test
+
+  # OS 계층 격리: 원격 샌드박스 호스트를 --network none + 메모리 상한 컨테이너에서 실행하고 공격 스위트를 돌린다.
+  # 일반 테스트에서 todo인 네트워크 차단·힙 바깥 메모리 제한을 여기서 실제로 검증한다.
+  os-isolation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: npm run test:os
+      - if: always()
+        run: docker compose -f test/os/compose.yaml down -v

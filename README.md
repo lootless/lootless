@@ -121,13 +121,25 @@ app.get('/notes', { isolate: { pool, handler: 'listNotes', ops: ['notes.list'] }
 - 토큰을 위조해 다른 사용자 데이터 요청
 - 백도어를 심어 다른 사용자 요청 가로채기
 
-> ⚠ OS 계층이 필요한 것: 외부 네트워크 차단(Node 권한 모델에 없음), 프로세스 등급의 힙 바깥 메모리(Buffer) 제한.
+### 운영 배포: 네트워크 없는 샌드박스 호스트
+
+Node 권한 모델은 네트워크를 막지 못하고, 힙 바깥 메모리(Buffer)도 제한하지 못합니다. 그래서 운영에서는 샌드박스를 **네트워크 없는 별도 컨테이너**에서 띄웁니다.
+
+```js
+// 앱 컨테이너
+iso.pool({ module, remote: '/run/lootless/host.sock' });   // 또는 iso.cells({ ..., remote })
+// 샌드박스 호스트 컨테이너 (--network none, mem_limit)
+startSandboxHost({ socketPath: '/run/lootless/host.sock', appDir: '/app/handlers' });
+```
+
+권장 설정은 [`test/os/compose.yaml`](test/os/compose.yaml)에 있고, `npm run test:os`가 이 구성에서 공격 스위트를 돌려 네트워크 차단과 메모리 폭탄 차단을 검증합니다.
 > 설계와 성능 측정은 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)를 참고하세요.
 
 ## 실행
 
 ```bash
-npm test          # 78개 테스트 (보안 회귀 + 두 격리 등급 공격 시나리오 + API 표면 감사)
+npm test          # 107개 테스트 (보안 회귀, 두 격리 등급 × 로컬·원격 공격 시나리오, API 표면 감사)
+npm run test:os   # Docker: 네트워크 없는 샌드박스 호스트에서 공격 스위트 (네트워크·메모리 격리 검증)
 npm run bench     # 격리 계층 성능 측정
 npm run example   # 방명록 예제 → http://localhost:3000
 ```
