@@ -117,6 +117,19 @@ export class WasmPool {
     return this.#broker.accessOf(op);
   }
 
+  /** For permission reports: { access, scope, resource? } of a granted op, the tier, and every op the broker knows */
+  describeOp(op) {
+    return this.#broker.describe(op);
+  }
+
+  opNames() {
+    return this.#broker.names();
+  }
+
+  get tier() {
+    return 'wasm';
+  }
+
   /** Every request already gets a fresh runtime; nothing to release. */
   release() {}
 

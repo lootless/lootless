@@ -75,6 +75,19 @@ export class SandboxPool {
     return this.#broker.accessOf(op);
   }
 
+  /** For permission reports: { access, scope, resource? } of a granted op, the tier, and every op the broker knows */
+  describeOp(op) {
+    return this.#broker.describe(op);
+  }
+
+  opNames() {
+    return this.#broker.names();
+  }
+
+  get tier() {
+    return 'process';
+  }
+
   /** Dispose of the sandbox assigned to a session (fresh sandboxes, transformers) */
   release(session) {
     const sb = this.#bySession.get(session);

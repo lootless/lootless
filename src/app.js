@@ -580,10 +580,58 @@ export class App {
     res.end(payload);
   }
 
+  // ── Permission report ──
+
+  /**
+   * What every isolated route may do, and what looks risky. Printed in development when the server starts.
+   *   [{ method, path, tier, handler, fresh, ops: [{ op, access, scope, resource? }], warnings: [] }]
+   * plus { unused: [...] }: ops defined on a broker but granted to no route.
+   */
+  permissions() {
+    const routes = [];
+    const granted = new Set();
+    const known = new Set();
+    for (const r of this.#routes) {
+      const iso = r.options.isolate;
+      if (!iso) continue;
+      const pool = iso.pool;
+      for (const op of pool.opNames?.() ?? []) known.add(op);
+      const ops = iso.ops.map((op) => ({ op, ...(pool.describeOp?.(op) ?? { access: pool.accessOf(op) }) }));
+      for (const o of ops) granted.add(o.op);
+      const warnings = [];
+      const writes = ops.filter((o) => o.access === 'write');
+      if (!iso.fresh && writes.length > 0 && ops.some((o) => o.access === 'read' && o.scope === 'shared')) {
+        warnings.push('reads data other users wrote and holds write ops in a reused sandbox: a stored payload could act with this user\'s write access. Use fresh: true, or a transformer for the shared data');
+      }
+      for (const o of writes) if (o.scope === 'shared') warnings.push(`${o.op} writes shared data: make sure it cannot change what other users wrote`);
+      if (ops.length > 5) warnings.push(`grants ${ops.length} ops: a route should hold only the ops its handler uses`);
+      routes.push({ method: r.method, path: r.pattern, tier: pool.tier ?? 'unknown', handler: iso.handler, fresh: iso.fresh === true, ops, warnings });
+    }
+    routes.unused = [...known].filter((op) => !granted.has(op)).sort();
+    return routes;
+  }
+
+  /** The permission report as text (one block per route). */
+  formatPermissions() {
+    const report = this.permissions();
+    const lines = [];
+    for (const r of report) {
+      lines.push(`${r.method} ${r.path}  [${r.tier}${r.fresh ? ', fresh' : ''}] handler ${r.handler}`);
+      for (const o of r.ops) lines.push(`    ${o.op.padEnd(28)} ${(o.access ?? '?').padEnd(5)} ${o.scope ?? ''}${o.resource ? ` (resource ${o.resource})` : ''}`);
+      for (const w of r.warnings) lines.push(`    ! ${w}`);
+    }
+    if (report.unused.length) lines.push(`unused ops (granted to no route): ${report.unused.join(', ')}`);
+    return lines.join('\n');
+  }
+
   // ── Server ──
 
   /** Binds to 127.0.0.1 by default. Exposing externally requires an explicit host. */
   listen(port = 3000, host = '127.0.0.1') {
+    if (this.dev) {
+      const text = this.formatPermissions();
+      if (text) this.logger.info?.(`[lootless] isolated routes and their permissions:\n${text}`);
+    }
     const server = http.createServer(
       { requestTimeout: 30_000, headersTimeout: 10_000, maxHeaderSize: 16 * 1024, keepAliveTimeout: 5_000 },
       this.handle,

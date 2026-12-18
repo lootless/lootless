@@ -3,6 +3,7 @@
 // and scope (whose data) is set by the signed capability's sub, not by any value the sandbox claims.
 import { toSchema, validate } from '../validate.js';
 import { CapabilityError } from './capability.js';
+import { defineResource } from './resource.js';
 
 const OP_NAME = /^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*){0,3}$/;
 const DEFINE_KEYS = new Set(['access', 'owner', 'shared', 'args']);
@@ -66,6 +67,33 @@ export class Broker {
 
   has(name) {
     return this.#ops.has(name);
+  }
+
+  /**
+   * Define list / get / create / update / delete ops for a table, scoped to the capability's user by construction.
+   *   broker.resource('notes', { db: dbAdapters.sqlite(db), owner: 'owner_id', columns: { title: s.string({ max: 200 }) } })
+   * Returns the op names. See resource.js.
+   */
+  resource(name, options) {
+    const { ops, id } = defineResource(this, name, options);
+    for (const op of ops) Object.assign(this.#ops.get(op), { resource: name, resourceId: id });
+    return ops;
+  }
+
+  get hasVault() {
+    return this.#vault !== null;
+  }
+
+  /** { access, scope: 'owner' | 'shared', resource? } for permission reports; undefined for unknown ops */
+  describe(name) {
+    const d = this.#ops.get(name);
+    if (!d) return undefined;
+    return { access: d.access, scope: d.owner ? 'owner' : 'shared', ...(d.resource ? { resource: d.resource, id: d.resourceId } : {}) };
+  }
+
+  /** Every defined op name */
+  names() {
+    return [...this.#ops.keys()];
   }
 
   /** 'read' | 'write' | undefined (unknown op) */

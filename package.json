@@ -30,7 +30,8 @@
     "./isolation": "./src/isolation/index.js",
     "./cluster": "./src/cluster.js",
     "./shield": "./src/shield.js",
-    "./vault": "./src/vault.js"
+    "./vault": "./src/vault.js",
+    "./testing": "./src/testing.js"
   },
   "bin": {
     "lootless-shield": "bin/lootless-shield.js",

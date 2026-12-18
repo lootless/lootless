@@ -163,6 +163,53 @@ const md = iso.transformer({ module: new URL('./render.js', import.meta.url) });
 const html = await md.run('renderMarkdown', comment.text);   // no capability, no persistence
 ```
 
+### Resources: broker ops without hand-written queries
+
+Isolation moves authorization into broker functions, and a broker query missing `AND owner = ?` is still an IDOR. For the common case, a table whose rows belong to one user, let Lootless write the queries:
+
+```js
+import { createIsolation, dbAdapters } from 'lootless/isolation';
+import { DatabaseSync } from 'node:sqlite';
+
+iso.broker.resource('notes', {
+  db: dbAdapters.sqlite(new DatabaseSync('app.db')),   // or dbAdapters.pg(pool), dbAdapters.mysql(pool)
+  owner: 'owner_id',                                    // the column holding the user id
+  columns: { title: s.string({ max: 200 }), body: s.string({ max: 10_000 }).optional() },
+  encrypted: ['body'],                                  // sealed with the user's Vault key (field "notes.body")
+  list: { limit: 100, orderBy: 'created_at', desc: true },
+  select: ['created_at'],                               // read-only columns to return
+});
+// defines notes.list, notes.get, notes.create, notes.update, notes.delete (pick with ops: [...])
+```
+
+- Every generated query carries the owner condition, bound to the capability's user. There is no way to write one without it.
+- Only declared columns are selected or written: a `password_hash` in the same table is never returned, and the owner and id cannot be set by the caller. Ids are generated UUIDs.
+- Values are always bound parameters; table and column names are checked once, at startup, and quoted for the dialect.
+- The broker's `owner` check still runs on every result.
+
+Write broker functions by hand for anything else (shared data, joins, aggregates).
+
+### Checking permissions
+
+`app.permissions()` lists, for every isolated route, the tier and each granted op with its access and scope, and flags risky grants: a reused sandbox that reads other users' data while holding write ops (a stored payload could act with the user's write access), ops that write shared data, routes granted more than five ops, and ops granted to no route. In development the report is printed when the server starts.
+
+`lootless/testing` checks the rest in your test suite:
+
+```js
+import { asUser, checkCrossUser } from 'lootless/testing';
+
+await asUser(iso, 'alice').call('notes.create', { title: 'hi' });          // call an op as a user, with a real capability
+
+// seed data as one user, then read, change, and delete it as another
+assert.deepEqual((await checkCrossUser(iso, { resource: 'notes', sample: { title: 'private', body: 'diary' } })).problems, []);
+
+// hand-written ops: seed, then try each op as the other user; a result containing the marker is a leak
+await checkCrossUser(iso, {
+  seed: (owner, marker) => owner.call('orders.create', { note: marker }),
+  attempts: [{ op: 'orders.get', args: (order) => ({ id: order.id }) }, { op: 'orders.search', args: { q: 'lootless-marker' } }],
+});
+```
+
 ### What isolation does not cover
 
 - **Second-order payloads.** A payload stored in shared data (a comment, a message, an uploaded file) runs in the *victim's* sandbox with the *victim's* capability when the victim's handler processes it. It cannot reach other users, but it can use whatever the route grants. A read route holds only read ops, and on the sandbox host sandboxes cannot open sockets (not even loopback), so there is no channel out. In a shared (non-fresh) sandbox, though, the payload can wait for the victim's later write requests and reuse them. The attack suite includes a control test that demonstrates exactly this. Use `fresh` or a transformer for any route that interprets other users' data.
@@ -283,7 +330,7 @@ Limits: Shield is a filter, not isolation. A vulnerability whose request looks n
 ## Running
 
 ```bash
-npm test          # 238 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
+npm test          # 248 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
 npm run test:os   # Docker: attack suite against a network-less sandbox host (network and memory isolation)
 npm run bench     # isolation performance
 npm run bench:per-request   # per-request isolation: wasm vs cell vs process

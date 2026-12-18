@@ -107,6 +107,19 @@ export class CellPool {
     return this.#broker.accessOf(op);
   }
 
+  /** For permission reports: { access, scope, resource? } of a granted op, the tier, and every op the broker knows */
+  describeOp(op) {
+    return this.#broker.describe(op);
+  }
+
+  opNames() {
+    return this.#broker.names();
+  }
+
+  get tier() {
+    return 'cell';
+  }
+
   /** Dispose of the cell assigned to a session (fresh sandboxes, transformers) */
   release(session) {
     const shard = this.#placed(session);

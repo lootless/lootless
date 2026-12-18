@@ -86,4 +86,5 @@ export { CellPool } from './cells.js';
 export { WasmPool, ENGINE_SHA256 } from './wasm.js';
 export { startSandboxHost } from './remote.js';
 export { Broker, BrokerError } from './broker.js';
+export { dbAdapters } from './resource.js';
 export { CapabilityIssuer, CapabilityVerifier, CapabilityError } from './capability.js';
