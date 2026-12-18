@@ -163,6 +163,24 @@ for (const mode of ['local', 'remote']) {
       await rejectsWith(v2.for('alice').open('notes.text', 'r', sealed), 'no_key'); // but nothing stays cached
     });
 
+    // Found by an internal audit (2026-12-18): a request in flight during key rotation stored the re-wrapped key after
+    // forget() had deleted it, reviving the user's data.
+    test('forget racing a lazy re-wrap does not revive the key', async () => {
+      const inner = memoryKeyStore();
+      let replacing = null;
+      const store = { ...inner, replace: async (sub, w) => { replacing?.(); await new Promise((r) => setTimeout(r, 50)); return inner.replace(sub, w); } };
+      const sealed = await (await make({ store: inner })).for('alice').seal('notes.text', 'r', 'old diary');
+      const rotated = await make({ keys: [{ id: 'k2', key: K2 }, { id: 'k1', key: K1 }], store });
+      const started = new Promise((r) => (replacing = r));
+      const opening = rotated.for('alice').open('notes.text', 'r', sealed).catch((e) => e.reason);
+      await started; // the re-wrapped key is being written
+      await rotated.forget('alice');
+      await opening;
+      await new Promise((r) => setTimeout(r, 80));
+      assert.deepEqual(inner.entries(), [], 'the forgotten key is not written back');
+      await rejectsWith((await make({ keys: [{ id: 'k2', key: K2 }], store: inner })).for('alice').open('notes.text', 'r', sealed), 'no_key');
+    });
+
     test('key rotation: old data opens with the new key list and is re-wrapped lazily', async () => {
       const store = memoryKeyStore();
       const events = [];
@@ -271,6 +289,86 @@ describe('vault key server', () => {
     await assert.rejects(victim.for('a').seal('n.t', 'r', 'TOP SECRET'), (e) => e.reason === 'keyd_auth_failed');
     await victim.close();
     assert.ok(!received.join('').includes('TOP SECRET'));
+  });
+
+  test('forget reaches other app instances and restored backups at once', async () => {
+    const socketPath = sockPath();
+    const server = await startKeyServer({ socketPath, token: TOKEN, keys: [{ id: 'k1', key: K1 }], fields: { 'n.t': {} }, logger: quiet });
+    const store = memoryKeyStore();
+    const a = createVault({ remote: { socketPath, token: TOKEN }, store });
+    const b = createVault({ remote: { socketPath, token: TOKEN }, store });
+    closers.push(() => server.close(), () => a.close(), () => b.close());
+    const sealed = await a.for('u').seal('n.t', 'r', 'gone');
+    assert.equal(await b.for('u').open('n.t', 'r', sealed), 'gone'); // b now caches the wrapped key
+    const backup = await store.get('u');
+    await a.forget('u');
+    await rejectsWith(b.for('u').open('n.t', 'r', sealed), 'key_forgotten');
+    await store.replace('u', backup); // a backup restored
+    await rejectsWith(createVault({ remote: { socketPath, token: TOKEN }, store }).for('u').open('n.t', 'r', sealed), 'key_forgotten');
+  });
+
+  // Found by an internal audit (2026-12-18): the token proof was not bound to the session, so a process relaying the
+  // handshake read every value in clear. Frames after the handshake are now encrypted under session keys.
+  test('a relay between the app and the key server sees no values', async () => {
+    const real = sockPath();
+    const relayPath = sockPath();
+    const server = await startKeyServer({ socketPath: real, token: TOKEN, keys: [{ id: 'k1', key: K1 }], fields: { 'n.t': {} }, logger: quiet });
+    const seen = { up: [], down: [] };
+    const relay = net.createServer((c) => {
+      const up = net.connect(real);
+      c.on('data', (d) => { seen.up.push(d); up.write(d); });
+      up.on('data', (d) => { seen.down.push(d); c.write(d); });
+      c.on('error', () => {});
+      up.on('error', () => {});
+      c.on('close', () => up.destroy());
+      up.on('close', () => c.destroy());
+    });
+    await new Promise((r) => relay.listen(relayPath, r));
+    const vault = createVault({ remote: { socketPath: relayPath, token: TOKEN }, store: memoryKeyStore() });
+    closers.push(() => server.close(), () => new Promise((r) => relay.close(r)), () => vault.close());
+    const sealed = await vault.for('u').seal('n.t', 'r', 'TOP-SECRET-PLAINTEXT');
+    assert.equal(await vault.for('u').open('n.t', 'r', sealed), 'TOP-SECRET-PLAINTEXT');
+    // decode every frame in both directions, including base64 payloads, and look for the value
+    for (const chunks of [seen.up, seen.down]) {
+      let buf = Buffer.concat(chunks);
+      let frames = 0;
+      while (buf.length >= 4) {
+        const len = buf.readUInt32BE(0);
+        const frame = JSON.parse(buf.subarray(4, 4 + len).toString('utf8'));
+        buf = buf.subarray(4 + len);
+        frames++;
+        const text = JSON.stringify(frame) + (typeof frame.c === 'string' ? Buffer.from(frame.c, 'base64url').toString('latin1') : '');
+        assert.ok(!text.includes('TOP-SECRET') && !text.includes('"op"'), 'values and requests are not readable on the wire');
+      }
+      assert.ok(frames >= 3);
+    }
+  });
+
+  // Found by an internal audit (2026-12-18): unauthenticated connections could each buffer a 4MB frame.
+  test('unauthenticated connections cannot make the key server buffer data', async () => {
+    const socketPath = sockPath();
+    const server = await startKeyServer({ socketPath, token: TOKEN, keys: [{ id: 'k1', key: K1 }], fields: { 'n.t': {} }, logger: quiet });
+    closers.push(() => server.close());
+    const closedWithin = (send) => new Promise((resolve) => {
+      const s = net.createConnection(socketPath);
+      const t0 = Date.now();
+      s.on('error', () => {});
+      s.resume(); // read what the server sends, so its close is seen
+      s.on('connect', () => send(s));
+      s.on('close', () => resolve(Date.now() - t0));
+    });
+    const head = Buffer.alloc(4);
+    head.writeUInt32BE(1_000_000);
+    assert.ok((await closedWithin((s) => s.write(Buffer.concat([head, Buffer.alloc(1024)])))) < 1_000, 'a large frame before authentication is cut off');
+    // idle connections that never authenticate: only a few may wait at once, and none for long
+    const idle = Array.from({ length: 24 }, () => closedWithin(() => {}));
+    const times = await Promise.all(idle);
+    assert.ok(times.filter((t) => t < 500).length >= 8, 'connections beyond the unauthenticated limit are dropped at once');
+    assert.ok(Math.max(...times) < 3_500, 'unauthenticated connections time out');
+    // and the server still serves
+    const vault = createVault({ remote: { socketPath, token: TOKEN }, store: memoryKeyStore() });
+    closers.push(() => vault.close());
+    assert.equal(await vault.for('u').open('n.t', 'r', await vault.for('u').seal('n.t', 'r', 1)), 1);
   });
 
   test('the app reconnects after the key server restarts', async () => {

@@ -88,7 +88,11 @@ export class Broker {
     }
     if (expectSid !== undefined && cap.sid !== expectSid) throw this.#deny('session_mismatch', { op, sub: cap.sub });
     const args = validate(def.args, rawArgs ?? {});
-    const result = await def.fn(cap, args, Object.freeze({ vault: this.#vault ? this.#vault.for(cap.sub) : null }));
+    const vault = this.#vault;
+    let scoped;
+    // created on first use, so ops that do not use the vault never depend on it
+    const ctx = Object.freeze({ get vault() { return vault ? (scoped ??= vault.for(cap.sub)) : null; } });
+    const result = await def.fn(cap, args, ctx);
     if (def.owner) this.#checkOwnership(op, def.owner, cap, result);
     return result;
   }

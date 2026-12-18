@@ -7,7 +7,8 @@
 //   column, or user's record does not open.
 // - A vault scoped to one user (vault.for(sub), and the vault a broker op receives) holds only that user's key, so a
 //   broker query that returns someone else's row yields an error, not their data.
-// - Deleting a user's wrapped DEK (forget) makes their data unreadable everywhere, backups included.
+// - forget() deletes a user's wrapped DEK, and the key server refuses every copy of it while it runs (other app
+//   instances' caches, restored backups). Retiring the KEK that wrapped old backups makes them unreadable for good.
 // - Blind indexes (HMAC) allow equality lookups without storing the value. They reveal which rows share a value.
 //
 // Where the keys live:
@@ -20,14 +21,13 @@
 //
 // Only Node's built-in primitives are used: AES-256-GCM, HKDF-SHA256, HMAC-SHA256.
 import net from 'node:net';
-import { createCipheriv, createDecipheriv, createHmac, hkdfSync, randomBytes } from 'node:crypto';
-import { rmSync, chmodSync } from 'node:fs';
+import { createCipheriv, createDecipheriv, createHash, createHmac, hkdfSync, randomBytes } from 'node:crypto';
+import { rmSync, chmodSync, lstatSync } from 'node:fs';
 import { positiveInt } from './ratelimit.js';
 import { safeEqual } from './crypto.js';
-import { writeFrame, onFrames } from './isolation/remote.js';
 
 const VAULT_KEYS = new Set(['keys', 'indexKey', 'fields', 'remote', 'store', 'cache', 'onEvent', 'env', 'unsafeLocal']);
-const SERVER_KEYS = new Set(['socketPath', 'token', 'keys', 'indexKey', 'fields', 'limits', 'cache', 'onEvent', 'logger']);
+const SERVER_KEYS = new Set(['socketPath', 'token', 'keys', 'indexKey', 'fields', 'limits', 'cache', 'onEvent', 'logger', 'maxConnections']);
 const REMOTE_KEYS = new Set(['socketPath', 'token', 'timeoutMs']);
 const FIELD_KEYS = new Set(['index', 'normalize', 'pad']);
 const CACHE_KEYS = new Set(['max', 'ttlMs']);
@@ -43,7 +43,8 @@ const ENVELOPE = /^lv1\.([A-Za-z0-9_-]{16})\.([A-Za-z0-9_-]{22,})$/;
 const WRAPPED = /^ldk1\.([A-Za-z0-9_-]{1,32})\.([A-Za-z0-9_-]{16})\.([A-Za-z0-9_-]{64})$/;
 const MAX_ID = 256;
 const MAX_VALUE = 1024 * 1024;
-const OPEN_FAILURES = new Set(['malformed', 'open_failed', 'no_key', 'malformed_key', 'unknown_kek', 'key_unwrap_failed']);
+const OPEN_FAILURES = new Set(['malformed', 'open_failed', 'no_key', 'malformed_key', 'unknown_kek', 'key_unwrap_failed', 'key_forgotten']);
+const MAX_FORGOTTEN = 100_000;
 
 export class VaultError extends Error {
   constructor(reason, { status = 500, detail } = {}) {
@@ -122,6 +123,8 @@ class KeyCore {
   #cache = new Map();
   #cacheMax;
   #cacheTtl;
+  /** hashes of wrapped keys deleted by forget(): copies cached by other app instances stop working at once */
+  #forgotten = new Set();
 
   constructor({ keys, indexKey, fields, cache = {} }) {
     if (!Array.isArray(keys) || keys.length === 0) throw new TypeError('[lootless] vault keys must be a non-empty array of { id, key }, current key first');
@@ -207,11 +210,19 @@ class KeyCore {
     return b64(createHmac('sha256', f.indexKey).update(String(f.normalize(value))).digest().subarray(0, 16));
   }
 
-  forget(sub) {
+  forget(sub, wrapped = []) {
     this.#cache.delete(sub);
+    for (const w of wrapped) {
+      if (typeof w !== 'string') continue;
+      this.#forgotten.add(createHash('sha256').update(w).digest('base64url'));
+      if (this.#forgotten.size > MAX_FORGOTTEN) this.#forgotten.delete(this.#forgotten.values().next().value);
+    }
   }
 
   #dek(sub, wrapped) {
+    if (typeof wrapped === 'string' && this.#forgotten.size > 0 && this.#forgotten.has(createHash('sha256').update(wrapped).digest('base64url'))) {
+      throw new VaultError('key_forgotten');
+    }
     const hit = this.#cache.get(sub);
     if (hit && hit.wrapped === wrapped && hit.until > Date.now()) {
       this.#cache.delete(sub); // refresh LRU position
@@ -258,7 +269,7 @@ function localBackend(core) {
         case 'rewrap': return core.rewrap(a.sub, a.wrapped);
         case 'index': return { index: core.index(a.field, a.value) };
         case 'forget':
-          core.forget(a.sub);
+          core.forget(a.sub, a.wrapped);
           return {};
         default: throw new VaultError('unknown_op');
       }
@@ -268,9 +279,86 @@ function localBackend(core) {
 }
 
 // ───────── Key server ─────────
+//
+// Protocol over a Unix socket (named pipe on Windows): 4-byte length + JSON frames.
+//   server → hello { nonce: Ns }
+//   client → auth  { nonce: Nc, mac: HMAC(token, client | Ns | Nc) }
+//   server → ok    { mac: HMAC(token, server | Ns | Nc) }
+// Then every frame is { c } = AES-256-GCM under per-direction keys from HKDF(token, Ns | Nc) with counter nonces, so a
+// process that relays the handshake between the app and the key server can neither read nor alter what follows.
 
 const HELLO = 'lootless:keyd:v1';
-const proof = (token, role, nonce) => createHmac('sha256', token).update(`${HELLO}:${role}:${nonce}`).digest('base64url');
+const PREAUTH_FRAME = 512;
+const MAX_FRAME = 4 * MAX_VALUE;
+const MAX_PREAUTH = 16;
+const proof = (token, role, ns, nc) => createHmac('sha256', token).update(`${HELLO}:${role}:${ns}:${nc}`).digest('base64url');
+
+function sessionKeys(token, ns, nc) {
+  const k = Buffer.from(hkdfSync('sha256', token, Buffer.from(`${ns}:${nc}`), `${HELLO}:session`, 64));
+  return { toServer: k.subarray(0, 32), toClient: k.subarray(32) };
+}
+
+/** One direction of an established session: strictly ordered frames, so the counter is the nonce. */
+class Lane {
+  #key;
+  #n = 0n;
+  constructor(key) {
+    this.#key = key;
+  }
+  #nonce() {
+    const nonce = Buffer.alloc(12);
+    nonce.writeBigUInt64BE(this.#n++, 4);
+    return nonce;
+  }
+  seal(obj) {
+    const c = createCipheriv('aes-256-gcm', this.#key, this.#nonce());
+    return { c: b64(Buffer.concat([c.update(JSON.stringify(obj)), c.final(), c.getAuthTag()])) };
+  }
+  open(frame) {
+    if (typeof frame?.c !== 'string') throw new Error('plaintext frame');
+    const body = unb64(frame.c);
+    if (body.length < 16) throw new Error('short frame');
+    const d = createDecipheriv('aes-256-gcm', this.#key, this.#nonce());
+    d.setAuthTag(body.subarray(body.length - 16));
+    return JSON.parse(Buffer.concat([d.update(body.subarray(0, body.length - 16)), d.final()]).toString('utf8'));
+  }
+}
+
+function sendFrame(socket, obj) {
+  if (socket.destroyed) return false;
+  const body = Buffer.from(JSON.stringify(obj));
+  const head = Buffer.alloc(4);
+  head.writeUInt32BE(body.length);
+  socket.write(Buffer.concat([head, body]));
+  return true;
+}
+
+/** Frame reader: limit() bounds each frame (small before authentication); a frame is copied once, when complete. */
+function readFrames(socket, limit, handler) {
+  let chunks = [];
+  let size = 0;
+  socket.on('data', (chunk) => {
+    chunks.push(chunk);
+    size += chunk.length;
+    while (size >= 4 && !socket.destroyed) {
+      if (chunks[0].length < 4) chunks = [Buffer.concat(chunks)];
+      const len = chunks[0].readUInt32BE(0);
+      if (len > limit()) return socket.destroy();
+      if (size < 4 + len) return;
+      const all = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
+      const rest = all.subarray(4 + len);
+      let msg;
+      try {
+        msg = JSON.parse(all.subarray(4, 4 + len).toString('utf8'));
+      } catch {
+        return socket.destroy();
+      }
+      chunks = rest.length ? [rest] : [];
+      size = rest.length;
+      handler(msg);
+    }
+  });
+}
 
 /** Fixed one-minute windows: distinct users, operations per user, and index lookups. */
 class Limits {
@@ -327,18 +415,23 @@ class Limits {
 const str = (v, max) => typeof v === 'string' && v.length > 0 && v.length <= max;
 
 /**
- * Run the key server: a separate process (ideally its own container) that holds every key. See bin/lootless-keyd.js.
+ * Run the key server: a separate process (ideally its own container and user) that holds every key. See
+ * bin/lootless-keyd.js. Put the socket in a directory only the key server's user can write to.
  *
  *   await startKeyServer({ socketPath: '/run/lootless/keyd.sock', token, keys: [{ id: 'k1', key }], indexKey, fields })
  */
 export async function startKeyServer(options) {
   checkKeys(options, SERVER_KEYS, 'key server');
-  const { socketPath, logger = console } = options;
+  const { socketPath } = options;
   if (!str(socketPath, 1024)) throw new TypeError('[lootless] key server: socketPath is required');
+  const logger = options.logger ?? console;
+  if (typeof logger !== 'object' || logger === null) throw new TypeError('[lootless] key server: logger must be an object');
+  if (options.onEvent !== undefined && typeof options.onEvent !== 'function') throw new TypeError('[lootless] key server: onEvent must be a function');
   const token = toKey(options.token, 'key server token');
   const onEvent = options.onEvent ?? ((e) => logger.warn?.(`[lootless] keyd ${JSON.stringify(e)}`));
   const core = new KeyCore({ keys: options.keys, indexKey: options.indexKey, fields: options.fields, cache: options.cache });
   const limits = new Limits(options.limits ?? {}, onEvent);
+  const maxConnections = positiveInt('key server maxConnections', options.maxConnections ?? 64);
 
   const handle = (m) => {
     const sub = m.sub === undefined ? undefined : idOf(m.sub, 'user id');
@@ -348,53 +441,86 @@ export async function startKeyServer(options) {
       case 'open': limits.user(sub); return core.open(sub, m.wrapped, m.field, idOf(m.recordId, 'record id'), m.envelope);
       case 'rewrap': limits.user(sub); return core.rewrap(sub, m.wrapped);
       case 'index': limits.index(); return { index: core.index(m.field, m.value) };
-      case 'forget': core.forget(sub); return {};
-      case 'current': return { current: core.current };
+      case 'forget': core.forget(sub, Array.isArray(m.wrapped) ? m.wrapped.slice(0, 8) : []); return {};
       default: throw new VaultError('unknown_op');
     }
   };
 
+  let preauth = 0;
   const sockets = new Set();
   const server = net.createServer((socket) => {
+    if (preauth >= MAX_PREAUTH) return socket.destroy();
+    preauth++;
     sockets.add(socket);
-    socket.on('close', () => sockets.delete(socket));
-    const nonce = randomBytes(16).toString('base64url');
-    let authed = false;
-    const timer = setTimeout(() => socket.destroy(), 5_000);
+    const ns = randomBytes(16).toString('base64url');
+    let lanes = null;
+    const leavePreauth = () => {
+      if (lanes === null && preauth > 0) preauth--;
+    };
+    const timer = setTimeout(() => socket.destroy(), 2_000);
     socket.on('error', () => {});
-    socket.on('close', () => clearTimeout(timer));
-    writeFrame(socket, { t: 'hello', nonce });
-    onFrames(socket, (m) => {
-      if (!authed) {
-        // The client proves it holds the token; then the server proves it too, so a process that grabbed the
-        // socket path cannot pose as the key server and collect values.
-        if (m?.t !== 'auth' || !str(m.mac, 64) || !str(m.nonce, 64) || !safeEqual(m.mac, proof(token, 'client', nonce))) {
+    socket.on('close', () => {
+      clearTimeout(timer);
+      sockets.delete(socket);
+      leavePreauth();
+    });
+    sendFrame(socket, { t: 'hello', nonce: ns });
+    readFrames(socket, () => (lanes ? MAX_FRAME : PREAUTH_FRAME), (m) => {
+      if (!lanes) {
+        if (m?.t !== 'auth' || !str(m.mac, 64) || !str(m.nonce, 64) || !safeEqual(m.mac, proof(token, 'client', ns, m.nonce))) {
           onEvent({ type: 'vault_keyd_auth_failed' });
           return socket.destroy();
         }
-        authed = true;
+        leavePreauth();
+        const k = sessionKeys(token, ns, m.nonce);
+        lanes = { in: new Lane(k.toServer), out: new Lane(k.toClient) };
         clearTimeout(timer);
-        return writeFrame(socket, { t: 'ok', mac: proof(token, 'server', m.nonce) });
+        return sendFrame(socket, { t: 'ok', mac: proof(token, 'server', ns, m.nonce) });
       }
-      if (!m || typeof m !== 'object' || !Number.isSafeInteger(m.id)) return socket.destroy();
+      let req;
+      try {
+        req = lanes.in.open(m);
+      } catch {
+        onEvent({ type: 'vault_keyd_frame_rejected' });
+        return socket.destroy();
+      }
+      if (!req || typeof req !== 'object' || !Number.isSafeInteger(req.id)) return socket.destroy();
       let reply;
       try {
-        reply = { id: m.id, ok: true, ...handle(m) };
+        reply = { id: req.id, ok: true, ...handle(req) };
       } catch (e) {
         if (e instanceof VaultError) {
-          if (OPEN_FAILURES.has(e.reason)) onEvent({ type: 'vault_open_failed', reason: e.reason, sub: m.sub, field: m.field });
-          reply = { id: m.id, ok: false, reason: e.reason, status: e.status, detail: e.message.slice(7) };
-        } else reply = { id: m.id, ok: false, reason: 'bad_request', status: 400, detail: String(e?.message ?? e).slice(0, 200) };
+          if (OPEN_FAILURES.has(e.reason)) onEvent({ type: 'vault_open_failed', reason: e.reason, sub: req.sub, field: req.field });
+          reply = { id: req.id, ok: false, reason: e.reason, status: e.status, detail: e.message.slice(7) };
+        } else reply = { id: req.id, ok: false, reason: 'bad_request', status: 400, detail: String(e?.message ?? e).slice(0, 200) };
       }
-      writeFrame(socket, reply);
+      sendFrame(socket, lanes.out.seal(reply));
     });
   });
+  server.maxConnections = maxConnections;
 
+  if (process.platform !== 'win32') {
+    let st = null;
+    try {
+      st = lstatSync(socketPath);
+    } catch {
+      /* not there */
+    }
+    if (st && !st.isSocket()) throw new Error(`[lootless] key server: ${socketPath} exists and is not a socket`);
+    if (st) rmSync(socketPath, { force: true });
+  }
   await new Promise((resolve, reject) => {
-    if (process.platform !== 'win32') rmSync(socketPath, { force: true });
-    server.once('error', reject);
+    // created owner-only from the start (no window between bind and chmod)
+    const umask = process.platform === 'win32' ? null : process.umask(0o177);
+    server.once('error', (e) => {
+      if (umask !== null) process.umask(umask);
+      reject(e);
+    });
     server.listen(socketPath, () => {
-      if (process.platform !== 'win32') chmodSync(socketPath, 0o600);
+      if (umask !== null) {
+        process.umask(umask);
+        chmodSync(socketPath, 0o600);
+      }
       resolve();
     });
   });
@@ -407,7 +533,7 @@ export async function startKeyServer(options) {
   };
 }
 
-/** App side of the key server: one authenticated connection, requests matched by id, reconnects on demand. */
+/** App side of the key server: one authenticated, encrypted connection; requests matched by id; reconnects on demand. */
 function remoteBackend(options) {
   checkKeys(options, REMOTE_KEYS, 'vault.remote');
   if (!str(options.socketPath, 1024)) throw new TypeError('[lootless] vault.remote.socketPath is required');
@@ -420,8 +546,9 @@ function remoteBackend(options) {
 
   const connect = () => new Promise((resolve, reject) => {
     const socket = net.createConnection(options.socketPath);
-    const myNonce = randomBytes(16).toString('base64url');
-    let ready = false;
+    const nc = randomBytes(16).toString('base64url');
+    let ns = null;
+    let lanes = null;
     const fail = (reason) => {
       socket.destroy();
       reject(new VaultError(reason, { status: 503 }));
@@ -430,7 +557,7 @@ function remoteBackend(options) {
     socket.on('error', () => {});
     socket.on('close', () => {
       clearTimeout(timer);
-      if (!ready) fail('keyd_unavailable');
+      if (!lanes) fail('keyd_unavailable');
       if (conn?.socket === socket) conn = null;
       for (const [id, p] of pending) {
         if (p.socket !== socket) continue;
@@ -439,29 +566,45 @@ function remoteBackend(options) {
         p.reject(new VaultError('keyd_unavailable', { status: 503 }));
       }
     });
-    onFrames(socket, (m) => {
-      if (!ready) {
-        if (m?.t === 'hello' && str(m.nonce, 64)) return writeFrame(socket, { t: 'auth', mac: proof(token, 'client', m.nonce), nonce: myNonce });
-        if (m?.t === 'ok' && str(m.mac, 64) && safeEqual(m.mac, proof(token, 'server', myNonce))) {
-          ready = true;
+    readFrames(socket, () => (lanes ? MAX_FRAME : PREAUTH_FRAME), (m) => {
+      if (!lanes) {
+        if (ns === null && m?.t === 'hello' && str(m.nonce, 64)) {
+          ns = m.nonce;
+          return sendFrame(socket, { t: 'auth', nonce: nc, mac: proof(token, 'client', ns, nc) });
+        }
+        if (ns !== null && m?.t === 'ok' && str(m.mac, 64) && safeEqual(m.mac, proof(token, 'server', ns, nc))) {
+          const k = sessionKeys(token, ns, nc);
+          lanes = { out: new Lane(k.toServer), in: new Lane(k.toClient) };
           clearTimeout(timer);
-          return resolve({ socket });
+          return resolve({ socket, lanes });
         }
         return fail('keyd_auth_failed');
       }
-      const p = pending.get(m?.id);
+      let reply;
+      try {
+        reply = lanes.in.open(m);
+      } catch {
+        return socket.destroy(); // pending calls are rejected on close
+      }
+      const p = pending.get(reply?.id);
       if (!p) return;
-      pending.delete(m.id);
+      pending.delete(reply.id);
       clearTimeout(p.timer);
-      if (m.ok === true) p.resolve(m);
-      else p.reject(new VaultError(String(m.reason ?? 'error'), { status: m.status === 503 || m.status === 413 || m.status === 400 ? m.status : 500, detail: typeof m.detail === 'string' ? m.detail : undefined }));
+      if (reply.ok === true) p.resolve(reply);
+      else p.reject(new VaultError(String(reply.reason ?? 'error'), { status: [400, 413, 503].includes(reply.status) ? reply.status : 500, detail: typeof reply.detail === 'string' ? reply.detail : undefined }));
     });
   });
 
   let connecting = null;
   const get = async () => {
     if (conn) return conn;
-    connecting ??= connect().then((c) => (conn = c)).finally(() => (connecting = null));
+    connecting ??= connect().then((c) => {
+      if (closed) {
+        c.socket.end();
+        throw new VaultError('closed', { status: 503 });
+      }
+      return (conn = c);
+    }).finally(() => (connecting = null));
     return connecting;
   };
 
@@ -469,6 +612,7 @@ function remoteBackend(options) {
     async call(op, args) {
       if (closed) throw new VaultError('closed', { status: 503 });
       const c = await get();
+      if (closed) throw new VaultError('closed', { status: 503 });
       const id = ++seq;
       return new Promise((resolve, reject) => {
         const timer = setTimeout(() => {
@@ -476,7 +620,7 @@ function remoteBackend(options) {
           reject(new VaultError('keyd_timeout', { status: 503 }));
         }, timeoutMs);
         pending.set(id, { resolve, reject, timer, socket: c.socket });
-        if (!writeFrame(c.socket, { id, op, ...args })) {
+        if (!sendFrame(c.socket, c.lanes.out.seal({ id, op, ...args }))) {
           pending.delete(id);
           clearTimeout(timer);
           reject(new VaultError('keyd_unavailable', { status: 503 }));
@@ -486,6 +630,7 @@ function remoteBackend(options) {
     async close() {
       closed = true;
       conn?.socket.end();
+      conn = null;
     },
   };
 }
@@ -549,19 +694,22 @@ export class Vault {
   async forget(sub) {
     const user = idOf(sub, 'user id');
     this.#generation++;
+    const wrapped = new Set([this.#cache.get(user)?.wrapped, await this.#store.get(user)].filter((w) => typeof w === 'string'));
     this.#cache.delete(user);
     await this.#store.delete(user);
     this.#cache.delete(user);
-    await this.#call('forget', { sub: user });
+    // The key server refuses these wrapped keys from now on, so copies cached by other app instances stop working.
+    await this.#call('forget', { sub: user, wrapped: [...wrapped] });
     this.#onEvent({ type: 'vault_key_forgotten', sub: user });
   }
 
   /** Re-wrap a user's key under the current KEK (also done whenever an older one is used). */
   async rewrap(sub) {
     const user = idOf(sub, 'user id');
+    const generation = this.#generation;
     this.#cache.delete(user);
     const wrapped = await this.#wrapped(user, false);
-    if (wrapped) await this.#after(user, await this.#call('rewrap', { sub: user, wrapped }));
+    if (wrapped) await this.#after(user, await this.#call('rewrap', { sub: user, wrapped }), generation);
   }
 
   async close() {
@@ -582,29 +730,33 @@ export class Vault {
     if (value === undefined) throw new TypeError('[lootless] vault.seal: value is undefined');
     if (value === null) return null;
     if (JSON.stringify(value) === undefined) throw new TypeError('[lootless] vault.seal: value is not JSON-serializable');
+    const generation = this.#generation;
     const wrapped = await this.#wrapped(user, true);
     const r = await this.#call('seal', { sub: user, wrapped, field, recordId: rec, value });
-    await this.#after(user, r);
+    await this.#after(user, r, generation);
     return r.envelope;
   }
 
   async #open(user, field, recordId, envelope) {
     const rec = idOf(recordId, 'record id');
     if (envelope === null) return null;
+    const generation = this.#generation;
     const wrapped = await this.#wrapped(user, false);
     if (!wrapped) {
       this.#onEvent({ type: 'vault_open_failed', reason: 'no_key', sub: user, field });
       throw new VaultError('no_key');
     }
     const r = await this.#call('open', { sub: user, wrapped, field, recordId: rec, envelope });
-    await this.#after(user, r);
+    await this.#after(user, r, generation);
     return r.value;
   }
 
-  /** Store a key the backend re-wrapped under the current KEK. */
-  async #after(user, r) {
-    if (!r.rewrapped) return;
+  /** Store a key the backend re-wrapped under the current KEK, unless forget() ran meanwhile (it would revive the key). */
+  async #after(user, r, generation) {
+    if (!r.rewrapped || generation !== this.#generation) return;
     await this.#store.replace(user, r.rewrapped);
+    // forget() may have run while the store was writing: undo our write if it is still the one in place
+    if (generation !== this.#generation && (await this.#store.get(user)) === r.rewrapped) await this.#store.delete(user);
     this.#cache.delete(user);
     this.#onEvent({ type: 'vault_key_rewrapped', sub: user, from: r.from });
   }
