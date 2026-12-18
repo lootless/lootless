@@ -2,6 +2,8 @@
 #
 # Supply-chain rules (from compromised-package incidents: stolen maintainer tokens, poisoned CI):
 # - npm trusted publishing (OIDC): no long-lived npm token exists anywhere
+# - staged publishing: CI can only stage a version; a maintainer approves it with 2FA on npm before it goes
+#   live, so a compromised workflow or GitHub account alone cannot release
 # - provenance: the package records which commit and workflow built it
 # - the "npm" environment requires a human approval before this job runs
 # - tests and the wasm engine hash check must pass, and the tag must match package.json
@@ -38,4 +40,5 @@ jobs:
           expected=$(grep -oE "ENGINE_SHA256 = '[0-9a-f]{64}'" src/isolation/wasm-engine.js | grep -oE '[0-9a-f]{64}')
           echo "$expected  src/isolation/vendor/quickjs.wasm" | sha256sum -c -
       - run: npm test
-      - run: npm publish --provenance --access public
+      - name: Stage the release (a maintainer approves it on npm with 2FA)
+        run: npm stage publish . --provenance --access public

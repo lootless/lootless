@@ -10,7 +10,7 @@ The name: *loot* + *-less*. Instead of promising a wall that stops every attack,
 npm install lootless
 ```
 
-Releases are published from GitHub Actions with npm trusted publishing (no long-lived tokens) and provenance, after a manual approval. Verify with `npm audit signatures`.
+Releases are built by GitHub Actions with npm trusted publishing (no long-lived tokens) and provenance, and staged: each version goes live only after a maintainer approves it with 2FA. Verify with `npm audit signatures`.
 
 > The safe way should be the easiest way. The dangerous way should require typing the word `unsafe`.
 
