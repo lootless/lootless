@@ -151,6 +151,26 @@ describe('shield', () => {
     assert.equal((await request(port, 'POST', '/j', { headers: { 'content-type': 'application/json' }, body: deep })).status, 400);
   });
 
+  // Found by an internal audit (2026-12-18)
+  test('bodies are inspected on every method, encoded bodies are refused, and Connection cannot drop end-to-end headers', async () => {
+    const before = seen.length;
+    // body parsers commonly parse bodies on GET too
+    assert.equal((await request(port, 'GET', '/j', { headers: { 'content-type': 'application/json' }, body: '{\"__proto__\":{\"admin\":true}}' })).status, 400);
+    // apps configured for extra JSON types
+    assert.equal((await request(port, 'POST', '/j', { headers: { 'content-type': 'text/json' }, body: '{\"__proto__\":1}' })).status, 400);
+    // a deflated form body would be inflated and parsed by the app, unseen by Shield
+    const { deflateSync } = await import('node:zlib');
+    const packed = deflateSync('a=1&__proto__[isAdmin]=1');
+    assert.equal((await request(port, 'POST', '/f', { headers: { 'content-type': 'application/x-www-form-urlencoded', 'content-encoding': 'deflate' }, body: packed })).status, 415);
+    assert.equal(seen.length, before);
+    // Connection: host, cookie must not strip the validated Host or other end-to-end headers
+    const r = await request(port, 'GET', '/conn', { headers: { connection: 'host, cookie, x-drop-me', cookie: 'sid=1', 'x-drop-me': '1' } });
+    assert.equal(r.status, 200);
+    assert.equal(last().headers.host, HOST);
+    assert.equal(last().headers.cookie, 'sid=1');
+    assert.equal(last().headers['x-drop-me'], undefined);
+  });
+
   test('clean JSON and form bodies pass through byte for byte', async () => {
     const body = '{"name":"lee","tags":["a","b"],"nested":{"constructorName":"x"}}';
     const r = await request(port, 'POST', '/j', { headers: { 'content-type': 'application/json' }, body });
@@ -269,5 +289,13 @@ describe('shield: upstream failures and config', () => {
     assert.throws(() => createShield({ upstream: 'http://127.0.0.1:1/api', env: 'test' }), /plain/);
     assert.throws(() => createShield({ upstream: 'http://127.0.0.1:1', env: 'test', allowedOrigins: ['*'] }), /exact https/);
     assert.throws(() => createShield({ env: 'test' }), /upstream/);
+    // no env and no NODE_ENV: production, so allowedHosts is required
+    const saved = process.env.NODE_ENV;
+    delete process.env.NODE_ENV;
+    try {
+      assert.throws(() => createShield({ upstream: 'http://127.0.0.1:1' }), /allowedHosts/);
+    } finally {
+      if (saved !== undefined) process.env.NODE_ENV = saved;
+    }
   });
 });

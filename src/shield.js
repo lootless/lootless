@@ -32,8 +32,11 @@ const SUSPICIOUS_REQUEST = /^(x-middleware-.*|x-nextjs-.*|x-invoke-.*|x-original
 const SPOOFABLE_REQUEST = /^(x-forwarded-.*|forwarded|x-real-ip|x-client-ip|true-client-ip|cf-connecting-ip|fastly-client-ip|x-cluster-client-ip)$/;
 const LEAKY_RESPONSE = /^(server|x-powered-by|x-aspnet-version|x-aspnetmvc-version|x-runtime|x-middleware-.*)$/;
 const POLLUTION_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
-const JSON_TYPE = /^application\/(.+\+)?json\s*(;|$)/i;
-const FORM_TYPE = /^application\/x-www-form-urlencoded\s*(;|$)/i;
+// Broad on purpose: apps often configure their parsers for extra types (text/json, application/csp-report, ...)
+const JSON_TYPE = /json/i;
+const FORM_TYPE = /x-www-form-urlencoded/i;
+// Connection may name hop-by-hop headers to drop, but never these: dropping them changes what the app sees
+const END_TO_END = new Set(['host', 'content-type', 'content-length', 'cookie', 'authorization', 'origin', 'referer', 'sec-fetch-site', 'sec-fetch-mode', 'sec-fetch-dest', 'user-agent', 'accept']);
 
 class Reject extends Error {
   constructor(status, message, event, detail) {
@@ -121,7 +124,7 @@ export class Shield {
 
   constructor(options = {}) {
     checkKeys('shield', options, KEYS);
-    const env = options.env ?? process.env.NODE_ENV ?? 'development';
+    const env = options.env ?? process.env.NODE_ENV ?? 'production'; // fail closed when nothing says otherwise
     const dev = env === 'development' || env === 'test';
     if (options.upstream === undefined) throw new Error('[lootless] shield.upstream is required');
     this.#upstream = parseUpstream(options.upstream);
@@ -228,7 +231,7 @@ export class Shield {
   #forwardHeaders(req, bodyLength) {
     const out = {};
     const suspicious = [];
-    const listed = new Set(String(req.headers.connection ?? '').toLowerCase().split(',').map((s) => s.trim()).filter(Boolean));
+    const listed = new Set(String(req.headers.connection ?? '').toLowerCase().split(',').map((s) => s.trim()).filter((h) => h && !END_TO_END.has(h)));
     for (const [k, v] of Object.entries(req.headers)) {
       if (HOP_BY_HOP.has(k) || listed.has(k) || SPOOFABLE_REQUEST.test(k)) continue;
       if (SUSPICIOUS_REQUEST.test(k)) {
@@ -238,6 +241,7 @@ export class Shield {
       out[k] = v;
     }
     if (suspicious.length) this.#event('header_stripped', req, suspicious.join(',').slice(0, 200));
+    out.host = req.headers.host; // the validated Host, always
     out['x-forwarded-for'] = this.#clientIp(req);
     out['x-forwarded-proto'] = this.#secure(req) ? 'https' : 'http';
     out['x-forwarded-host'] = req.headers.host;
@@ -324,7 +328,11 @@ export class Shield {
         }
       }
       const type = String(req.headers['content-type'] ?? '');
-      const inspect = this.#o.pollutionGuard && !SAFE_METHODS.has(req.method) && (JSON_TYPE.test(type) || FORM_TYPE.test(type));
+      const hasBody = req.headers['content-length'] !== undefined ? req.headers['content-length'] !== '0' : req.headers['transfer-encoding'] !== undefined;
+      const inspect = this.#o.pollutionGuard && hasBody && (JSON_TYPE.test(type) || FORM_TYPE.test(type));
+      // A compressed body cannot be inspected, and apps that inflate request bodies would parse what Shield never saw
+      const encoding = String(req.headers['content-encoding'] ?? 'identity').trim().toLowerCase();
+      if (this.#o.pollutionGuard && hasBody && encoding !== 'identity') throw new Reject(415, 'Encoded request bodies are not accepted', 'encoded_body_rejected', encoding.slice(0, 40));
       let body;
       if (inspect) {
         body = await this.#readBody(req);
