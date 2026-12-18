@@ -6,5 +6,8 @@ coverage/
 !.env.example
 .DS_Store
 Thumbs.db
-# Raw research notes (sub-research output). Curated results are in reports/
+# Raw research notes (sub-research output)
 research_notes/
+
+# Internal design notes and research (not published)
+internal/

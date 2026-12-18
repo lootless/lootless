@@ -161,7 +161,7 @@ startSandboxHost({ socketPath: '/run/lootless/host.sock', appDir: '/app/handlers
 
 The recommended settings are in [`test/os/compose.yaml`](test/os/compose.yaml). `npm run test:os` runs the attack suite in that setup and verifies that network access and memory bombs are contained.
 
-Design and measurements: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md). The research behind the design: [`reports/web-framework-vulnerabilities-2023-2026.md`](reports/web-framework-vulnerabilities-2023-2026.md).
+Every security claim above is backed by a test in [`test/`](test/); the attack scenarios are in [`test/attack-suite.js`](test/attack-suite.js).
 
 ## Running
 

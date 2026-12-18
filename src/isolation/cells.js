@@ -67,7 +67,7 @@ export class CellPool {
     if (!Number.isSafeInteger(this.#o.warmCells) || this.#o.warmCells < 0) throw new TypeError('[lootless] cells.warmCells must be a non-negative integer');
     if (options.remote !== undefined && typeof options.remote !== 'string') throw new TypeError('[lootless] cells.remote must be a socket path');
     this.#launch = options.remote ? remoteLauncher(options.remote) : null;
-    if (production && !options.remote && options.unsafeLocal !== true) throw new Error('[lootless] local isolation is not a security boundary in production: the Node permission model does not stop malicious code. Run sandboxes on a remote sandbox host (remote: socketPath, see docs/ARCHITECTURE.md §3.7), or pass unsafeLocal: true to accept the risk');
+    if (production && !options.remote && options.unsafeLocal !== true) throw new Error('[lootless] local isolation is not a security boundary in production: the Node permission model does not stop malicious code. Run sandboxes on a remote sandbox host (remote: socketPath; see the README section "Production: a sandbox host without a network"), or pass unsafeLocal: true to accept the risk');
     this.#issue = issue;
     this.#broker = broker;
     this.#onEvent = onEvent;

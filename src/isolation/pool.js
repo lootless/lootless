@@ -59,7 +59,7 @@ export class SandboxPool {
     // remote: socket path of the remote sandbox host (runs in a container with no network; src/isolation/remote.js)
     if (options.remote !== undefined && typeof options.remote !== 'string') throw new TypeError('[lootless] pool.remote must be a socket path');
     this.#launch = options.remote ? remoteLauncher(options.remote) : null;
-    if (production && !options.remote && options.unsafeLocal !== true) throw new Error('[lootless] local isolation is not a security boundary in production: the Node permission model does not stop malicious code. Run sandboxes on a remote sandbox host (remote: socketPath, see docs/ARCHITECTURE.md §3.7), or pass unsafeLocal: true to accept the risk');
+    if (production && !options.remote && options.unsafeLocal !== true) throw new Error('[lootless] local isolation is not a security boundary in production: the Node permission model does not stop malicious code. Run sandboxes on a remote sandbox host (remote: socketPath; see the README section "Production: a sandbox host without a network"), or pass unsafeLocal: true to accept the risk');
     if (typeof this.#opts.log !== 'function') throw new TypeError('[lootless] pool.log must be a function');
     if (!Number.isSafeInteger(this.#opts.size) || this.#opts.size < 0) throw new TypeError('[lootless] pool.size must be a non-negative integer');
     this.#issue = issue;

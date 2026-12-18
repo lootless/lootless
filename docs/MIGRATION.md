@@ -52,7 +52,7 @@ With `cookieDomain`, cookies use the `__Secure-` prefix and `Domain=example.com`
 
 ## Paths
 
-Paths containing `%2f`, `%5c`, `\`, null bytes, `..`, or `//` are rejected with 400 before routing. This is **kept**: parser differentials in path handling were the most common cause of authorization bypasses in the research behind Lootless (see `reports/web-framework-vulnerabilities-2023-2026.md`). If old URLs depend on encoded slashes, redirect them at your proxy or CDN.
+Paths containing `%2f`, `%5c`, `\`, null bytes, `..`, or `//` are rejected with 400 before routing. This is **kept**: parser differentials in path handling are one of the most common causes of authorization bypasses in recent framework CVEs. If old URLs depend on encoded slashes, redirect them at your proxy or CDN.
 
 ## Uploads and CORS
 
@@ -65,4 +65,4 @@ Paths containing `%2f`, `%5c`, `\`, null bytes, `..`, or `//` are rejected with 
 
 Express middleware does not run on Lootless. Authentication is a single `authenticate(ctx)` function; most Passport strategies reduce to verifying a session cookie or a bearer token there.
 
-If you cannot move an existing app, the planned **Shield mode** puts Lootless in front of it as a reverse proxy: strict parsing, normalization, Host validation, and security headers, without rewriting the app. See `docs/ARCHITECTURE.md` §3.1.
+If you cannot move an existing app, the planned **Shield mode** puts Lootless in front of it as a reverse proxy: strict parsing, normalization, Host validation, and security headers, without rewriting the app.

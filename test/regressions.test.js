@@ -1,4 +1,4 @@
-// Regression tests for the P0 defects reproduced in §6 of the research report (reports/web-framework-vulnerabilities-2023-2026.md).
+// Regression tests for P0 defects found in an internal review of the framework.
 // Each test notes a real CVE of the same class as the defect.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';

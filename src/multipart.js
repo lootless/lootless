@@ -1,6 +1,6 @@
 // Strict multipart/form-data parser for file uploads. Zero dependencies.
 //
-// Design lessons from multipart CVEs (reports/web-framework-vulnerabilities-2023-2026.md):
+// Design lessons from public multipart CVEs:
 // - multer: unhandled exceptions crashed the process → every malformed input here is an HttpError (400/413/415).
 // - python-multipart, Rack, Starlette: unbounded parsers and regex on attacker input → linear Buffer.indexOf scanning,
 //   hard caps on parts, headers, header bytes, fields, and files; no regex runs on large input.
