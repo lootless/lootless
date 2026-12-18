@@ -10,13 +10,14 @@ const handlers = (await import(workerData.handlerUrl)).default;
 const pendingCalls = new Map();
 let seq = 0;
 
-function brokerFor(cap) {
+// The cell never holds a capability: calls name the request, and the app attaches that request's capability.
+function brokerFor(req) {
   return Object.freeze({
     call(op, args) {
       return new Promise((resolve, reject) => {
         const id = ++seq;
         pendingCalls.set(id, { resolve, reject });
-        parentPort.postMessage({ t: 'call', id, cap, op, args });
+        parentPort.postMessage({ t: 'call', id, req, op, args });
       });
     },
   });
@@ -36,7 +37,7 @@ parentPort.on('message', async (m) => {
     try {
       const fn = handlers[handler];
       if (typeof fn !== 'function') throw Object.assign(new Error('no such handler'), { status: 500 });
-      const value = await fn({ ...request, broker: brokerFor(m.cap) });
+      const value = await fn({ ...request, broker: brokerFor(m.id) });
       parentPort.postMessage({ t: 'res', id: m.id, ok: true, value: value === undefined ? null : value });
     } catch (e) {
       const status = Number.isInteger(e?.status) && e.status >= 400 && e.status < 500 ? e.status : 500;

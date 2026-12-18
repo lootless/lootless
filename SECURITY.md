@@ -11,7 +11,7 @@ Use GitHub's private vulnerability reporting:
 
 Please include:
 - the affected version or commit,
-- the isolation tier involved (none / `pool` process tier / `cells` cell tier),
+- the component involved (framework / `wasm` tier / `pool` process tier / `cells` cell tier / sandbox host / Shield),
 - a minimal reproduction (an attack test in the style of `test/attack-suite.js` is ideal),
 - what an attacker gains (data of another user? a secret? DoS of other users?).
 
@@ -19,10 +19,11 @@ Please include:
 
 Lootless makes specific claims. Breaking any of them is in scope:
 
-1. **Isolation:** code running inside a sandbox (process or cell) obtains data, capabilities, or secrets beyond the capability of the request it is processing, or affects another user's sandbox. This includes payloads that persist in a `fresh` sandbox or a transformer, or that escape a transformer's lack of capability.
+1. **Isolation:** code running inside a sandbox (wasm, process, or cell) obtains data, capabilities, or secrets beyond the capability of the request it is processing, or affects another user's sandbox. This includes payloads that persist in a `fresh` sandbox or a transformer, or that escape a transformer's lack of capability.
 2. **Capability forgery:** a sandbox makes the broker act outside the scope of its signed capability (other user, other op, expired token, replay beyond limits).
 3. **Escape:** code in a cell reaches process-wide APIs that `src/isolation/seal.js` is meant to block, or code in any sandbox reads files, spawns processes, or reads environment secrets.
-4. **Secure defaults:** a framework default allows XSS, CSRF, injection, path traversal, open redirect, host header attacks, or fails open on bad configuration.
+4. **Shield:** a request shape Shield documents as blocked reaches the upstream app, or Shield leaks what it documents as hidden.
+5. **Secure defaults:** a framework default allows XSS, CSRF, injection, path traversal, open redirect, host header attacks, or fails open on bad configuration.
 
 ### Known limitations (not vulnerabilities, documented in the README under "What isolation does not cover")
 - Outbound network access from sandboxes, and off-heap memory limits for the process tier, require the OS layer (see the README section "Production: a sandbox host without a network"). Bypasses of the documented OS-layer recipe **are** in scope.

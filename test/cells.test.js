@@ -187,3 +187,47 @@ describe('startup safety check: configurations where the sandbox can read secret
     await iso.close();
   });
 });
+
+// Found by an internal audit (2026-12-18): cells share their shard's file-descriptor table, and the permission model does
+// not check operations on open descriptors. A cell read the shard's IPC descriptor directly, stole other users' request
+// bodies and capabilities, and wrote forged broker calls as them. The channel is now encrypted and authenticated, and
+// capabilities never enter the shard.
+describe('[cell] shard IPC channel', () => {
+  test('a cell reading and writing the IPC descriptor sees only ciphertext and cannot act as another user', async () => {
+    const events = [];
+    const iso = createIsolation({ env: 'test', onEvent: (e) => events.push(e) });
+    const notes = [{ id: 2, owner: '2', text: 'VICTIM PRIVATE DIARY' }];
+    iso.broker.define('notes.list', { access: 'read', owner: (r) => r.owner }, (cap) => notes.filter((n) => n.owner === cap.sub));
+    const cells = iso.cells({ module: HANDLERS, shards: 1, timeoutMs: 8_000, log: () => {} });
+    try {
+      await cells.warm();
+      const attacker = cells.run({ user: { id: 1 }, session: '1', handler: 'rce', ops: [], request: { body: { code: `
+        const fs = process.getBuiltinModule('node:fs');
+        const out = { raw: '' };
+        const buf = Buffer.alloc(1 << 16);
+        const end = Date.now() + 2500;
+        while (Date.now() < end && out.raw.length < 200000) {
+          try { const n = fs.readSync(3, buf, 0, buf.length, null); if (n > 0) out.raw += buf.toString('utf8', 0, n); }
+          catch (e) { if (e.code !== 'EAGAIN') { out.readError = e.code ?? e.message; break; } }
+        }
+        // forge a plaintext broker call as the victim, and a frame that looks encrypted
+        try {
+          fs.writeSync(3, JSON.stringify({ t: 'call', id: 424242, req: 2, session: '2', op: 'notes.list', args: {} }) + '\\n');
+          fs.writeSync(3, JSON.stringify({ t: 'x', c: Buffer.alloc(64).toString('base64') }) + '\\n');
+          out.wrote = true;
+        } catch (e) { out.writeError = e.code ?? e.message; }
+        return out;` } } }).catch((e) => ({ err: e.status }));
+      await new Promise((r) => setTimeout(r, 500));
+      const victim = cells.run({ user: { id: 2 }, session: '2', handler: 'listNotes', ops: ['notes.list'], request: { body: { password: 'correct horse battery staple' } } })
+        .catch((e) => ({ err: e.status }));
+      const [a, v] = await Promise.all([attacker, victim]);
+      const seen = JSON.stringify(a);
+      for (const secret of ['correct horse', 'v1.hcap', 'VICTIM PRIVATE DIARY', '"session":"2"']) assert.ok(!seen.includes(secret), `attacker saw ${secret}`);
+      // whatever reached the app from the attacker, it must not have produced the victim's data for anyone but the victim
+      assert.ok(!JSON.stringify(v).includes('DIARY') || (Array.isArray(v) && v.every((n) => n.owner === '2')));
+      if (a.wrote) assert.ok(events.some((e) => e.type === 'shard_channel_tampered'), 'forged frames must kill the shard');
+    } finally {
+      await iso.close();
+    }
+  });
+});

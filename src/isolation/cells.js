@@ -11,7 +11,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import path from 'node:path';
 import { HttpError } from '../errors.js';
 import { positiveInt } from '../ratelimit.js';
-import { minimalEnv, sanitizeLogText, assertNoSecretsReadable } from './util.js';
+import { minimalEnv, sanitizeLogText, assertNoSecretsReadable, sandboxStatus } from './util.js';
+import { SecureChannel } from './channel.js';
 import { remoteLauncher } from './remote.js';
 
 const SHARD_RUNTIME = fileURLToPath(new URL('./shard-runtime.js', import.meta.url));
@@ -116,7 +117,7 @@ export class CellPool {
       serialization: 'json',
       stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
     });
-    const shard = { index, child, sessions: new Set(), pending: new Map(), dead: false, logWindow: 0, logLeft: 0, logNotice: false };
+    const shard = { index, child, sessions: new Set(), pending: new Map(), dead: false, logWindow: 0, logLeft: 0, logNotice: false, channel: new SecureChannel('app') };
     for (const s of [child.stdout, child.stderr]) {
       s.on('data', (c) => {
         if (!this.#allowLog(shard, c.length)) return;
@@ -124,17 +125,11 @@ export class CellPool {
       });
     }
     shard.ready = new Promise((resolve, reject) => {
-      const onMsg = (m) => {
-        if (m?.t === 'ready') {
-          child.off('message', onMsg);
-          resolve();
-        }
-      };
-      child.on('message', onMsg);
+      shard.onReady = resolve;
       child.once('exit', (code) => reject(new Error(`shard exited during startup (code ${code})`)));
     });
     shard.ready.catch(() => {});
-    child.on('message', (m) => this.#onMessage(shard, m));
+    child.on('message', (frame) => this.#onFrame(shard, frame));
     child.on('exit', () => this.#onExit(shard));
     child.on('error', () => child.kill('SIGKILL'));
     return shard;
@@ -180,8 +175,8 @@ export class CellPool {
         this.#send(shard, { t: 'kill', session, reason: 'timeout' });
         reject(new HttpError(503, 'Service unavailable'));
       }, this.#o.timeoutMs);
-      shard.pending.set(id, { resolve, reject, timer });
-      if (!this.#send(shard, { t: 'req', id, session, cap, payload: { handler, user: { id: user.id }, ...request } })) {
+      shard.pending.set(id, { resolve, reject, timer, cap, session });
+      if (!this.#send(shard, { t: 'req', id, session, payload: { handler, user: { id: user.id }, ...request } })) {
         clearTimeout(timer);
         shard.pending.delete(id);
         reject(new HttpError(503, 'Service unavailable'));
@@ -192,10 +187,30 @@ export class CellPool {
   #send(shard, msg) {
     if (shard.dead || !shard.child.connected) return false;
     try {
-      shard.child.send(msg);
+      shard.child.send(shard.channel.seal(msg));
       return true;
     } catch {
       return false;
+    }
+  }
+
+  #onFrame(shard, frame) {
+    if (shard.dead) return;
+    try {
+      if (!shard.channel.established) {
+        if (frame?.t !== 'hello') throw new Error('expected hello');
+        shard.channel.establish(frame.pub);
+        shard.child.send({ t: 'hello', pub: shard.channel.publicKey });
+        return;
+      }
+      const m = shard.channel.open(frame);
+      if (m?.t === 'ready') return shard.onReady();
+      this.#onMessage(shard, m);
+    } catch {
+      // A forged, replayed, or garbled frame: a cell is writing to the shard's IPC descriptor. Kill the shard.
+      this.#onEvent({ type: 'shard_channel_tampered', shard: shard.index });
+      shard.dead = true;
+      shard.child.kill('SIGKILL');
     }
   }
 
@@ -207,14 +222,20 @@ export class CellPool {
       shard.pending.delete(m.id);
       clearTimeout(p.timer);
       if (m.ok === true) p.resolve(m.value ?? null);
-      else p.reject(new HttpError(m.status ?? 500, m.status && m.status < 500 ? 'Request failed' : undefined));
+      else {
+        const status = sandboxStatus(m.status);
+        p.reject(new HttpError(status, status < 500 ? 'Request failed' : undefined));
+      }
     } else if (m.t === 'call') {
       // The shard is not fully trusted either: the claimed session must actually be assigned to this shard and must equal cap.sid.
       let reply;
       try {
         if (typeof m.session !== 'string' || !shard.sessions.has(m.session)) throw Object.assign(new Error('session'), { status: 403, reason: 'session_not_on_shard' });
+        // the capability comes from the app's own record of that request, never from the shard
+        const req = shard.pending.get(m.req);
+        if (!req || req.session !== m.session) throw Object.assign(new Error('request'), { status: 403, reason: 'request_not_pending' });
         if (JSON.stringify(m.args ?? null).length > this.#o.maxMessageBytes) throw Object.assign(new Error('too large'), { status: 413 });
-        const value = await this.#broker.call(m.cap, m.op, m.args, { expectSid: m.session });
+        const value = await this.#broker.call(req.cap, m.op, m.args, { expectSid: m.session });
         reply = { t: 'ret', id: m.id, session: m.session, ok: true, value: value === undefined ? null : value };
       } catch (e) {
         const status = Number.isInteger(e?.status) ? e.status : 500;

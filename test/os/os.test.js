@@ -43,3 +43,40 @@ describe('[wasm] remote runner on the sandbox host', () => {
     }
   });
 });
+
+// Found by an internal audit (2026-12-18): --network none still leaves loopback, and the host's control socket is
+// reachable by any process of the same user. Sandboxes now start under lootless-nosocket (socket() denied).
+describe('[OS] sandboxes cannot open sockets', () => {
+  const probe = `
+    const net = process.getBuiltinModule('node:net');
+    const dgram = process.getBuiltinModule('node:dgram');
+    const out = {};
+    const attempt = (k, f) => new Promise((res) => {
+      try {
+        f((v) => { out[k] = v; res(); }, (e) => { out[k] = e?.code ?? String(e); res(); });
+      } catch (e) { out[k] = e?.code ?? String(e); res(); }
+      setTimeout(() => { out[k] ??= 'timeout'; res(); }, 2000);
+    });
+    await attempt('listenLoopback', (ok, err) => { const s = net.createServer(); s.on('error', err); s.listen(47123, '127.0.0.1', () => { s.close(); ok('LISTENING'); }); });
+    await attempt('connectLoopback', (ok, err) => { const s = net.connect(47123, '127.0.0.1', () => { s.destroy(); ok('CONNECTED'); }); s.on('error', err); });
+    await attempt('hostSocket', (ok, err) => { const s = net.connect(${JSON.stringify(SOCK)}, () => { s.destroy(); ok('CONNECTED'); }); s.on('error', err); });
+    await attempt('udp', (ok, err) => { const s = dgram.createSocket('udp4'); s.on('error', err); s.bind(47124, '127.0.0.1', () => { s.close(); ok('BOUND'); }); });
+    return out;`;
+
+  for (const tier of ['process', 'cell']) {
+    test(`${tier} tier: no loopback listeners or connections, no access to the host socket`, async () => {
+      const iso = createIsolation({ env: 'production' });
+      iso.broker.define('notes.list', { access: 'read', owner: (n) => n.owner }, () => []);
+      const pool = tier === 'process'
+        ? iso.pool({ module: HANDLERS, size: 1, timeoutMs: 8_000, log: () => {}, remote: SOCK })
+        : iso.cells({ module: HANDLERS, shards: 1, timeoutMs: 8_000, log: () => {}, remote: SOCK });
+      try {
+        await pool.warm();
+        const r = await pool.run({ user: { id: 1 }, session: '1', handler: 'rce', ops: [], request: { body: { code: probe } } });
+        for (const [k, v] of Object.entries(r)) assert.equal(v, 'EACCES', `${k}: ${v}`);
+      } finally {
+        await iso.close();
+      }
+    });
+  }
+});

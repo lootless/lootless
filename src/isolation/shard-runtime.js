@@ -6,6 +6,7 @@
 // (the host checks that a session the shard claims is actually assigned to that shard).
 import { Worker } from 'node:worker_threads';
 import { sanitizeLogText } from './util.js';
+import { SecureChannel } from './channel.js';
 
 const KEEP_ENV = new Set(['SystemRoot', 'SYSTEMROOT', 'windir']);
 for (const k of Object.keys(process.env)) if (!KEEP_ENV.has(k)) delete process.env[k];
@@ -22,8 +23,12 @@ const cells = new Map();
 const warm = [];
 let cellSeq = 0;
 
+// Cells can read and write this process's IPC descriptor directly (shared fd table), so everything on it is encrypted
+// and authenticated. The handshake completes before any cell exists. See channel.js.
+const channel = new SecureChannel('shard');
+
 function send(m) {
-  if (process.connected) process.send(m);
+  if (process.connected && channel.established) process.send(channel.seal(m));
 }
 
 function log(cell, chunk) {
@@ -85,9 +90,12 @@ function onCellMessage(cell, m) {
     cell.pending.delete(m.id);
     send({ t: 'res', id: m.id, ok: m.ok === true, value: m.value, status: m.status, error: m.error });
     if (cell.requests >= cfg.maxRequests && cell.pending.size === 0) destroy(cell, 'max_requests');
+  } else if (m.t === 'call' && cell.pending.has(m.req)) {
+    // attach the session from the shard's own assignment info, not from a value the cell claims; the app attaches the
+    // capability for that request (capabilities never enter the shard)
+    send({ t: 'call', id: m.id, req: m.req, session: cell.session, op: m.op, args: m.args });
   } else if (m.t === 'call') {
-    // attach the session from the shard's own assignment info, not from a value the cell claims
-    send({ t: 'call', id: m.id, session: cell.session, cap: m.cap, op: m.op, args: m.args });
+    cell.worker.postMessage({ t: 'ret', id: m.id, ok: false, status: 403, error: 'request_not_pending' });
   }
 }
 
@@ -101,7 +109,20 @@ function evictIdle() {
   return false;
 }
 
-process.on('message', (m) => {
+process.on('message', (frame) => {
+  if (!channel.established) {
+    if (frame?.t !== 'hello') process.exit(70);
+    channel.establish(frame.pub);
+    refillWarm(); // the first cells are created only now
+    send({ t: 'ready' });
+    return;
+  }
+  let m;
+  try {
+    m = channel.open(frame);
+  } catch {
+    process.exit(70); // tampered channel: nothing on it can be trusted any more
+  }
   if (!m || typeof m !== 'object') return;
   if (m.t === 'req') {
     let cell = cells.get(m.session);
@@ -112,7 +133,7 @@ process.on('message', (m) => {
     cell.pending.add(m.id);
     cell.requests++;
     cell.lastUsed = Date.now();
-    cell.worker.postMessage({ t: 'req', id: m.id, cap: m.cap, payload: m.payload });
+    cell.worker.postMessage({ t: 'req', id: m.id, payload: m.payload });
   } else if (m.t === 'ret') {
     cells.get(m.session)?.worker.postMessage({ t: 'ret', id: m.id, ok: m.ok, value: m.value, status: m.status, error: m.error });
   } else if (m.t === 'kill') {
@@ -140,5 +161,4 @@ const watchdog = setInterval(async () => {
 }, cfg.watchdogMs);
 watchdog.unref();
 
-refillWarm();
-send({ t: 'ready' });
+process.send({ t: 'hello', pub: channel.publicKey });

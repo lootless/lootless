@@ -2,6 +2,11 @@ import { readdirSync } from 'node:fs';
 import path from 'node:path';
 
 /** Only the minimal variables node.exe needs to start on Windows. Nothing that could be a secret. */
+/** A status code reported by a sandbox, shard, or runner: untrusted, so only 400-599 is accepted (anything else crashed res.end). */
+export function sandboxStatus(status) {
+  return Number.isInteger(status) && status >= 400 && status <= 599 ? status : 500;
+}
+
 export function minimalEnv() {
   if (process.platform !== 'win32') return {};
   const env = {};

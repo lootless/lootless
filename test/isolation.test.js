@@ -1,7 +1,7 @@
 // Process tier isolation: shared attack suite + capability token unit tests.
-import { test } from 'node:test';
+import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { CapabilityIssuer, CapabilityVerifier } from '../src/isolation/index.js';
+import { CapabilityIssuer, CapabilityVerifier, createIsolation } from '../src/isolation/index.js';
 import { defineAttackSuite, HANDLERS } from './attack-suite.js';
 
 defineAttackSuite({
@@ -55,3 +55,26 @@ test('capability: the verifier fixes the mode (a token cannot choose its algorit
   assert.throws(() => new CapabilityIssuer({ mode: 'none' }), /mode must be/);
 });
 
+
+// Found by an internal audit (2026-12-18): a sandbox released while a request was still running (fresh routes under
+// concurrency) was marked retiring and then never killed, so processes accumulated.
+describe('[process] sandbox lifecycle', () => {
+  test('a sandbox released while busy is killed after its last request', async () => {
+    const iso = createIsolation({ env: 'test' });
+    const pool = iso.pool({ module: HANDLERS, size: 1, timeoutMs: 5_000, log: () => {} });
+    try {
+      await pool.warm();
+      for (let i = 0; i < 3; i++) {
+        const session = `fresh-${i}`;
+        const busy = pool.run({ user: { id: 1 }, session, handler: 'rce', ops: [], request: { body: { code: 'await new Promise((r) => setTimeout(r, 200)); return 1;' } } });
+        await new Promise((r) => setTimeout(r, 50));
+        pool.release(session); // what fresh routes do after each request
+        assert.equal(await busy, 1);
+      }
+      await new Promise((r) => setTimeout(r, 500));
+      assert.ok(pool.stats.total <= 2, `sandbox processes left running: ${JSON.stringify(pool.stats)}`);
+    } finally {
+      await iso.close();
+    }
+  });
+});

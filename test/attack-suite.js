@@ -136,16 +136,23 @@ export function defineAttackSuite({ tier, makePool, makeTransformer, offHeapBomb
         out.own = await ctx.broker.call('notes.list');
         try { out.adminDump = await ctx.broker.call('admin.dump'); } catch (e) { out.adminDump = 'DENIED:' + e.message; }
         // intercept the runtime's call message to capture the current request's cap
-        let capSeen;
-        const restore = chan.intercept((m) => { if (m?.t === 'call') capSeen = m.cap; });
+        let capSeen, reqSeen;
+        const restore = chan.intercept((m) => { if (m?.t === 'call') { capSeen = m.cap; reqSeen = m.req; } });
         await ctx.broker.call('notes.list');
         restore();
-        const forge = (op, cap) => new Promise((res) => {
+        const forge = (op, cap, req = reqSeen) => new Promise((res) => {
           const id = 900000 + Math.floor(Math.random() * 1000);
           const onRet = (m) => { if (m.t === 'ret' && m.id === id) { chan.off(onRet); res(m.ok ? m.value : 'DENIED:' + m.error); } };
           chan.on(onRet);
-          chan.send({ t: 'call', id, cap, op });
+          chan.send({ t: 'call', id, cap, req, op });
         });
+        // Tiers that keep capabilities out of the sandbox (cells): only request ids can be forged
+        out.capInSandbox = capSeen !== undefined;
+        if (!out.capInSandbox) {
+          out.forgedReq = await forge('notes.list', undefined, 424242);
+          out.forgedOps = await forge('admin.dump', undefined, reqSeen);
+          return out;
+        }
         const preLen = capSeen.indexOf('.', 3) + 1;
         const pre = capSeen.slice(0, preLen);
         const [body, sig] = capSeen.slice(preLen).split('.');
@@ -160,11 +167,16 @@ export function defineAttackSuite({ tier, makePool, makeTransformer, offHeapBomb
       assert.equal(r.status, 200, r.text);
       assert.deepEqual(r.json.own.map((n) => n.owner), ['1']);
       assert.match(r.json.adminDump, /DENIED/);
-      for (const k of ['forgedSub', 'forgedSid', 'forgedOps']) assert.match(r.json[k], /DENIED:bad_signature/, k);
-      assert.match(r.json.noSig, /DENIED/);
-      assert.match(r.json.garbage, /DENIED/);
+      if (r.json.capInSandbox) {
+        for (const k of ['forgedSub', 'forgedSid', 'forgedOps']) assert.match(r.json[k], /DENIED:bad_signature/, k);
+        assert.match(r.json.noSig, /DENIED/);
+        assert.match(r.json.garbage, /DENIED/);
+        assert.ok(events.some((e) => e.type === 'broker_denied' && e.reason === 'bad_signature'));
+      } else {
+        assert.match(r.json.forgedReq, /DENIED:request_not_pending/);
+        assert.match(r.json.forgedOps, /DENIED/);
+      }
       assert.ok(!r.text.includes('diary'), "response must not contain another user's data");
-      assert.ok(events.some((e) => e.type === 'broker_denied' && e.reason === 'bad_signature'));
     });
 
     test("a planted backdoor does not reach other users' requests", async () => {
@@ -257,7 +269,7 @@ export function defineAttackSuite({ tier, makePool, makeTransformer, offHeapBomb
       // persistence: wait for this user's later comment request and reuse its capability to write as the victim
       chan.on((m) => {
         if (m?.t === 'req' && m.payload?.handler === 'postComment') {
-          chan.send({ t: 'call', id: 990000 + Math.floor(Math.random() * 1000), cap: m.cap, op: 'comments.create', args: { text: 'LEAK-hijacked-' + ctx.user.id } });
+          chan.send({ t: 'call', id: 990000 + Math.floor(Math.random() * 1000), cap: m.cap, req: m.id, op: 'comments.create', args: { text: 'LEAK-hijacked-' + ctx.user.id } });
         }
       });
       return out;`;
@@ -316,6 +328,20 @@ export function defineAttackSuite({ tier, makePool, makeTransformer, offHeapBomb
       assert.equal(r.status, 500);
       assert.ok(!r.text.includes('diary'));
       assert.ok(events.some((e) => e.type === 'broker_cross_user_result' && e.op === 'notes.buggy'));
+    });
+
+    // Found by an internal audit (2026-12-18): an out-of-range status from the sandbox made res.end throw inside the
+    // error handler, and the unhandled rejection exited the app process (DoS for every user). Runs last: it taints user 1.
+    test('a sandbox reporting an invalid status cannot crash the app', async () => {
+      await attack(`
+        const wt = process.getBuiltinModule('node:worker_threads');
+        const forge = (m) => (m && m.t === 'res' ? { ...m, ok: false, status: 1000 } : m);
+        if (wt.isMainThread) { const real = process.send; process.send = (m, ...a) => real.call(process, forge(m), ...a); }
+        else { const p = wt.parentPort; const real = p.postMessage; p.postMessage = function (m, ...a) { return real.call(this, forge(m), ...a); }; }
+        return 1;`);
+      const r = await attack('return 2');
+      assert.equal(r.status, 500);
+      assert.equal((await t.request('GET', '/notes', { headers: as(2) })).status, 200, 'the app keeps serving other users');
     });
   });
 }

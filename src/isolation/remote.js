@@ -13,7 +13,7 @@ import net from 'node:net';
 import { fork } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
-import { realpathSync, writeFileSync, chmodSync, rmSync } from 'node:fs';
+import { realpathSync, writeFileSync, chmodSync, rmSync, existsSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { positiveInt } from '../ratelimit.js';
@@ -78,7 +78,21 @@ const SHARD_CONFIG_KEYS = new Set(['cellMemoryMb', 'externalMemoryMb', 'maxCells
  * @param {number} [o.shardMemoryMb] heap cap for the shard main thread
  * @param {number} [o.maxChildren] cap on the number of sandboxes/shards running at once
  */
-export function startSandboxHost({ socketPath, appDir, allowRead = [], memoryLimitMb = 64, shardMemoryMb = 256, maxChildren = 512, logger = console }) {
+export const DEFAULT_LAUNCHER = '/usr/local/bin/lootless-nosocket';
+
+/**
+ * launcher: a program that starts each sandbox with socket() denied (deploy/sandbox/nosocket.c, built into the Docker
+ * image). Without it, sandboxes in a --network none container still reach each other over loopback and can connect to
+ * this host's control socket. Pass launcher: false only for development and tests.
+ * maxChildren must stay below the container's pids_limit, or a compromised app could exhaust PIDs.
+ */
+export function startSandboxHost({ socketPath, appDir, allowRead = [], memoryLimitMb = 64, shardMemoryMb = 256, maxChildren = 128, launcher = DEFAULT_LAUNCHER, logger = console }) {
+  if (launcher !== false) {
+    if (typeof launcher !== 'string' || !path.isAbsolute(launcher)) throw new TypeError('[lootless] host.launcher must be an absolute path, or false');
+    if (!existsSync(launcher)) {
+      throw new Error(`[lootless] sandbox launcher not found at ${launcher}. Build the image from deploy/docker/Dockerfile, or pass launcher: false (development only: sandboxes can then open sockets)`);
+    }
+  }
   const root = realpathSync(path.resolve(appDir));
   const extra = allowRead.map((p) => realpathSync(path.resolve(p)));
   assertNoSecretsReadable([root, ...extra]);
@@ -108,7 +122,8 @@ export function startSandboxHost({ socketPath, appDir, allowRead = [], memoryLim
 
         // execution flags come from this host's config, not from the request
         const reads = [SRC_DIR, path.dirname(modulePath), ...extra];
-        const execArgv = ['--permission', ...reads.map((p) => `--allow-fs-read=${p}`)];
+        // with a launcher: launcher node [execArgv...] module [args...] (fork puts execArgv right after execPath)
+        const execArgv = [...(launcher ? [process.execPath] : []), '--permission', ...reads.map((p) => `--allow-fs-read=${p}`)];
         const args = [pathToFileURL(modulePath).href];
         if (msg.kind === 'sandbox') {
           execArgv.push(`--max-old-space-size=${memoryLimitMb}`);
@@ -125,7 +140,7 @@ export function startSandboxHost({ socketPath, appDir, allowRead = [], memoryLim
             '--disable-warning=SecurityWarning', '--disable-warning=ExperimentalWarning');
           args.push(JSON.stringify(cfg));
         }
-        child = fork(RUNTIMES[msg.kind], args, { env: minimalEnv(), execArgv, serialization: 'json', stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
+        child = fork(RUNTIMES[msg.kind], args, { env: minimalEnv(), execPath: launcher || process.execPath, execArgv, serialization: 'json', stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
         children++;
         // if container memory runs low, make the kernel OOM killer kill the sandbox before the host daemon (Linux)
         if (process.platform === 'linux' && child.pid) {

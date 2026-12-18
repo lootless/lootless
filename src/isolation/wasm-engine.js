@@ -107,16 +107,17 @@ export class Engine {
     return ptr ? dec.decode(new Uint8Array(this.memory.buffer, ptr, e.lj_out_len())) : '';
   }
 
-  #budget(cpuMs) {
+  /** Arm the interrupt for one run of the engine. cpuUs is what is left of the request's budget, not a fresh budget. */
+  #budget(cpuUs) {
     const u = process.threadCpuUsage();
-    this.cpuDeadline = u.user + u.system + cpuMs * 1000;
-    this.wallDeadline = Date.now() + Math.max(cpuMs * 20, 2_000);
+    this.cpuDeadline = u.user + u.system + cpuUs;
+    this.wallDeadline = Date.now() + Math.max(cpuUs / 50, 2_000);
   }
 
-  start(source, input, memLimit, cpuMs) {
+  start(source, input, memLimit, cpuUs) {
     const [sp, sl] = this.#put(source);
     const [ip, il] = this.#put(input);
-    this.#budget(cpuMs);
+    this.#budget(cpuUs);
     try {
       return this.instance.exports.lj_start(sp, sl, ip, il, memLimit, 256 * 1024);
     } finally {
@@ -125,9 +126,9 @@ export class Engine {
     }
   }
 
-  resolve(id, ok, data, cpuMs) {
+  resolve(id, ok, data, cpuUs) {
     const [p, l] = this.#put(data);
-    this.#budget(cpuMs);
+    this.#budget(cpuUs);
     try {
       return this.instance.exports.lj_resolve(id, ok ? 1 : 0, p, l);
     } finally {
@@ -199,7 +200,20 @@ const LIMIT_REASON = /interrupted|out of memory|stack overflow|call stack size|s
 export async function execute(engine, source, input, { memoryLimit, cpuMs, timeoutMs }, brokerCall) {
   engine.uses++;
   const deadline = Date.now() + timeoutMs;
-  let state = engine.start(source, input, memoryLimit, cpuMs);
+  // One CPU budget per request, spent across every run of the engine (found by an internal audit, 2026-12-18: re-arming
+  // the full budget on each broker-call resume let a request burn about 50x its budget).
+  let leftUs = cpuMs * 1000;
+  const spend = (run) => {
+    if (leftUs <= 0) throw Object.assign(new HttpError(503, 'Service unavailable'), { limit: 'interrupted (cpu budget)' });
+    const u0 = process.threadCpuUsage();
+    try {
+      return run(leftUs);
+    } finally {
+      const u1 = process.threadCpuUsage();
+      leftUs -= u1.user + u1.system - u0.user - u0.system;
+    }
+  };
+  let state = spend((us) => engine.start(source, input, memoryLimit, us));
   while (state === LJ.PENDING) {
     const calls = engine.calls.splice(0);
     if (calls.length === 0) throw new HttpError(500, 'pending without broker calls');
@@ -211,7 +225,7 @@ export async function execute(engine, source, input, { memoryLimit, cpuMs, timeo
       }),
     ]).finally(() => clearTimeout(timer));
     for (const r of results) {
-      state = engine.resolve(r.id, r.ok, r.data, cpuMs);
+      state = spend((us) => engine.resolve(r.id, r.ok, r.data, us));
       if (state !== LJ.PENDING) break;
     }
   }

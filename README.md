@@ -120,7 +120,7 @@ There are three isolation tiers, chosen per route:
 |---|---|---|---|
 | Unit | a fresh QuickJS runtime **per request**, in a WebAssembly instance capped at 64MB, inside runner processes | one OS process per user | one V8 isolate per user, inside a shard process |
 | What exists inside | ECMAScript built-ins and `ctx.broker` only, by construction | Node, restricted by the permission model | Node, restricted by sealing |
-| Capability token inside the sandbox | never (not even in the runner process) | yes (per request, short-lived) | yes (per request, short-lived) |
+| Capability token inside the sandbox | never (not even in the runner process) | yes (per request, short-lived) | never (the app attaches it; the shard channel is encrypted) |
 | State across requests | none | per user (unless `fresh`) | per user (unless `fresh`) |
 | Per-request isolation cost (measured) | p50 1.4ms, ~2,000 req/s (2 runners) | p50 ~7ms, ~135 req/s | p50 ~5.5ms, ~170 req/s |
 | Handlers | plain JavaScript, no imports or Node APIs | any Node module | any Node module |
@@ -165,10 +165,10 @@ const html = await md.run('renderMarkdown', comment.text);   // no capability, n
 
 ### What isolation does not cover
 
-- **Second-order payloads.** A payload stored in shared data (a comment, a message, an uploaded file) runs in the *victim's* sandbox with the *victim's* capability when the victim's handler processes it. It cannot reach other users, but it can use whatever the route grants. A read route holds only read ops, and without a network there is no channel out. In a shared (non-fresh) sandbox, though, the payload can wait for the victim's later write requests and reuse them. The attack suite includes a control test that demonstrates exactly this. Use `fresh` or a transformer for any route that interprets other users' data.
+- **Second-order payloads.** A payload stored in shared data (a comment, a message, an uploaded file) runs in the *victim's* sandbox with the *victim's* capability when the victim's handler processes it. It cannot reach other users, but it can use whatever the route grants. A read route holds only read ops, and on the sandbox host sandboxes cannot open sockets (not even loopback), so there is no channel out. In a shared (non-fresh) sandbox, though, the payload can wait for the victim's later write requests and reuse them. The attack suite includes a control test that demonstrates exactly this. Use `fresh` or a transformer for any route that interprets other users' data.
 - **The Node permission model is not a security boundary.** Node's documentation says it does not protect against malicious code. In Lootless it is one layer. The boundary is the container: a remote sandbox host with no network, no secrets, and a read-only filesystem. In production, local (non-remote) isolation refuses to start unless you pass `unsafeLocal: true`.
-- **The wasm tier shares linear memory between sequential requests in one instance.** In-flight requests never share an instance, and instances are recycled, but a QuickJS memory-safety bug could expose leftovers of an earlier request in the same instance. Runner processes hold no tokens or secrets; run them on the remote sandbox host in production.
-- **Cells share a process.** The cell tier's sealing is a deny list, and the API surface audit catches new APIs, not V8 memory-safety bugs. A V8 escape reaches every user currently assigned to that shard (and their short-lived capabilities). Use the process tier for high-assurance routes.
+- **The wasm tier shares linear memory between sequential requests in one instance.** In-flight requests never share an instance, and instances are recycled, but a QuickJS memory-safety bug could expose leftovers of an earlier request in the same instance. Runner processes hold no tokens or secrets, but an escape from QuickJS into a runner would see the requests in flight on that runner and could make broker calls for them; run runners on the remote sandbox host in production.
+- **Cells share a process.** The cell tier's sealing is a deny list, and the API surface audit catches new APIs, not V8 memory-safety bugs or process-level resources. Cells share their shard's file descriptors, so the shard's IPC channel is encrypted and authenticated and carries no capabilities; a cell that tampers with it can still crash its shard (a denial of service for users on that shard). A V8 escape reaches every request in flight on that shard. Use the process tier for high-assurance routes.
 - **The main process is not isolated.** The router, parsers, authentication, and brokers run with full privileges; only handler code is isolated. Authorization moves into broker functions; it does not disappear. Keep brokers small and declare `owner` on every op that returns per-user data.
 - **Cost.** About 38MB per active user in the process tier, about 10MB in the cell tier. Isolate the routes that need it, not everything.
 
@@ -179,11 +179,13 @@ The Node permission model cannot block the network, and heap limits do not cover
 ```js
 // app container
 iso.pool({ module, remote: '/run/lootless/host.sock' });   // or iso.cells({ ..., remote })
-// sandbox host container (--network none, mem_limit)
+// sandbox host container (--network none, mem_limit, pids_limit)
 startSandboxHost({ socketPath: '/run/lootless/host.sock', appDir: '/app/handlers' });
 ```
 
-The recommended settings are in [`test/os/compose.yaml`](test/os/compose.yaml). `npm run test:os` runs the attack suite in that setup and verifies that network access and memory bombs are contained.
+A container without a network still has a loopback interface, and the host's control socket is reachable by processes of the same user. The sandbox host therefore starts every sandbox through `lootless-nosocket` ([`deploy/sandbox/nosocket.c`](deploy/sandbox/nosocket.c)), a seccomp launcher that makes `socket()` fail: sandboxes cannot listen, connect, or reach the host socket. The Docker image in [`deploy/docker/Dockerfile`](deploy/docker/Dockerfile) builds it, and the host refuses to start without it unless you pass `launcher: false` (development only). Keep `maxChildren` (default 128) below the container's `pids_limit`.
+
+The recommended settings are in [`test/os/compose.yaml`](test/os/compose.yaml). `npm run test:os` runs the attack suite in that setup and verifies that network access, sandbox-to-sandbox sockets, and memory bombs are contained.
 
 Every security claim above is backed by a test in [`test/`](test/); the attack scenarios are in [`test/attack-suite.js`](test/attack-suite.js).
 
@@ -209,7 +211,7 @@ What it stops before the request reaches the app:
 |---|---|
 | Headers only proxies or frameworks should set (`x-middleware-subrequest`, `x-original-url`, method overrides, spoofed `X-Forwarded-*`) are stripped and logged | Next.js middleware bypass (CVE-2025-29927) |
 | Path manipulation is rejected, not normalized: `..%2f`, `%2e%2e`, `..;/`, `//`, `\`, NUL | Path-confusion auth bypasses in Spring, Tomcat, and proxies |
-| Prototype-pollution keys (`__proto__`, `constructor`, `prototype`) in JSON bodies, form bodies, and query strings; JSON nested deeper than 64 levels | qs / body parser pollution, deep-nesting DoS |
+| Prototype-pollution keys (`__proto__`, `constructor`, `prototype`) in JSON bodies, form bodies, and query strings, on every method; JSON nested deeper than 64 levels; compressed request bodies (Shield cannot inspect them) | qs / body parser pollution, deep-nesting DoS |
 | `Content-Length` together with `Transfer-Encoding`, unknown methods, protocol upgrades | Request smuggling |
 | Cross-site state-changing requests (Origin, Fetch Metadata), unknown Host headers, oversized bodies, floods | CSRF, DNS rebinding, resource exhaustion |
 

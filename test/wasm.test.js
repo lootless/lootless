@@ -143,6 +143,18 @@ describe('[wasm] RCE attack scenarios', () => {
     }
   });
 
+  // Found by an internal audit (2026-12-18): the CPU budget was re-armed on every resume after a broker call, so a
+  // payload that spins and then calls a (rejected) op in a loop ran for about 50x its budget.
+  test('the CPU budget covers the whole request, across broker calls', async () => {
+    const t0 = Date.now();
+    const r = await attack(`
+      const spin = (ms) => { const e = Date.now() + ms; while (Date.now() < e); };
+      for (let i = 0; i < 60; i++) { spin(80); try { await ctx.broker.call('no.such.op'); } catch {} }
+      return 'finished';`);
+    assert.equal(r.status, 503);
+    assert.ok(Date.now() - t0 < 1_000, `took ${Date.now() - t0}ms`);
+  });
+
   test('a CPU-bound payload runs in a runner process and does not stall the app', async () => {
     const bomb = attack('for (;;) {}');
     await new Promise((r) => setTimeout(r, 20));

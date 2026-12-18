@@ -7,7 +7,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import path from 'node:path';
 import { HttpError } from '../errors.js';
 import { positiveInt } from '../ratelimit.js';
-import { assertNoSecretsReadable } from './util.js';
+import { assertNoSecretsReadable, sandboxStatus } from './util.js';
 import { remoteLauncher } from './remote.js';
 
 const RUNTIME = fileURLToPath(new URL('./runtime.js', import.meta.url));
@@ -163,7 +163,7 @@ export class SandboxPool {
     sb.requests++;
     sb.lastUsed = Date.now();
 
-    const result = await new Promise((resolve, reject) => {
+    const result = new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         // if unresponsive (infinite loop, etc.), discard the sandbox itself
         this.#onEvent({ type: 'sandbox_timeout', session });
@@ -174,8 +174,11 @@ export class SandboxPool {
       sb.child.send({ t: 'req', id, cap, payload: { handler, user: { id: user.id }, ...request } });
     });
 
-    if (sb.requests >= this.#opts.maxRequests) this.#retire(sb);
-    return result;
+    try {
+      return await result;
+    } finally {
+      if (sb.requests >= this.#opts.maxRequests) this.#retire(sb);
+    }
   }
 
   async #onMessage(sb, m) {
@@ -185,8 +188,13 @@ export class SandboxPool {
       if (!p) return;
       sb.pending.delete(m.id);
       clearTimeout(p.timer);
+      // a sandbox retired while busy is killed once its last request finishes (found by an internal audit, 2026-12-18)
+      if (sb.retiring && sb.pending.size === 0) this.#kill(sb);
       if (m.ok) p.resolve(m.value);
-      else p.reject(new HttpError(m.status ?? 500, m.status && m.status < 500 ? 'Request failed' : undefined));
+      else {
+        const status = sandboxStatus(m.status);
+        p.reject(new HttpError(status, status < 500 ? 'Request failed' : undefined));
+      }
       return;
     }
     if (m.t === 'call') {

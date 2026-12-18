@@ -12,7 +12,8 @@ import { defineAttackSuite, HANDLERS } from './attack-suite.js';
 
 const SOCK = process.platform === 'win32' ? `\\\\.\\pipe\\lootless-test-${process.pid}` : path.join(tmpdir(), `lootless-test-${process.pid}.sock`);
 const FIXTURES = fileURLToPath(new URL('./fixtures/', import.meta.url));
-const server = await startSandboxHost({ socketPath: SOCK, appDir: FIXTURES, logger: {} });
+// launcher: false — no seccomp launcher outside the Docker image (the OS-layer suite in test/os uses the real one)
+const server = await startSandboxHost({ socketPath: SOCK, appDir: FIXTURES, launcher: false, logger: {} });
 after(() => new Promise((r) => server.close(r)));
 
 defineAttackSuite({
@@ -93,5 +94,12 @@ describe('[wasm] remote runner on the sandbox host', () => {
     } finally {
       await iso.close();
     }
+  });
+});
+
+describe('sandbox host configuration', () => {
+  test('refuses to start without the sandbox launcher unless launcher: false is explicit', () => {
+    assert.throws(() => startSandboxHost({ socketPath: SOCK + '-x', appDir: FIXTURES, launcher: '/nonexistent/lootless-nosocket', logger: {} }), /launcher not found/);
+    assert.throws(() => startSandboxHost({ socketPath: SOCK + '-x', appDir: FIXTURES, launcher: 'relative/path', logger: {} }), /absolute path/);
   });
 });
