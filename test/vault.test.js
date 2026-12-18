@@ -492,6 +492,29 @@ describe('vault write-only fields', () => {
     });
   }
 
+  // Found by an internal audit (2026-12-18). HPKE base mode does not authenticate the sender: anyone with the public
+  // key can make a value the reader accepts (documented). Such values must still fail cleanly, and one value has one
+  // spelling.
+  test('forged and non-canonical envelopes fail with VaultError', async () => {
+    const { seal } = await import('../src/hpke.js');
+    const reader = createSealedReader({ keys: { r1: R1.privateKey } });
+    const pk = Buffer.from(R1.publicKey.slice(5), 'base64url');
+    const info = Buffer.from(JSON.stringify(['lootless:sealed:v1', 'r1']));
+    const aad = Buffer.from(JSON.stringify(['lootless:sealed:v1', 'u', 'p.c', 'r']));
+    const { enc, ct } = seal({ publicKey: pk, info, aad, plaintext: Buffer.from('not json{') });
+    const forged = `lh1.r1.${enc.toString('base64url')}.${ct.toString('base64url')}`;
+    assert.throws(() => reader.open('p.c', 'r', 'u', forged), (e) => e instanceof VaultError && e.reason === 'open_failed');
+    const v = createVault({ env: 'test', keys: [{ id: 'k1', key: K1 }], fields: {}, store: memoryKeyStore(), writeOnly: { recipients: { r1: R1.publicKey }, fields: { 'p.c': { recipient: 'r1' } } } });
+    const good = await v.for('u').seal('p.c', 'r', 'v');
+    const [, , e64, c64] = good.split('.');
+    // 32 bytes in 43 characters: the last character carries 2 unused bits. Setting one gives the same bytes.
+    const ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+    const alias = e64.slice(0, -1) + ALPHABET[ALPHABET.indexOf(e64.at(-1)) | 1];
+    assert.deepEqual(Buffer.from(alias, 'base64url'), Buffer.from(e64, 'base64url'));
+    assert.throws(() => reader.open('p.c', 'r', 'u', `lh1.r1.${alias}.${c64}`), (e) => e.reason === 'malformed');
+    assert.equal(reader.open('p.c', 'r', 'u', good), 'v');
+  });
+
   test('padding, recipient rotation, and fresh randomness per value', async () => {
     const both = { recipients: { r1: R1.publicKey, r2: R2.publicKey } };
     const v1 = createVault({ env: 'test', keys: [{ id: 'k1', key: K1 }], fields: {}, store: memoryKeyStore(), writeOnly: { ...both, fields: { 'p.c': { recipient: 'r1', pad: 32 } } } });
@@ -511,7 +534,11 @@ describe('vault write-only fields', () => {
     assert.throws(() => createVault({ ...base, writeOnly: { recipients: {}, fields: { 'p.c': { recipient: 'r9' } } } }), /recipient must name/);
     assert.throws(() => createVault({ ...base, writeOnly: { recipients: { r1: R1.publicKey }, fields: { 'a.b': { recipient: 'r1' } } } }), /both in fields and in writeOnly/);
     assert.throws(() => createVault({ ...base, writeOnly: { recipients: { r1: R1.publicKey }, fields: { 'p.c': { recipient: 'r1', padd: 8 } } } }), /unknown .* option "padd"/);
-    assert.throws(() => createVault({ ...base, writeOnly: { recipients: { r1: 'short' }, fields: { 'p.c': { recipient: 'r1' } } } }), /32 bytes/);
+    assert.throws(() => createVault({ ...base, writeOnly: { recipients: { r1: 'short' }, fields: { 'p.c': { recipient: 'r1' } } } }), /must be a lpk1/);
+    // Found by an internal audit (2026-12-18): swapped keys were accepted and the data silently became unreadable.
+    assert.throws(() => createVault({ ...base, writeOnly: { recipients: { r1: R1.privateKey }, fields: { 'p.c': { recipient: 'r1' } } } }), /PRIVATE key/);
+    assert.throws(() => createSealedReader({ keys: { r1: R1.publicKey } }), /this is a public key/);
+    assert.throws(() => createVault({ ...base, writeOnly: { recipients: { r1: `lpk1.${Buffer.alloc(32).toString('base64url')}` }, fields: { 'p.c': { recipient: 'r1' } } } }), /not a usable public key/);
     assert.throws(() => createVault({ ...base, writeOnly: { recipients: { r1: R1.publicKey } } }), /at least one field/);
     assert.throws(() => createSealedReader({ keys: {} }), /keys must map/);
     assert.throws(() => createSealedReader({ keys: { r1: R1.privateKey }, extra: 1 }), /unknown sealed reader option/);

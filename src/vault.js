@@ -21,7 +21,8 @@
 //
 // Write-only fields (writeOnly): the app seals to a public key (HPKE, RFC 9180) and holds no way to open the value;
 // only a reader with the private key (createSealedReader, in a back-office process) can. A takeover of the app reads
-// none of them. They are not covered by forget(): delete the rows.
+// none of the values already stored. They give confidentiality, not integrity: anyone with the public key and write
+// access to the database can store a value of their choosing. They are not covered by forget(): delete the rows.
 //
 // Only Node's built-in primitives are used: AES-256-GCM, HKDF-SHA256, HMAC-SHA256, X25519.
 import net from 'node:net';
@@ -94,7 +95,12 @@ function checkKeys(options, allowed, what) {
 }
 
 const b64 = (buf) => buf.toString('base64url');
-const unb64 = (s) => Buffer.from(s, 'base64url');
+/** Strict: a string that is not the canonical encoding of its bytes is refused, so one value has one spelling. */
+const unb64 = (s) => {
+  const buf = Buffer.from(s, 'base64url');
+  if (buf.toString('base64url') !== s) throw new VaultError('malformed');
+  return buf;
+};
 
 function gcmSeal(key, plaintext, aad) {
   const nonce = randomBytes(12);
@@ -125,10 +131,29 @@ function padded(value, pad) {
 const sealedInfo = (rid) => Buffer.from(JSON.stringify(['lootless:sealed:v1', rid]));
 const sealedAad = (sub, field, recordId) => Buffer.from(JSON.stringify(['lootless:sealed:v1', sub, field, recordId]));
 
-/** A key pair for write-only fields: the public key goes to the app, the private key only to the reader. Base64. */
+/**
+ * A key pair for write-only fields: the public key ("lpk1.…") goes to the app, the private key ("lsk1.…") only to the
+ * reader. The prefixes keep the two from being swapped by mistake.
+ */
 export function generateSealingKeyPair() {
   const { publicKey, privateKey } = hpke.generateKeyPair();
-  return { publicKey: publicKey.toString('base64'), privateKey: privateKey.toString('base64') };
+  return { publicKey: `lpk1.${b64(publicKey)}`, privateKey: `lsk1.${b64(privateKey)}` };
+}
+
+function typedKey(value, prefix, what) {
+  const other = prefix === 'lpk1' ? 'lsk1' : 'lpk1';
+  if (typeof value === 'string' && value.startsWith(`${other}.`)) {
+    throw new TypeError(`[lootless] ${what}: this is a ${other === 'lsk1' ? 'PRIVATE' : 'public'} key; ${prefix === 'lpk1' ? 'the app takes the public key (lpk1.…) and must never hold the private one' : 'the reader takes the private key (lsk1.…)'}`);
+  }
+  if (typeof value !== 'string' || !value.startsWith(`${prefix}.`)) throw new TypeError(`[lootless] ${what} must be a ${prefix}.… key from generateSealingKeyPair()`);
+  let raw;
+  try {
+    raw = unb64(value.slice(5));
+  } catch {
+    raw = null;
+  }
+  if (!raw || raw.length !== 32) throw new TypeError(`[lootless] ${what} is not a valid ${prefix} key`);
+  return raw;
 }
 
 /**
@@ -142,7 +167,7 @@ export function createSealedReader({ keys, ...rest } = {}) {
   const priv = new Map();
   for (const [id, key] of Object.entries(keys)) {
     if (!KEY_ID.test(id)) throw new TypeError('[lootless] sealed reader: recipient ids must match [A-Za-z0-9_-]{1,32}');
-    priv.set(id, toKey(key, `sealed reader key "${id}"`));
+    priv.set(id, typedKey(key, 'lsk1', `sealed reader key "${id}"`));
   }
   return Object.freeze({
     open(field, recordId, sub, envelope) {
@@ -151,13 +176,14 @@ export function createSealedReader({ keys, ...rest } = {}) {
       if (!m) throw new VaultError('malformed');
       const key = priv.get(m[1]);
       if (!key) throw new VaultError('unknown_recipient');
-      let plain;
+      const aad = sealedAad(idOf(sub, 'user id'), String(field), idOf(recordId, 'record id'));
+      const enc = unb64(m[2]);
+      const ct = unb64(m[3]);
       try {
-        plain = hpke.open({ privateKey: key, enc: unb64(m[2]), ct: unb64(m[3]), info: sealedInfo(m[1]), aad: sealedAad(idOf(sub, 'user id'), field, idOf(recordId, 'record id')) });
+        return JSON.parse(hpke.open({ privateKey: key, enc, ct, info: sealedInfo(m[1]), aad }).toString('utf8'));
       } catch {
         throw new VaultError('open_failed');
       }
-      return JSON.parse(plain.toString('utf8'));
     },
   });
 }
@@ -169,7 +195,13 @@ function writeOnlyFields(options) {
   const recipients = new Map();
   for (const [id, key] of Object.entries(options.recipients ?? {})) {
     if (!KEY_ID.test(id)) throw new TypeError('[lootless] vault.writeOnly.recipients: ids must match [A-Za-z0-9_-]{1,32}');
-    recipients.set(id, toKey(key, `vault.writeOnly recipient "${id}"`));
+    const pk = typedKey(key, 'lpk1', `vault.writeOnly recipient "${id}"`);
+    try {
+      hpke.seal({ publicKey: pk, info: Buffer.alloc(0), aad: Buffer.alloc(0), plaintext: Buffer.alloc(0) }); // a key nothing can open is refused now, not at the reader
+    } catch {
+      throw new TypeError(`[lootless] vault.writeOnly recipient "${id}" is not a usable public key`);
+    }
+    recipients.set(id, pk);
   }
   for (const [name, def] of Object.entries(options.fields ?? {})) {
     if (!FIELD_NAME.test(name)) throw new Error(`[lootless] vault: invalid field name "${name}" (use table.column)`);
