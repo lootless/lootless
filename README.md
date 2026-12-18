@@ -172,6 +172,8 @@ npm run example   # guestbook example → http://localhost:3000
 
 ## Limitations
 
+Moving an existing app? See [docs/MIGRATION.md](docs/MIGRATION.md) for every known friction point (tracking query parameters, CSP, templates, subdomain cookies, paths, Express middleware) and how to handle it.
+
 - The rate limiter and the example session store are in memory. Multi-instance deployments need a shared store.
 - Multipart (file uploads) and CORS are not supported yet. The default policy is same-origin only.
 - The cell tier shares a process per shard. V8 engine bugs and Spectre-class side channels are a documented residual risk; use the process tier for high-assurance routes.

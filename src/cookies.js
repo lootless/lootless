@@ -12,18 +12,26 @@ export class Cookies {
   #res;
   #key;
   #secure;
+  #domain;
   #parsed = null;
 
-  constructor(req, res, key, secure) {
+  /**
+   * domain: optional parent domain shared by subdomains (app option cookieDomain). __Host- forbids a Domain
+   * attribute, so shared cookies use the __Secure- prefix instead. That gives up protection against cookie
+   * tossing from sibling subdomains: every subdomain of that domain must be trusted.
+   */
+  constructor(req, res, key, secure, domain = null) {
     this.#req = req;
     this.#res = res;
     this.#key = key;
     this.#secure = secure;
+    this.#domain = domain;
   }
 
   #name(name) {
     if (!NAME_RE.test(name)) throw new TypeError(`Invalid cookie name: ${name}`);
-    return this.#secure ? `__Host-${name}` : name;
+    if (!this.#secure) return name;
+    return this.#domain ? `__Secure-${name}` : `__Host-${name}`;
   }
 
   #all() {
@@ -67,6 +75,7 @@ export class Cookies {
     if (sameSite === 'None' && !this.#secure) throw new TypeError('SameSite=None requires a secure context');
 
     const parts = [`${full}=${encodeURIComponent(v)}`, 'Path=/', `SameSite=${sameSite}`];
+    if (this.#domain) parts.push(`Domain=${this.#domain}`);
     if (this.#secure) parts.push('Secure');
     if (httpOnly) parts.push('HttpOnly');
     if (maxAge !== undefined) parts.push(`Max-Age=${Math.floor(maxAge)}`);

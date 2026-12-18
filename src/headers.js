@@ -26,6 +26,7 @@ export function buildCsp(nonce, overrides, secure) {
 
 export const PROTECTED_HEADERS = new Set([
   'content-security-policy',
+  'content-security-policy-report-only',
   'strict-transport-security',
   'x-content-type-options',
   'x-frame-options',
@@ -34,8 +35,9 @@ export const PROTECTED_HEADERS = new Set([
   'set-cookie',
 ]);
 
-export function applySecurityHeaders(res, { csp, secure }) {
-  res.setHeader('Content-Security-Policy', csp);
+export function applySecurityHeaders(res, { csp, secure, reportOnly = false }) {
+  // reportOnly: migration mode. Violations are reported (report-uri/report-to in the csp option) but not blocked.
+  res.setHeader(reportOnly ? 'Content-Security-Policy-Report-Only' : 'Content-Security-Policy', csp);
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'DENY');
   res.setHeader('Referrer-Policy', 'no-referrer');

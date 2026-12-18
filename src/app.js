@@ -3,7 +3,7 @@ import path from 'node:path';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { HttpError } from './errors.js';
 import { SafeHtml, safeJsonStringify } from './html.js';
-import { validate, toSchema, ValidationError } from './validate.js';
+import { validate, toSchema, ValidationError, Schema, s } from './validate.js';
 import { Cookies } from './cookies.js';
 import { applySecurityHeaders, buildCsp, PROTECTED_HEADERS } from './headers.js';
 import { readBody, parseBody, paramsToObject } from './body.js';
@@ -15,7 +15,7 @@ const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 const SUPPORTED_METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']);
 const APP_OPTIONS = new Set([
   'env', 'secret', 'allowedHosts', 'authenticate', 'limits', 'rateLimit',
-  'csp', 'trustProxy', 'redirectHosts', 'logger', 'onSecurityEvent',
+  'csp', 'cspMode', 'cookieDomain', 'trustProxy', 'redirectHosts', 'logger', 'onSecurityEvent',
 ]);
 const LIMIT_KEYS = new Set(['body', 'params']);
 const ROUTE_OPTIONS = new Set(['public', 'allow', 'body', 'query', 'params', 'csrf', 'rateLimit', 'bodyLimit', 'isolate']);
@@ -91,7 +91,7 @@ class Context {
     this.params = {};
     this.query = {};
     this.body = {};
-    this.cookies = new Cookies(req, res, app._keys.cookie, cookieSecure);
+    this.cookies = new Cookies(req, res, app._keys.cookie, cookieSecure, app._cookieDomain);
     /** Raw, unvalidated input. Dangerous, as the name says. */
     this.unsafe = { rawQuery, rawParams, rawBody: undefined, headers: req.headers, setHeader: (n, v) => res.setHeader(n, v) };
   }
@@ -200,6 +200,22 @@ export class App {
     }
     this._rateLimiter = options.rateLimit === false ? null : new RateLimiter(options.rateLimit);
     this._csp = options.csp ?? {};
+    if (options.cspMode !== undefined && options.cspMode !== 'enforce' && options.cspMode !== 'report-only') {
+      throw new TypeError("[lootless] cspMode must be 'enforce' or 'report-only'");
+    }
+    this._cspReportOnly = options.cspMode === 'report-only';
+    if (this._cspReportOnly) this.logger.warn?.('[lootless] CSP is in report-only mode: violations are reported, not blocked. Use only while migrating.');
+    this._cookieDomain = null;
+    if (options.cookieDomain !== undefined) {
+      const d = String(options.cookieDomain).toLowerCase();
+      if (!/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(d)) throw new TypeError('[lootless] cookieDomain must be a bare domain like "example.com"');
+      // Every allowed host must be the domain itself or one of its subdomains, so cookies never go to a foreign domain.
+      for (const h of this._allowedHosts ?? []) {
+        const host = h.replace(/:\d+$/, '');
+        if (host !== d && !host.endsWith(`.${d}`)) throw new Error(`[lootless] cookieDomain "${d}" does not cover allowed host "${h}"`);
+      }
+      this._cookieDomain = d;
+    }
     this._trustProxy = options.trustProxy === true;
     this._redirectHosts = new Set((options.redirectHosts ?? []).map((h) => h.toLowerCase()));
     this._onSecurityEvent = options.onSecurityEvent ?? ((e) => this.logger.warn?.(`[lootless:security] ${JSON.stringify(e)}`));
@@ -240,7 +256,10 @@ export class App {
     const matcher = compilePath(pattern);
     const schemas = {
       params: options.params ? toSchema(options.params) : null,
-      query: options.query ? toSchema(options.query) : null,
+      // Query strings carry tracking parameters (utm_*, fbclid, gclid) that apps never declare. Undeclared query keys
+      // are dropped (they never reach the handler) instead of rejected; duplicates of declared keys are still rejected.
+      // Bodies keep rejecting unknown fields (mass assignment).
+      query: options.query ? (options.query instanceof Schema ? options.query : s.object(options.query, { unknown: 'strip' })) : null,
       body: options.body ? toSchema(options.body) : null,
     };
     const limiter = options.rateLimit ? new RateLimiter(options.rateLimit) : null;
@@ -390,7 +409,7 @@ export class App {
     const nonce = randomBytes(16).toString('base64');
     const secure = this.#isSecure(req);
     res.setHeader('X-Request-Id', requestId);
-    applySecurityHeaders(res, { secure, csp: buildCsp(nonce, this._csp, secure) });
+    applySecurityHeaders(res, { secure, csp: buildCsp(nonce, this._csp, secure), reportOnly: this._cspReportOnly });
 
     try {
       if (!SUPPORTED_METHODS.has(req.method)) throw new HttpError(501, 'Method not supported');
