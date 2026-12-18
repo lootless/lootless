@@ -1,6 +1,6 @@
 {
   "name": "lootless",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Get breached. Lose nothing. A secure-by-default web framework and isolation layer for Node.js (experimental).",
   "keywords": [
     "security",
@@ -37,6 +37,7 @@
   "files": [
     "bin/",
     "src/",
+    "deploy/",
     "wasm/",
     "docs/MIGRATION.md",
     "SECURITY.md"
