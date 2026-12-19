@@ -292,8 +292,10 @@ async function isolation() {
   expectType<Equal<typeof md.pool, CellPool>>();
   expectType<Equal<typeof proc.pool, SandboxPool>>();
   sink(await md.run('renderMarkdown', '# hi'));
-  // @ts-expect-error transformer tier is 'cell' | 'process'
-  iso.transformer({ tier: 'wasm', source: './x.js' });
+  const wt = iso.transformer({ source: './render.wasm.js' });
+  expectType<Equal<typeof wt.pool, WasmPool>>();
+  // @ts-expect-error a wasm transformer takes source, not module
+  iso.transformer({ tier: 'wasm', module: './x.js' });
 
   const app = createApp({ authenticate: () => ({ id: 'u1' }), env: 'development' });
   app.get('/notes', { isolate: { pool: w, handler: 'listNotes', ops: ['notes.list'] } });
@@ -500,3 +502,8 @@ createApp({ egress: false });
 createApp({ egress: { deny: [] } });
 const eg = egressStatus();
 void eg; void guardEgress;
+
+// wasm transformer
+const tw = createIsolation({ env: 'test' }).transformer({ source: new URL('./render.wasm.js', import.meta.url) });
+const twPool: WasmPool = tw.pool;
+void twPool;

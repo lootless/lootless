@@ -372,9 +372,9 @@ export interface SandboxContext<B = unknown> {
 
 // ───────────────────────── transformer ─────────────────────────
 
-export type TransformerOptions = ({ tier?: 'cell' } & CellPoolOptions) | ({ tier: 'process' } & SandboxPoolOptions);
+export type TransformerOptions = ({ tier?: 'wasm' } & WasmPoolOptions) | ({ tier?: 'cell' } & CellPoolOptions) | ({ tier: 'process' } & SandboxPoolOptions);
 
-export interface Transformer<P extends CellPool | SandboxPool = CellPool | SandboxPool> {
+export interface Transformer<P extends WasmPool | CellPool | SandboxPool = WasmPool | CellPool | SandboxPool> {
   pool: P;
   warm(): Promise<void>;
   /** Run `handler` with `input` as `ctx.body` in a fresh sandbox with no capability. */
@@ -401,7 +401,11 @@ export interface Isolation {
   cells(options: CellPoolOptions): CellPool;
   /** Wasm tier: every request starts from a snapshot of the loaded file. */
   wasm(options: WasmPoolOptions): WasmPool;
-  /** Interpret other users' data with no capability, in a fresh sandbox per call. Default tier 'cell'. */
+  /**
+   * Interpret other users' data with no capability, in a fresh sandbox per call. With `source`, the wasm tier
+   * (recommended for parsers that are pure JavaScript); with `module`, the cell tier (or `tier: 'process'`).
+   */
+  transformer(options: { tier?: 'wasm' } & WasmPoolOptions): Transformer<WasmPool>;
   transformer(options: { tier?: 'cell' } & CellPoolOptions): Transformer<CellPool>;
   transformer(options: { tier: 'process' } & SandboxPoolOptions): Transformer<SandboxPool>;
   /** Close every pool created here. */

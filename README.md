@@ -232,13 +232,14 @@ Cells seal process-wide APIs (V8 flags, kill, nested workers, sqlite, and more).
 Tools that keep that capability small:
 - **Broker ops declare `access` and `owner`.** GET routes can only be granted `read` ops (checked at startup). With `owner`, the broker refuses to return rows that belong to someone else, which catches IDOR bugs inside broker functions.
 - **`fresh: true`** gives a route a disposable sandbox per request, so a payload cannot persist into the user's later requests.
-- **`iso.transformer()`** interprets data written by *other* users (markdown, rich text, images) with no capability at all, in a fresh sandbox per call.
+- **`iso.transformer()`** interprets data written by *other* users (markdown, YAML, rich text, images) with no capability at all, in a fresh sandbox per call. With `source` it runs on the wasm tier, which fits parsers best: no Node APIs exist inside, every call starts from the loaded file's snapshot, and memory corruption in the parser stays in WebAssembly memory. Bundle a pure-JS parser into the file as for any wasm handler. Measured with marked on a 1KB document: 4ms per call, against 41ms on the cell tier (`module`), which starts a new isolate per call and remains the choice for parsers that need Node.
 
 ```js
 app.get('/feed', { isolate: { pool, handler: 'renderFeed', ops: ['comments.list'], fresh: true } });
 
-const md = iso.transformer({ module: new URL('./render.js', import.meta.url) });
-const html = await md.run('renderMarkdown', comment.text);   // no capability, no persistence
+// render.wasm.js: esbuild of `import { marked } from 'marked'; export const renderMarkdown = (ctx) => marked.parse(ctx.body);`
+const md = iso.transformer({ source: new URL('./render.wasm.js', import.meta.url) });
+const html = await md.run('renderMarkdown', comment.text);   // no capability, no persistence, no Node APIs
 ```
 
 ### Resources: broker ops without hand-written queries
@@ -426,7 +427,7 @@ Limits: Shield is a filter, not isolation. A vulnerability whose request looks n
 ## Running
 
 ```bash
-npm test          # 377 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
+npm test          # 383 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
 npm run test:os   # Docker: attack suite against a network-less sandbox host (network and memory isolation)
 npm run bench     # isolation performance
 npm run bench:per-request   # per-request isolation: wasm vs cell vs process

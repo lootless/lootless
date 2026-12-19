@@ -42,6 +42,11 @@ export function createIsolation(options = {}) {
     pools.add(p);
     return p;
   };
+  const wasm = (options) => {
+    const p = new WasmPool(options, deps);
+    pools.add(p);
+    return p;
+  };
   return {
     broker,
     issuer,
@@ -54,23 +59,25 @@ export function createIsolation(options = {}) {
      * absent by construction and the capability never enters the sandbox. Handlers are plain JavaScript (no imports).
      *   const w = iso.wasm({ source: new URL('./handlers.wasm.js', import.meta.url) });
      */
-    wasm(options) {
-      const p = new WasmPool(options, deps);
-      pools.add(p);
-      return p;
-    },
+    wasm,
     /**
-     * Transformer: interpret data written by *other* users (markdown, images, rich text) with no capability at all,
+     * Transformer: interpret data written by *other* users (markdown, YAML, rich text, images) with no capability at all,
      * in a fresh sandbox per call. A stored (second-order) payload that triggers a parser bug can then only corrupt
-     * the output of that one call: it holds no capability, cannot persist to later requests, and (with the OS layer)
+     * the output of that one call: it holds no capability, cannot persist to later calls, and (with the OS layer)
      * has no network.
      *
-     *   const md = iso.transformer({ module: new URL('./render.js', import.meta.url) });
+     * With source (a wasm handler file, pure-JS parsers bundled in), it runs on the wasm tier: no Node APIs at all,
+     * every call starts from the loaded file's snapshot, memory corruption in the parser stays in WebAssembly memory,
+     * and a call costs about as much as a wasm request. With module, it runs on the cell (or process) tier, for
+     * parsers that need Node.
+     *
+     *   const md = iso.transformer({ source: new URL('./render.wasm.js', import.meta.url) });
      *   const html = await md.run('renderMarkdown', comment.text);
      */
-    transformer({ tier = 'cell', ...options }) {
-      if (tier !== 'cell' && tier !== 'process') throw new TypeError("[lootless] transformer tier must be 'cell' or 'process'");
-      const p = tier === 'cell' ? cells(options) : pool(options);
+    transformer({ tier, ...options }) {
+      tier ??= options.source !== undefined ? 'wasm' : 'cell';
+      if (tier !== 'cell' && tier !== 'process' && tier !== 'wasm') throw new TypeError("[lootless] transformer tier must be 'wasm', 'cell', or 'process'");
+      const p = tier === 'wasm' ? wasm(options) : tier === 'cell' ? cells(options) : pool(options);
       return {
         pool: p,
         warm: () => p.warm(),
