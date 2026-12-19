@@ -14,6 +14,7 @@ import { serveStatic } from './static.js';
 import { lockdown } from './lockdown.js';
 import { guardEgress } from './egress.js';
 import { secretScanner, redactingLogger } from './secrets.js';
+import { hostChecks } from './hostcheck.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { deriveKey, hmac, randomToken, resolveSecret, safeEqual } from './crypto.js';
 
@@ -21,7 +22,7 @@ const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 const SUPPORTED_METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']);
 const APP_OPTIONS = new Set([
   'env', 'secret', 'allowedHosts', 'authenticate', 'limits', 'rateLimit',
-  'csp', 'cspMode', 'cookieDomain', 'cors', 'trustProxy', 'redirectHosts', 'logger', 'onSecurityEvent', 'lockdown', 'egress', 'secrets',
+  'csp', 'cspMode', 'cookieDomain', 'cors', 'trustProxy', 'redirectHosts', 'logger', 'onSecurityEvent', 'lockdown', 'egress', 'secrets', 'hostChecks',
 ]);
 const SECRETS_KEYS = new Set(['values', 'env']);
 const EGRESS_KEYS = new Set(['allow', 'allowMetadata']);
@@ -222,6 +223,8 @@ export class App {
     const secret = resolveSecret(options.secret, this.dev, this.logger);
     this._keys = { cookie: deriveKey(secret, 'cookie'), csrf: deriveKey(secret, 'csrf') };
     this._secretsPlan = secretsPlan(options.secrets, this.env);
+    if (options.hostChecks !== undefined && typeof options.hostChecks !== 'boolean') throw new TypeError('[lootless] hostChecks must be a boolean');
+    this._hostChecks = options.hostChecks ?? !LOCAL_ENVS.has(this.env);
     // the app's own key material, for the leak check (src/secrets.js)
     this._ownSecrets = [{ name: 'app secret', value: secret }, { name: 'cookie key', value: this._keys.cookie }, { name: 'csrf key', value: this._keys.csrf }];
     this._leaks = null;
@@ -722,6 +725,11 @@ export class App {
       this._leaks = { scanner, mode: this._secretsPlan.mode };
       this.logger = redactingLogger(this.logger, scanner);
     }
+    // what the machine lets a bug in Node itself do (src/hostcheck.js): reported, once per process
+    if (this._hostChecks && !hostChecksReported) {
+      hostChecksReported = true;
+      for (const f of hostChecks()) this.logger[f.level === 'warn' ? 'warn' : 'info']?.(`[lootless] host: ${f.message}`);
+    }
     if (this._lockdown) lockdown({ ...this._lockdown, log: (line) => this.logger.warn?.(line) });
     else if (!LOCAL_ENVS.has(this.env)) this.logger.warn?.('[lootless] lockdown is off in production (lockdown: false): eval, prototype pollution, and late module loads are not refused');
     if (this.dev) {
@@ -744,6 +752,7 @@ export const createApp = (options) => new App(options);
 
 const LOCAL_ENVS = new Set(['development', 'test']);
 const requestScope = new AsyncLocalStorage();
+let hostChecksReported = false;
 
 /**
  * What listen() checks responses and logs for (src/secrets.js). Default: enforced in production (a response containing a

@@ -336,6 +336,10 @@ A container without a network still has a loopback interface, and the host's con
 
 The recommended settings are in [`test/os/compose.yaml`](test/os/compose.yaml). `npm run test:os` runs the attack suite in that setup and verifies that network access, sandbox-to-sandbox sockets, and memory bombs are contained.
 
+For a whole deployment, [`deploy/docker/compose.yaml`](deploy/docker/compose.yaml) is a template: the app started by `lootless-start` and allowed to write only its data directory, the sandbox host and the key server without a network, and every service with a read-only filesystem, no Linux capabilities, no privilege escalation, and a process limit, from an image whose code is owned by root and run by an unprivileged user.
+
+A production app also checks its host when it starts listening and logs what would let a bug in Node itself take everything: running as root, code (the package or its `node_modules`) the process can write, so a web shell would run on the next start, an enabled inspector, and no permission model. These are reported, not refused; `hostChecks: false` silences them, and `hostChecks()` returns them for your own health checks.
+
 Every security claim above is backed by a test in [`test/`](test/); the attack scenarios are in [`test/attack-suite.js`](test/attack-suite.js).
 
 ## Vault: encrypt fields per user
@@ -444,7 +448,7 @@ Limits: Shield is a filter, not isolation. A vulnerability whose request looks n
 ## Running
 
 ```bash
-npm test          # 389 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
+npm test          # 400 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
 npm run test:os   # Docker: attack suite against a network-less sandbox host (network and memory isolation)
 npm run bench     # isolation performance
 npm run bench:per-request   # per-request isolation: wasm vs cell vs process

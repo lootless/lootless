@@ -80,3 +80,12 @@ describe('[OS] sandboxes cannot open sockets', () => {
     });
   }
 });
+
+// The deploy image (deploy/docker/Dockerfile) in the hardened settings: the host checks find nothing to report but the
+// absent permission model (this test runs plain node, not lootless-start).
+test('host checks: the hardened container runs as a user that cannot write its code', async () => {
+  const { hostChecks } = await import('../../src/hostcheck.js');
+  const found = hostChecks({ entry: '/app/test/os/os.test.js' }).map((f) => f.check);
+  assert.ok(!found.includes('root'), JSON.stringify(found));
+  assert.ok(!found.includes('writable_code'), JSON.stringify(found));
+});

@@ -460,7 +460,18 @@ export interface AppOptions<U = unknown> {
    * test. `false` turns it off.
    */
   secrets?: boolean | { values?: readonly (string | Buffer)[]; env?: boolean };
+  /** Log host findings (root, writable code, inspector, no permission model) when listening. Default: on in production. */
+  hostChecks?: boolean;
 }
+
+export interface HostFinding {
+  check: 'root' | 'writable_code' | 'inspector' | 'permission_model';
+  level: 'warn' | 'info';
+  message: string;
+}
+
+/** What this process can do on its machine that would turn a bug in Node into a full compromise. */
+export declare function hostChecks(options?: { entry?: string | null; execArgv?: readonly string[]; nodeOptions?: string; getuid?: (() => number) | null; permission?: unknown }): HostFinding[];
 
 export interface EgressOptions {
   /**
