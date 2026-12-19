@@ -302,7 +302,7 @@ export class CellPool {
     } catch {
       throw new HttpError(503, 'Service unavailable');
     }
-    const cap = this.#issue({ sub: user.id, sid: session, ops, aud: 'data-broker' });
+    const cap = this.#issue({ sub: user.id, sid: session, ops, aud: 'data-broker', ttlMs: this.#o.timeoutMs + 1_000 });
     const id = ++this.#seq;
     shard.sessions.add(session);
     shard.seen.delete(session);

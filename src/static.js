@@ -50,6 +50,21 @@ export async function serveStatic(ctx, root, segments) {
   }
   if (!info.isFile()) throw new HttpError(404);
 
+  // Open before answering: a file that cannot be read (permissions, deleted after stat) is a 404, not a dropped connection
+  let stream = null;
+  if (ctx.method !== 'HEAD') {
+    stream = createReadStream(real);
+    try {
+      await new Promise((resolve, reject) => {
+        stream.once('open', resolve);
+        stream.once('error', reject);
+      });
+    } catch {
+      stream.destroy();
+      throw new HttpError(404);
+    }
+  }
+
   const type = MIME[path.extname(real).toLowerCase()];
   const { res } = ctx;
   res.statusCode = 200;
@@ -58,13 +73,13 @@ export async function serveStatic(ctx, root, segments) {
   res.setHeader('Content-Length', info.size);
   res.setHeader('Cache-Control', 'public, max-age=3600');
 
-  if (ctx.method === 'HEAD') {
+  if (!stream) {
     res.end();
     return;
   }
   // pipeline closes the file when the client goes away (pipe left one descriptor open per aborted download)
   try {
-    await pipeline(createReadStream(real), res);
+    await pipeline(stream, res);
   } catch (e) {
     if (!res.headersSent) throw e;
     res.destroy();

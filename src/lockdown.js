@@ -164,13 +164,23 @@ function denyNative(mode, log) {
   }
   // SIGUSR1 starts the inspector (a debugger anyone reaching its port can drive). pid 0 and negative pids signal a
   // process group, which includes this process.
+  // process.kill calls the raw binding process._kill(pid, signalNumber), which is reachable too: both are checked
+  const usr1To = (pid, signal) => (signal === 'SIGUSR1' || (SIGUSR1 !== undefined && signal === SIGUSR1)) && (Number(pid) <= 0 || Number(pid) === process.pid);
+  const checkUsr1 = (pid, signal) => {
+    if (!usr1To(pid, signal)) return;
+    if (mode === 'enforce') throw new Error('[lootless] lockdown: activating the inspector is disabled');
+    report(log, 'SIGUSR1 sent to this process');
+  };
   const realKill = process.kill;
+  const rawKill = process._kill;
+  if (typeof rawKill === 'function') {
+    define(process, '_kill', function _kill(pid, signal) {
+      checkUsr1(pid, signal);
+      return rawKill.call(process, pid, signal);
+    });
+  }
   define(process, 'kill', function kill(pid, signal) {
-    const usr1 = signal === 'SIGUSR1' || (SIGUSR1 !== undefined && signal === SIGUSR1);
-    if (usr1 && (Number(pid) <= 0 || Number(pid) === process.pid)) {
-      if (mode === 'enforce') throw new Error('[lootless] lockdown: activating the inspector is disabled');
-      report(log, 'SIGUSR1 sent to this process');
-    }
+    checkUsr1(pid, signal);
     return realKill.call(process, pid, signal);
   });
 }

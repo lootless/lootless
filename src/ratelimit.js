@@ -22,6 +22,15 @@ export function checkKeys(name, obj, allowed) {
  * Rate-limit key for a client address. One IPv6 client usually controls a whole /64, so IPv6 addresses are grouped by
  * /64 (found by an internal audit, 2026-12-18: rotating addresses inside a /64 bypassed per-address limits).
  */
+/** A client address from X-Forwarded-For: "1.2.3.4:5678" and "[::1]:5678" lose the port; anything not an IP is null. */
+export function normalizeIp(value) {
+  let s = String(value ?? '').trim();
+  const bracket = /^\[([^\]]+)\](?::\d+)?$/.exec(s);
+  if (bracket) s = bracket[1];
+  else if (/^\d{1,3}(\.\d{1,3}){3}:\d+$/.test(s)) s = s.slice(0, s.lastIndexOf(':'));
+  return isIP(s.split('%')[0]) ? s : null;
+}
+
 export function rateKey(ip) {
   const s = String(ip).split('%')[0];
   const mapped = s.match(/^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i);
@@ -57,7 +66,7 @@ export class RateLimiter {
 
   hit(ip) {
     const key = rateKey(ip);
-    const now = Date.now();
+    const now = performance.now(); // monotonic: a wall clock set back an hour extended every block by an hour
     let e = this.#map.get(key);
     if (!e || e.reset <= now) {
       if (e) this.#map.delete(key);
@@ -69,4 +78,5 @@ export class RateLimiter {
     if (e.count > this.max) return { ok: false, retryAfter: Math.ceil((e.reset - now) / 1000) };
     return { ok: true };
   }
-}
+}import { isIP } from 'node:net';
+

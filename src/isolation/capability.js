@@ -62,11 +62,13 @@ export class CapabilityIssuer {
     this.#keys.length = Math.min(this.#keys.length, 2);
   }
 
-  issue({ sub, sid, ops, aud }) {
+  /** ttlMs: a longer lifetime for one token (a request that may run longer than the default), at most 5 minutes */
+  issue({ sub, sid, ops, aud, ttlMs }) {
     if (Date.now() - this.#keys[0].created > this.#rotateMs) this.rotate();
     const key = this.#keys[0];
     const now = Date.now();
-    const payload = { kid: key.kid, sub: String(sub), sid: String(sid), rid: randomUUID(), ops: [...ops], aud, iat: now, exp: now + this.#ttlMs };
+    const ttl = Math.min(300_000, Math.max(this.#ttlMs, Number.isFinite(ttlMs) ? ttlMs : 0));
+    const payload = { kid: key.kid, sub: String(sub), sid: String(sid), rid: randomUUID(), ops: [...ops], aud, iat: now, exp: now + ttl };
     const body = Buffer.from(JSON.stringify(payload)).toString('base64url');
     const data = Buffer.from(this.#prefix + body);
     const sig = this.#mode === 'hmac' ? hmacSig(key.secret, data) : sign(null, data, key.privateKey);

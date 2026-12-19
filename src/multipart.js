@@ -66,6 +66,17 @@ function splitParams(value) {
   return out;
 }
 
+/** charset'lang'percent-encoded (RFC 5987); UTF-8 only. null if it cannot be decoded. */
+function decodeExtValue(v) {
+  const m = /^utf-8'[^']*'(.*)$/i.exec(v);
+  if (!m) return null;
+  try {
+    return decodeURIComponent(m[1]);
+  } catch {
+    return null;
+  }
+}
+
 function parseParams(parts) {
   const params = new Map();
   for (const p of parts) {
@@ -150,9 +161,12 @@ export function parseMultipart(buf, boundary, { types, maxFiles, maxFileBytes, m
     const content = buf.subarray(bodyStart, end);
     pos = end + next.length;
 
+    // filename*=UTF-8''... (RFC 5987, sent by some clients for non-ASCII names) marks a file part as filename= does
+    const hasName = params.has('filename') || params.has('filename*');
+    const clientName = params.has('filename*') ? decodeExtValue(params.get('filename*')) ?? params.get('filename') ?? '' : params.get('filename');
     // browsers send an empty <input type=file> as filename="" with no content: nothing was chosen
-    if (params.has('filename') && params.get('filename') === '' && content.length === 0) continue;
-    if (params.has('filename')) {
+    if (hasName && clientName === '' && content.length === 0) continue;
+    if (hasName) {
       if (files.length >= maxFiles) throw new HttpError(413, 'Too many files');
       if (content.length > maxFileBytes) throw new HttpError(413, 'File too large');
       const type = sniff(content);
@@ -164,7 +178,7 @@ export function parseMultipart(buf, boundary, { types, maxFiles, maxFileBytes, m
         type,
         size: data.length,
         sha256: createHash('sha256').update(data).digest('hex'),
-        clientName: sanitizeClientName(params.get('filename')),
+        clientName: sanitizeClientName(clientName),
         data,
       }));
     } else {

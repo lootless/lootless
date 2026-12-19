@@ -35,6 +35,14 @@ export class Schema {
     return c;
   }
   default(value) {
+    // copied per request (structuredClone): check now that it can be, instead of failing every request later
+    if (value !== null && typeof value === 'object') {
+      try {
+        structuredClone(value);
+      } catch {
+        throw new TypeError('[lootless] .default(): the value cannot be copied per request (use a function returning a fresh value)');
+      }
+    }
     const c = this.#clone();
     c._optional = true;
     c._default = value;
@@ -53,12 +61,23 @@ export class Schema {
 
 const notArray = (v, p, c) => (Array.isArray(v) ? issue(c, p, c.coerce ? 'duplicate parameter' : 'unexpected array') : null);
 
+/** Limits are checked when a schema is built: NaN (an unset env var through Number()) would turn a limit off silently. */
+function limits(what, min, max, { integer = true, floor = 0 } = {}) {
+  for (const [name, v] of [['min', min], ['max', max]]) {
+    if (typeof v !== 'number' || Number.isNaN(v) || (integer && !Number.isSafeInteger(v)) || v < floor) throw new TypeError(`[lootless] ${what}: ${name} must be ${integer ? 'an integer' : 'a number'} >= ${floor} (got ${v})`);
+  }
+  if (min > max) throw new TypeError(`[lootless] ${what}: min (${min}) is greater than max (${max})`);
+}
+
 function string({ min = 0, max = 1000, pattern, trim = true } = {}) {
+  limits('s.string', min, max);
+  if (pattern !== undefined && !(pattern instanceof RegExp)) throw new TypeError('[lootless] s.string: pattern must be a RegExp');
   return new Schema((v, p, c) => {
     if (notArray(v, p, c)) return INVALID;
     if (typeof v !== 'string') return issue(c, p, 'expected string');
     if (trim) v = v.trim();
-    if (v.includes('\0')) return issue(c, p, 'invalid characters');
+    // NUL, and lone surrogates (not valid UTF-16: they break encodeURIComponent, cookies, and many encoders downstream)
+    if (v.includes('\0') || !v.isWellFormed()) return issue(c, p, 'invalid characters');
     if (v.length < min) return issue(c, p, `must be at least ${min} characters`);
     if (v.length > max) return issue(c, p, `must be at most ${max} characters`);
     if (pattern) {
@@ -70,6 +89,7 @@ function string({ min = 0, max = 1000, pattern, trim = true } = {}) {
 }
 
 function number({ min = -Number.MAX_SAFE_INTEGER, max = Number.MAX_SAFE_INTEGER, int = false } = {}) {
+  limits(int ? 's.int' : 's.number', min, max, { integer: false, floor: -Infinity });
   return new Schema((v, p, c) => {
     if (notArray(v, p, c)) return INVALID;
     if (c.coerce && typeof v === 'string' && /^-?\d{1,16}(\.\d{1,16})?$/.test(v)) v = Number(v);
@@ -92,6 +112,8 @@ function boolean() {
 }
 
 function enumOf(values) {
+  // a string is iterable: s.enum('admin') allowed 'a', 'd', ... instead of 'admin'
+  if (!Array.isArray(values) || values.length === 0) throw new TypeError('[lootless] s.enum: expected a non-empty array of values');
   const allowed = [...values];
   return new Schema((v, p, c) => {
     if (notArray(v, p, c)) return INVALID;
@@ -100,6 +122,7 @@ function enumOf(values) {
 }
 
 function array(item, { min = 0, max = 100 } = {}) {
+  limits('s.array', min, max);
   const itemSchema = toSchema(item);
   return new Schema((v, p, c) => {
     if (c.coerce && !Array.isArray(v)) v = [v];
@@ -117,6 +140,7 @@ function array(item, { min = 0, max = 100 } = {}) {
 }
 
 function object(shape, { unknown = 'reject' } = {}) {
+  if (unknown !== 'reject' && unknown !== 'strip') throw new TypeError(`[lootless] s.object: unknown must be 'reject' or 'strip' (got ${JSON.stringify(unknown)})`);
   const entries = Object.entries(shape).map(([k, sch]) => [k, toSchema(sch)]);
   const keys = new Set(entries.map(([k]) => k));
   return new Schema((v, p, c) => {

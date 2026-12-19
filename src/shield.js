@@ -17,7 +17,7 @@
 import { pipeline } from 'node:stream';
 import { lockdown } from './lockdown.js';
 import http from 'node:http';
-import { RateLimiter, positiveInt, checkKeys } from './ratelimit.js';
+import { RateLimiter, positiveInt, checkKeys, normalizeIp } from './ratelimit.js';
 
 const KEYS = new Set(['upstream', 'allowedHosts', 'env', 'trustProxy', 'rateLimit', 'limits', 'csrf', 'allowedOrigins', 'paths', 'pollutionGuard', 'hideErrors', 'headers', 'cookies', 'timeouts', 'onEvent', 'lockdown']);
 const LIMIT_KEYS = new Set(['body', 'url', 'jsonDepth', 'queryParams']);
@@ -199,7 +199,8 @@ export class Shield {
   #clientIp(req) {
     if (this.#o.trustProxy) {
       const xff = String(req.headers['x-forwarded-for'] ?? '').split(',').map((s) => s.trim()).filter(Boolean);
-      if (xff.length) return xff[xff.length - 1];
+      const ip = xff.length ? normalizeIp(xff[xff.length - 1]) : null; // "1.2.3.4:5678" from IIS/ARR: one key per client
+      if (ip) return ip;
     }
     return req.socket.remoteAddress ?? 'unknown';
   }

@@ -229,7 +229,7 @@ export class WasmPool {
     ]).finally(() => clearTimeout(startTimer));
     if (runner.loadError) throw new HttpError(500, 'Internal Server Error'); // logged when the runner loaded the file
     // The capability stays in this process: runners only see op names.
-    const cap = this.#issue({ sub: user.id, sid: session, ops, aud: 'data-broker' });
+    const cap = this.#issue({ sub: user.id, sid: session, ops, aud: 'data-broker', ttlMs: this.#cfg.timeoutMs + 1_000 });
     const id = ++this.#seq;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {

@@ -293,7 +293,8 @@ function writeOnlyFields(options) {
 }
 
 function idOf(value, what) {
-  if ((typeof value !== 'string' && typeof value !== 'number') || String(value).length === 0 || String(value).length > MAX_ID) {
+  // numbers must be safe integers: NaN or Infinity (a missing column through Number()) gave many rows the same id
+  if ((typeof value !== 'string' && !(typeof value === 'number' && Number.isSafeInteger(value))) || String(value).length === 0 || String(value).length > MAX_ID) {
     throw new TypeError(`[lootless] vault: ${what} must be a non-empty string or number${what === 'record id' ? ' (generate ids before inserting)' : ''}`);
   }
   return String(value);

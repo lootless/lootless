@@ -18,6 +18,9 @@ let sandboxSeq = 0;
 export class SandboxPool {
   #opts;
   #issue;
+  #startFailures = 0;
+  #backoffUntil = 0;
+  #backoffTimer = null;
   #broker;
   #onEvent;
   #idle = [];
@@ -123,7 +126,9 @@ export class SandboxPool {
       child.on('message', onMsg);
       child.once('exit', (code) => reject(new Error(`sandbox exited during startup (code ${code})`)));
     });
-    sb.ready.catch(() => {});
+    sb.ready.then(() => {
+      this.#startFailures = 0;
+    }, () => this.#startFailed());
     child.on('message', (m) => this.#onMessage(sb, m));
     child.on('exit', () => this.#onExit(sb));
     child.on('error', () => this.#kill(sb));
@@ -141,8 +146,24 @@ export class SandboxPool {
     if (sb.logLeft <= 0) this.#opts.log(`[sandbox#${sb.id}] (log limit reached; further output dropped)`);
   }
 
+  // A handler module that fails to load (a syntax error, missing configuration) made the pool restart sandboxes in a
+  // loop, about 20 processes a second with no requests. After 3 failed starts in a row: back off (0.5s doubling to 30s),
+  // log once per streak, and answer requests with 503 meanwhile.
+  #startFailed() {
+    if (this.#closed) return;
+    this.#startFailures++;
+    if (this.#startFailures < 3) return;
+    const delay = Math.min(30_000, 500 * 2 ** (this.#startFailures - 3));
+    if (this.#startFailures === 3) this.#opts.log(`[lootless] sandboxes keep failing to start (${this.#opts.modulePath}); retrying with backoff, up to 30s`);
+    this.#backoffUntil = Date.now() + delay;
+    clearTimeout(this.#backoffTimer);
+    this.#backoffTimer = setTimeout(() => this.#refill(), delay);
+    this.#backoffTimer.unref?.();
+  }
+
   #refill() {
     if (this.#closed) return;
+    if (Date.now() < this.#backoffUntil) return;
     while (this.#idle.length < this.#opts.size) this.#idle.push(this.#spawn());
   }
 
@@ -162,9 +183,11 @@ export class SandboxPool {
    */
   async run({ user, session, handler, ops, request }) {
     if (this.#closed) throw new HttpError(503, 'Service unavailable');
+    if (Date.now() < this.#backoffUntil && !this.#bySession.get(session)) throw new HttpError(503, 'Service unavailable');
     const sb = this.#acquire(session);
     await sb.ready;
-    const cap = this.#issue({ sub: user.id, sid: session, ops, aud: 'data-broker' });
+    // the token lives as long as the request may (a broker call after a slow step must not find it expired)
+    const cap = this.#issue({ sub: user.id, sid: session, ops, aud: 'data-broker', ttlMs: this.#opts.timeoutMs + 1_000 });
     const id = ++this.#reqSeq;
     sb.requests++;
     sb.lastUsed = Date.now();
@@ -253,6 +276,7 @@ export class SandboxPool {
   async close() {
     this.#closed = true;
     clearInterval(this.#sweeper);
+    clearTimeout(this.#backoffTimer);
     const exits = [...this.#all].map((sb) => new Promise((r) => (sb.dead && sb.child.exitCode !== null ? r() : sb.child.once('exit', r))));
     for (const sb of this.#all) this.#kill(sb);
     await Promise.all(exits);

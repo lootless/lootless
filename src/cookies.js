@@ -74,6 +74,7 @@ export class Cookies {
     if (!['Strict', 'Lax', 'None'].includes(sameSite)) throw new TypeError('sameSite must be Strict, Lax or None');
     if (sameSite === 'None' && !this.#secure) throw new TypeError('SameSite=None requires a secure context');
 
+    if (!v.isWellFormed()) throw new TypeError('cookie value contains a lone surrogate (not valid UTF-16) and cannot be encoded');
     const parts = [`${full}=${encodeURIComponent(v)}`, 'Path=/', `SameSite=${sameSite}`];
     if (this.#domain) parts.push(`Domain=${this.#domain}`);
     if (this.#secure) parts.push('Secure');

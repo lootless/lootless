@@ -28,6 +28,7 @@ export function serveCluster(start, options = {}) {
       if (m?.t === 'lootless:ready' && ++n === workers) resolve();
     });
   });
+  ready.catch(() => {}); // awaited or not, giving up only sets the exit code; healthy workers keep serving
   for (let i = 0; i < workers; i++) cluster.fork();
   cluster.on('exit', (w, code, signal) => {
     if (w.exitedAfterDisconnect) return;

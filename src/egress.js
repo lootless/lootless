@@ -137,11 +137,19 @@ export function guardEgress({ allow, allowMetadata = false, mode = 'enforce', lo
   }
   const policy = makePolicy(allow, allowMetadata);
 
+  // Callbacks run inside DNS callbacks: an exception there would crash the process
+  const safely = (f, ...a) => {
+    try {
+      f(...a);
+    } catch {
+      /* a reporting failure must not take the process down */
+    }
+  };
   const refuse = (socket, info) => {
-    onRefused(info);
+    safely(onRefused, info);
     const what = `${info.host}${info.address && info.address !== info.host ? ` (${info.address})` : ''}:${info.port}`;
     if (mode === 'report') {
-      log(`[lootless] egress (report mode): a connection to ${what} would be refused in production: ${info.reason}`);
+      safely(log, `[lootless] egress (report mode): a connection to ${what} would be refused in production: ${info.reason}`);
       return null;
     }
     return Object.assign(new Error(`[lootless] egress: connection to ${what} refused (${info.reason})`), { code: 'ERR_LOOTLESS_EGRESS' });

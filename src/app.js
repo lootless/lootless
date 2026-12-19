@@ -9,7 +9,7 @@ import { applySecurityHeaders, buildCsp, PROTECTED_HEADERS } from './headers.js'
 import { readBody, parseBody, paramsToObject } from './body.js';
 import { parseBoundary, parseMultipart, UPLOAD_TYPES } from './multipart.js';
 import { compileCors, applyCors, isAllowedOrigin } from './cors.js';
-import { RateLimiter, positiveInt, checkKeys } from './ratelimit.js';
+import { RateLimiter, positiveInt, checkKeys, normalizeIp } from './ratelimit.js';
 import { serveStatic } from './static.js';
 import { lockdown } from './lockdown.js';
 import { guardEgress } from './egress.js';
@@ -126,6 +126,11 @@ class Context {
   #send(status, type, body) {
     if (this.sent) throw new Error('[lootless] response already sent');
     if (status) this.res.statusCode = status;
+    // 204 and 304 have no body (RFC 9110): sending one with a Content-Length confuses clients and proxies
+    if (this.res.statusCode === 204 || this.res.statusCode === 304) {
+      this.res.end();
+      return;
+    }
     this.res.setHeader('Content-Type', type);
     this.res.setHeader('Content-Length', Buffer.byteLength(body));
     this.res.end(body);
@@ -408,8 +413,10 @@ export class App {
   #clientIp(req) {
     if (this._trustProxy) {
       const xff = String(req.headers['x-forwarded-for'] ?? '').split(',').map((s) => s.trim()).filter(Boolean);
-      // Rightmost value = address seen directly by the trusted proxy (values to the left can be forged by the client)
-      if (xff.length) return xff[xff.length - 1];
+      // Rightmost value = address seen directly by the trusted proxy (values to the left can be forged by the client).
+      // Proxies such as IIS/ARR append a port ("1.2.3.4:5678"), which gave every connection its own rate-limit key.
+      const ip = xff.length ? normalizeIp(xff[xff.length - 1]) : null;
+      if (ip) return ip;
     }
     return req.socket.remoteAddress ?? 'unknown';
   }
@@ -595,6 +602,11 @@ export class App {
     } else if (err instanceof HttpError) {
       status = Number.isInteger(err.status) && err.status >= 400 && err.status <= 599 ? err.status : 500;
       body = { error: err.expose ? err.message : http.STATUS_CODES[status] };
+    } else if (req.socket?.destroyed || err?.code === 'ECONNRESET' || err?.message === 'aborted') {
+      // (req.destroyed is true after any fully read body; the socket says whether the client is still there)
+      // the client went away (mid-body, mid-response): nothing to answer and nothing wrong with the app
+      res.destroy();
+      return;
     } else {
       this.logger.error?.(`[lootless] unhandled error (request ${requestId})`, err);
       // Never expose internal details (message/stack) in production
