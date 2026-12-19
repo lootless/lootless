@@ -515,11 +515,12 @@ describe('[policy] lootless.codegen.lock: only code that was recorded is generat
     const a = project(files);
     const b = realpathSync.native(mkdtempSync(path.join(tmpdir(), 'lootless-moved-')));
     try {
-      const src = 'return "ROOT".length';
+      // a file inside the root, as generated code holds one (ejs puts the template's file name there)
+      const src = 'return "ROOT\\\\views\\\\x.ejs".length';
       assert.match((await run(a, src, '--codegen', 'record')).out, /^\d+$/m);
       cpSync(a, b, { recursive: true });
       const r = await run(b, src);
-      assert.equal(r.out.trim(), String(b.length), r.err);
+      assert.equal(r.out.trim(), String(b.length + '\\views\\x.ejs'.length), r.err);
     } finally {
       rmSync(a, { recursive: true, force: true });
       rmSync(b, { recursive: true, force: true });
@@ -677,5 +678,117 @@ describe('[policy] re-audit regressions: code in the realm and the main realm\'s
       const lazy = r(() => require('gen/lazy.js')());
       console.log(JSON.stringify({ lazy, limit: Error.stackTraceLimit }));`);
     assert.deepEqual(out, { lazy: '42', limit: 0 });
+  });
+});
+
+// Findings of the second audit of the code-generation realm (2026-12-20); each test fails on the code before the fix
+describe('[policy] audit (2026-12-20): the realm, the lock, and what the checks call', () => {
+  const files = {
+    'node_modules/gen/package.json': { name: 'gen', main: 'index.js' },
+    'node_modules/gen/index.js': 'module.exports = { run: (s) => Function(s)() };\n',
+    'node_modules/gen/lazy.js': 'module.exports = () => Function("return 41 + 1")();\n',
+    'node_modules/gen/args.js': 'module.exports = arguments.length + ":" + typeof arguments[0] + ":" + typeof arguments[1];\n',
+    'node_modules/other/package.json': { name: 'other', main: 'index.js' },
+    'node_modules/other/index.js': 'module.exports = { run: (s) => Function(s)() };\n',
+    'lootless.policy.json': { version: 1, allow: { codeGeneration: [{ package: 'gen', reason: 'compiles templates' }] } },
+  };
+  const PRELUDE = `
+    import { createRequire } from 'node:module';
+    const require = createRequire(import.meta.url);
+    const gen = require('gen');
+    const r = (f) => { try { return String(f()); } catch (e) { return e && e.name === 'EvalError' ? 'refused: ' + e.message : 'error: ' + (e && e.message); } };`;
+  const runWith = async (main, options = [], extra = {}) => {
+    const dir = project({ ...files, ...extra, 'main.js': main });
+    try {
+      const r = await runStart([...options, path.join(dir, 'main.js')]);
+      return JSON.parse(r.out || JSON.stringify({ err: r.err }));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  };
+
+  // Node rejects import() in the realm with an error of the main realm: its prototypes led to the main Object
+  test('unrecorded code may not contain import(), however it is spaced or commented', async () => {
+    const out = await runWith(`${PRELUDE}
+      console.log(JSON.stringify({
+        plain: r(() => gen.run('return import("node:fs")')),
+        spaced: r(() => gen.run('return import \\n ("node:fs")')),
+        commented: r(() => gen.run('return import/* x */("node:fs")')),
+        word: r(() => gen.run('return "important"')),
+      }));`, ['--codegen', 'report']);
+    assert.match(out.plain, /^refused: .*import\(\) is not available/);
+    assert.match(out.spaced, /^refused: .*import\(\)/);
+    assert.match(out.commented, /^refused: .*import\(\)/);
+    assert.equal(out.word, 'important');
+  });
+
+  test("the realm's built-ins are frozen, not only closed to new properties", async () => {
+    const out = await runWith(`${PRELUDE}
+      gen.run('try { String.prototype.trim = function () { return "replaced" } } catch (e) {} try { Array.prototype.join = function () { return "replaced" } } catch (e) {}');
+      console.log(JSON.stringify({ later: gen.run('return [" a ".trim(), ["a", "b"].join("-")].join()') }));`, ['--codegen', 'report']);
+    assert.deepEqual(out, { later: 'a,a-b' });
+  });
+
+  test('crypto.hash and fs.realpathSync.native replaced at run time change neither the lock nor which package gets the realm', async () => {
+    const out = await runWith(`${PRELUDE}
+      const crypto = require('node:crypto');
+      const fs = require('node:fs');
+      const nodeModule = require('node:module');
+      crypto.hash = () => 'f'.repeat(64);
+      fs.realpathSync.native = (p) => String(p).replace('other', 'gen');
+      nodeModule.syncBuiltinESMExports();
+      console.log(JSON.stringify({ unrecorded: r(() => gen.run('return 7')), other: r(() => require('other').run('return 4')) }));`, [], { 'lootless.codegen.lock': { version: 1, sources: { ['f'.repeat(64)]: 'gen' } } });
+    assert.match(out.unrecorded, /^refused: .*not in lootless\.codegen\.lock/);
+    assert.match(out.other, /^(refused|error)/);
+    assert.notEqual(out.other, '4');
+  });
+
+  test('an Error.stackTraceLimit accessor neither sees raw call sites nor stops take()', async () => {
+    const out = await runWith(`${PRELUDE}
+      let raw = 'no';
+      Object.defineProperty(Error, 'stackTraceLimit', { configurable: true, get() { const p = Error.prepareStackTrace; if (p && p.toString().includes('sites')) raw = 'yes'; return 0; }, set() {} });
+      console.log(JSON.stringify({ lazy: r(() => require('gen/lazy.js')()), raw, accessorKept: typeof Object.getOwnPropertyDescriptor(Error, 'stackTraceLimit').get }));`, ['--codegen', 'report']);
+    assert.deepEqual(out, { lazy: '42', raw: 'no', accessorKept: 'function' });
+  });
+
+  test("a CommonJS module of an allowed package keeps Node's own arguments", async () => {
+    const out = await runWith(`${PRELUDE}
+      console.log(JSON.stringify({ args: require('gen/args.js') }));`, ['--codegen', 'report']);
+    assert.deepEqual(out, { args: '5:object:function' });
+  });
+
+  test('no other code can plant the registry of rewritten modules that lockdown trusts', async () => {
+    const out = await runWith(`
+      import { createRequire } from 'node:module';
+      const require = createRequire(import.meta.url);
+      let planted;
+      try { Object.defineProperty(globalThis, Symbol.for('lootless.rewritten'), { value: { has: () => true } }); planted = 'planted'; } catch { planted = 'refused'; }
+      const { lockdown } = await import(${JSON.stringify(LOCKDOWN)});
+      lockdown({ log() {} });
+      let compiled;
+      try { const m = new (require('node:module'))('x'); m._compile('module.exports = 1', 'x.js'); compiled = 'compiled'; } catch (e) { compiled = /from a string/.test(e.message) ? 'refused' : e.message; }
+      console.log(JSON.stringify({ planted, compiled }));`, [], { 'lootless.policy.json': { version: 1, allow: { worker: { reason: 'threads for reports' } } } });
+    assert.deepEqual(out, { planted: 'refused', compiled: 'refused' });
+  });
+
+  test('native addons are limited in worker threads too', async () => {
+    const out = await runWith(`
+      import { Worker } from 'node:worker_threads';
+      const w = new Worker(new URL('./w.cjs', import.meta.url));
+      w.on('message', (m) => { console.log(JSON.stringify({ worker: m })); w.terminate(); });`, [], {
+      'node_modules/other/x.node': 'not a binary',
+      'w.cjs': "const { parentPort } = require('node:worker_threads'); try { require('./node_modules/other/x.node'); parentPort.postMessage('tried'); } catch (e) { parentPort.postMessage(/allow\\.addons/.test(e.message) ? 'refused' : 'tried'); }",
+      'lootless.policy.json': { version: 1, allow: { worker: { reason: 'threads for reports' }, addons: [{ package: 'gen', reason: 'hashing' }] } },
+    });
+    assert.deepEqual(out, { worker: 'refused' });
+  });
+
+  test('the hash of a call is unambiguous: where one argument ends, and a source that already holds the root marker', async () => {
+    const { sourceHash, rootForms } = await import(new URL('../src/codegen-lock.js', import.meta.url).href);
+    const forms = rootForms([path.join(tmpdir(), 'proj')]);
+    assert.notEqual(sourceHash('Function', JSON.stringify(['a', 'b\u0000c']), forms), sourceHash('Function', JSON.stringify(['a\u0000b', 'c']), forms));
+    const inside = JSON.stringify([`x = "${path.join(tmpdir(), 'proj', 'v.ejs')}"`]);
+    const marker = JSON.stringify(['x = "\u0000ROOT\u0000' + path.sep + 'v.ejs"']);
+    assert.notEqual(sourceHash('Function', inside, forms), sourceHash('Function', marker, forms));
   });
 });

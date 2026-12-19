@@ -28,7 +28,7 @@
 import { readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { projectRoot, isTop } from './project.js';
-import { StringPrototypeSplit, StringPrototypeStartsWith } from './primordials.js';
+import { StringPrototypeSplit, StringPrototypeStartsWith, FsRealpathSyncNative } from './primordials.js';
 import { LOCK_FILE } from './codegen-lock.js';
 
 export const POLICY_FILE = 'lootless.policy.json';
@@ -38,7 +38,7 @@ const MAX_GLOB = 200;
 const MAX_GLOB_STARS = 8;
 
 /** The canonical path: symlinks, case, and Windows short names (PROGRA~1) resolved. */
-export const canonical = (p) => realpathSync.native(p);
+export const canonical = (p) => FsRealpathSyncNative(p);
 
 /** Whether p is d or inside it (case-insensitive where the platform's paths are, on Windows). */
 export const inside = (p, d) => {

@@ -16,7 +16,7 @@
 // What runs in the realm sees the realm's globals, not Node's: no process, no require, no Buffer, and no import():
 // Function, eval, and the constructors of async and generator functions in the realm are wrappers compiled with a
 // loader that refuses, whoever calls them. Its global bindings cannot be replaced (V8 reads Error.prepareStackTrace
-// through the realm's Error) and its prototypes cannot be extended. Error.prepareStackTrace, which V8 calls for
+// through the realm's Error) and its built-ins are frozen. Error.prepareStackTrace, which V8 calls for
 // errors of every realm, gets call sites without getThis() and getFunction(). It is not a sandbox: objects the app
 // passes in (a template's data and helpers) lead to the main realm's built-ins, and code there could change them.
 // This module and the policy code use built-ins captured at startup (src/primordials.js), so their own checks do not
@@ -34,19 +34,26 @@
 // realm's Object.prototype (row instanceof Object is false; JSON, spread, and property access are unchanged).
 import module from 'node:module';
 import vm from 'node:vm';
-import { realpathSync, writeSync } from 'node:fs';
-import { randomBytes } from 'node:crypto';
-import { fileURLToPath } from 'node:url';
+import { isMainThread } from 'node:worker_threads';
 import { loadPolicy, packageOf, canonical } from './policy.js';
 import { limitAddons, tameWorkers } from './lockdown.js';
 import { LOCK_FILE, readLock, rootForms, sourceHash } from './codegen-lock.js';
 import {
   ReflectApply,
+  ReflectDefineProperty,
+  ReflectGetOwnPropertyDescriptor,
+  ReflectDeleteProperty,
+  CryptoRandomBytes,
+  FsRealpathSync,
+  FsWriteSync,
+  FileURLToPath,
+  RegExpPrototypeExec as RegExpExec,
   ObjectDefineProperty,
   ObjectFreeze,
   ObjectGetPrototypeOf,
   ObjectGetOwnPropertyNames,
   JSONStringify,
+  JSONParse,
   SymbolFor,
   ErrorCaptureStackTrace,
   MainError,
@@ -76,7 +83,7 @@ import {
 } from './primordials.js';
 
 const SELF = import.meta.url;
-const SELF_PATH = fileURLToPath(SELF);
+const SELF_PATH = FileURLToPath(SELF);
 const tokens = new SafeMap(); // token → the file it was issued for, until used
 const rewritten = new SafeMap(); // file → the source the loader got for it (lockdown's Module._compile check accepts it)
 const decoder = new SafeTextDecoder();
@@ -91,22 +98,25 @@ const refuseImport = () => {
 /** The call sites above fn (all of them when fn is undefined), at most `limit`, raw (past the guard). */
 function callSitesAbove(fn, limit) {
   const holder = {};
-  const before = MainError.stackTraceLimit;
+  // other code may have set stackTraceLimit to 0 (no frames: take() would refuse every module) or made it an
+  // accessor (which would run while raw call sites are handed out): a plain value for the capture, then put back
+  const before = ReflectGetOwnPropertyDescriptor(MainError, 'stackTraceLimit');
+  if (!ReflectDefineProperty(MainError, 'stackTraceLimit', { value: limit, writable: true, enumerable: true, configurable: true })) return [];
   rawCallSites = true;
   try {
-    // a stackTraceLimit of 0 set by other code would leave no frames: take() would refuse every module
-    MainError.stackTraceLimit = limit;
     ErrorCaptureStackTrace(holder, fn);
     return holder.stack;
   } finally {
     rawCallSites = false;
-    MainError.stackTraceLimit = before;
+    if (before) ReflectDefineProperty(MainError, 'stackTraceLimit', before);
+    else ReflectDeleteProperty(MainError, 'stackTraceLimit');
   }
 }
 
+let CallSiteGetFileName = null; // set by guardStackTraces, from V8's own CallSite prototype
 const fileOf = (site) => {
-  const name = site ? site.getFileName() : null;
-  return typeof name === 'string' && StringPrototypeStartsWith(name, 'file:') ? fileURLToPath(name) : name;
+  const name = site && CallSiteGetFileName ? ReflectApply(CallSiteGetFileName, site, []) : null;
+  return typeof name === 'string' && StringPrototypeStartsWith(name, 'file:') ? FileURLToPath(name) : name;
 };
 
 /** A Function of the code-generation realm, for the module whose rewritten source holds this token; once. */
@@ -169,6 +179,7 @@ function looksCommonJS(src) {
 function guardStackTraces() {
   const sample = callSitesOf()[0];
   const proto = sample ? ObjectGetPrototypeOf(sample) : null;
+  CallSiteGetFileName = proto?.getFileName ?? null;
   const names = proto ? ObjectGetOwnPropertyNames(proto) : [];
   const siteOf = new SafeWeakMap(); // our call site → V8's
   // a class, not a plain object: libraries copy a call site's methods from its prototype (source-map-support), and a
@@ -231,6 +242,10 @@ function callSitesOf() {
  * What the realm asks before it compiles a string: '' to go ahead, or why not. Never throws and returns only strings:
  * a main-realm object or error handed to the realm would lead to the main realm's built-ins.
  */
+// import(…), with any whitespace or comments before the parenthesis: in code that was not recorded it is refused before
+// it compiles, since Node rejects it with an error made in the main realm, whose prototypes lead to the main built-ins
+// (a block comment written so that each character matches one way: linear time on any source)
+const IMPORT = /\bimport(?:\s|\/\*[^*]*\*+(?:[^/*][^*]*\*+)*\/|\/\/[^\n]*\n)*\(/;
 function makeCheck({ mode, known, forms, packages, root, record }) {
   const seen = new SafeSet();
   const packageOfCaller = () => {
@@ -249,6 +264,8 @@ function makeCheck({ mode, known, forms, packages, root, record }) {
     try {
       const h = sourceHash(kind, source, forms);
       if (MapPrototypeHas(known, h)) return '';
+      const args = JSONParse(source);
+      for (let i = 0; i < args.length; i++) if (RegExpExec(IMPORT, args[i])) return '[lootless] code generation: import() is not available to generated code';
       if (mode === 'enforce') {
         return `[lootless] code generation: this source is not in ${LOCK_FILE} (sha256 ${StringPrototypeSlice(h, 0, 12)}). If the app generated it (a new template, schema, or route), record it with lootless-start --codegen record and review the change to ${LOCK_FILE}`;
       }
@@ -256,7 +273,7 @@ function makeCheck({ mode, known, forms, packages, root, record }) {
         SetPrototypeAdd(seen, h);
         const pkg = packageOfCaller();
         if (mode === 'record') record(`${h}\t${pkg}\n`);
-        else writeSync(2, `[lootless] code generation (report): a source from ${pkg} is not in ${LOCK_FILE} (sha256 ${StringPrototypeSlice(h, 0, 12)}); enforced, it would be refused\n`);
+        else FsWriteSync(2, `[lootless] code generation (report): a source from ${pkg} is not in ${LOCK_FILE} (sha256 ${StringPrototypeSlice(h, 0, 12)}); enforced, it would be refused\n`);
       }
       return '';
     } catch {
@@ -279,15 +296,14 @@ function installRealm(packages, root, check) {
       const Refusal = EvalError;
       const fixed = (o, k, value) => define(o, k, { value, writable: false, configurable: false, enumerable: false });
       // each argument becomes a string once, here: what is checked is what compiles
+      const stringify = JSON.stringify;
       const strings = (args) => {
         const list = [];
-        let joined = '';
         for (let i = 0; i < args.length; i++) {
           const s = '' + args[i];
           define(list, i, { value: s, writable: true, enumerable: true, configurable: true });
-          joined += (i ? '\\u0000' : '') + s;
         }
-        return { list, joined };
+        return { list, joined: stringify(list) };
       };
       // Function, AsyncFunction, GeneratorFunction, AsyncGeneratorFunction: each reachable as the constructor of a
       // function of its kind, and called from anywhere (a template engine calls new AsyncFunction(...) itself)
@@ -311,7 +327,7 @@ function installRealm(packages, root, check) {
       const E = globalThis.eval;
       const evalWrapper = function (src) {
         if (typeof src !== 'string') return src;
-        const refused = check('eval', src);
+        const refused = check('eval', stringify([src]));
         if (refused !== '') throw new Refusal(refused);
         return E(src);
       };
@@ -331,6 +347,27 @@ function installRealm(packages, root, check) {
         if ('value' in d) define(globalThis, keys[i], { value: d.value, writable: false, enumerable: d.enumerable, configurable: false });
         else define(globalThis, keys[i], { get: d.get, set: d.set, enumerable: d.enumerable, configurable: false });
       }
+      const seen = new WeakSet();
+      const freeze = (o) => {
+        if ((typeof o !== 'object' && typeof o !== 'function') || o === null || seen.has(o)) return;
+        seen.add(o);
+        const ks = ownKeys(o);
+        for (let i = 0; i < ks.length; i++) {
+          const d = describe(o, ks[i]);
+          if ('value' in d) freeze(d.value);
+          else {
+            freeze(d.get);
+            freeze(d.set);
+          }
+        }
+        freeze(Object.getPrototypeOf(o));
+        Object.freeze(o);
+      };
+      for (let i = 0; i < keys.length; i++) {
+        const v = globalThis[keys[i]];
+        if (typeof v === 'function' || (typeof v === 'object' && v !== null)) freeze(v);
+      }
+      for (let i = 0; i < natives.length; i++) freeze(natives[i]);
       return wrapped[0];
     })`,
     { importModuleDynamically: refuseImport },
@@ -341,7 +378,7 @@ function installRealm(packages, root, check) {
     load(url, context, next) {
       const r = next(url, context);
       if (r.source == null || typeof url !== 'string' || !StringPrototypeStartsWith(url, 'file:')) return r;
-      const loaded = fileURLToPath(url);
+      const loaded = FileURLToPath(url);
       if (!StringPrototypeIncludes(loaded, 'node_modules')) return r;
       let file;
       try {
@@ -357,40 +394,42 @@ function installRealm(packages, root, check) {
         format === 'commonjs' ||
         ((format == null || format === 'commonjs-typescript') && !StringPrototypeEndsWith(url, '.mjs') && (StringPrototypeEndsWith(url, '.cjs') || looksCommonJS(src)));
       if (!commonjs && format !== 'module' && format != null) return r;
-      const token = BufferPrototypeToString(randomBytes(24), 'base64url');
+      const token = BufferPrototypeToString(CryptoRandomBytes(24), 'base64url');
       MapPrototypeSet(tokens, token, file);
       const at = insertAt(src, commonjs);
       const head = StringPrototypeSlice(src, 0, at);
       const rest = StringPrototypeSlice(src, at);
       if (commonjs) {
         const takeCall = `require(${JSONStringify(SELF_PATH)}).take(${JSONStringify(token)})`;
-        // the leading ; ends a directive written without one ("use strict" followed by a line break)
-        const source = `${head};(function (Function) {${rest}\n}).call(this, ${takeCall});`;
+        // the leading ; ends a directive written without one ("use strict" followed by a line break); the body runs with
+        // the arguments Node gave the module, as it would unwrapped
+        const source = `${head};(function (Function, args) { return (function () {${rest}\n}).apply(this, args); }).call(this, ${takeCall}, arguments);`;
         MapPrototypeSet(rewritten, loaded, source);
         return { ...r, source };
       }
       return { ...r, format: format ?? 'module', source: `${head}import { take as __lootlessTake } from ${JSONStringify(SELF)}; const Function = __lootlessTake(${JSONStringify(token)});${rest}` };
     },
   });
-  // lockdown refuses Module.prototype._compile on anything but the file's own content; a CommonJS module of an allowed
-  // package required after lockdown (lazily, by a route) compiles the source above
-  ObjectDefineProperty(globalThis, SymbolFor('lootless.rewritten'), {
-    value: ObjectFreeze({ has: (file, content) => typeof file === 'string' && MapPrototypeGet(rewritten, file) === content }),
-    writable: false,
-    enumerable: false,
-    configurable: false,
-  });
 }
 
 // Installed only when lootless-start preloads this module (it sets the marker, which is removed here): imported later,
-// by the app or by an import() of input, it installs nothing
-const preloaded = process.env.LOOTLESS_PRELOAD === '1';
+// by the app or by an import() of input, it installs nothing. In a worker thread the marker is gone (the main thread removed it), but the worker runs the same --import first
+const preloaded = process.env.LOOTLESS_PRELOAD === '1' || (!isMainThread && process.execArgv.includes(`--import=${SELF}`));
 const mode = process.env.LOOTLESS_CODEGEN || 'enforce';
 const recordFd = Number(process.env.LOOTLESS_CODEGEN_FD);
 delete process.env.LOOTLESS_PRELOAD;
 delete process.env.LOOTLESS_CODEGEN;
 delete process.env.LOOTLESS_CODEGEN_FD;
 if (preloaded && process.env.LOOTLESS_POLICY) {
+  // lockdown refuses Module.prototype._compile on anything but the file's own content; a CommonJS module of an allowed
+  // package required after lockdown (lazily, by a route) compiles its rewritten source. Defined here first, always
+  // (empty without code generation), so that no other code can plant a registry that accepts anything.
+  ObjectDefineProperty(globalThis, SymbolFor('lootless.rewritten'), {
+    value: ObjectFreeze({ has: (file, content) => typeof file === 'string' && MapPrototypeGet(rewritten, file) === content }),
+    writable: false,
+    enumerable: false,
+    configurable: false,
+  });
   const policy = loadPolicy(process.env.LOOTLESS_POLICY);
   limitAddons(policy.addons.map((a) => a.package), policy.dir);
   // allow.worker opens worker threads, not code from strings: from the first line, as lockdown would later
@@ -402,11 +441,11 @@ if (preloaded && process.env.LOOTLESS_POLICY) {
     // the root as the app may spell it (a Windows short name), as well as canonical
     let asGiven = policy.dir;
     try {
-      asGiven = realpathSync(policy.dir);
+      asGiven = FsRealpathSync(policy.dir);
     } catch {}
     const record = (line) => {
       try {
-        writeSync(recordFd, line);
+        FsWriteSync(recordFd, line);
       } catch {}
     };
     installRealm(packages, policy.dir, makeCheck({ mode, known, forms: rootForms([policy.dir, asGiven]), packages, root: policy.dir, record }));
