@@ -1,13 +1,22 @@
 // Tagged template for preventing SQL injection. Interpolated values always become bound parameters.
 // Plain function calls such as sql(userString) are blocked.
+import { randomBytes } from 'node:crypto';
 
 const IDENT = /^[A-Za-z_][A-Za-z0-9_]{0,62}(\.[A-Za-z_][A-Za-z0-9_]{0,62})?$/;
+
+// Identifiers are quoted when the query is rendered, for its dialect: PostgreSQL and SQLite read "name" as a name,
+// but MySQL (without ANSI_QUOTES, the default) reads it as a string literal, so ORDER BY "title" silently sorts by a
+// constant. Until then an identifier sits in the text as a marker that no template text can contain (random per process).
+const MARK = `\u0000${randomBytes(8).toString('hex')}:`;
+const MARKED = new RegExp(`${MARK}([A-Za-z0-9_.]+)\u0000`, 'g');
+const render = (text, q) => text.replace(MARKED, (_, name) => name.split('.').map((p) => q + p + q).join('.'));
 
 class Identifier {
   constructor(name, allowed) {
     if (typeof name !== 'string' || !IDENT.test(name)) throw new TypeError('sql.ident: invalid identifier');
     if (allowed !== undefined && !new Set(allowed).has(name)) throw new TypeError('sql.ident: identifier not in allow-list');
-    this.quoted = name.split('.').map((p) => `"${p}"`).join('.');
+    this.name = name;
+    this.marked = `${MARK}${name}\u0000`;
   }
 }
 
@@ -37,13 +46,13 @@ export class Sql {
     this.chunks = chunks; // length = params.length + 1
     this.params = params;
   }
-  /** PostgreSQL style ($1, $2, ...) */
+  /** PostgreSQL style ($1, $2, ...); identifiers in double quotes */
   get text() {
-    return this.chunks.reduce((acc, chunk, i) => `${acc}$${i}${chunk}`);
+    return render(this.chunks.reduce((acc, chunk, i) => `${acc}$${i}${chunk}`), '"');
   }
-  /** MySQL/SQLite style (?) */
+  /** MySQL/SQLite style (?); identifiers in backticks (MySQL reads "x" as a string; SQLite accepts both) */
   get mysql() {
-    return this.chunks.join('?');
+    return render(this.chunks.join('?'), '`');
   }
   get values() {
     return [...this.params];
@@ -64,7 +73,7 @@ export function sql(strings, ...values) {
         chunks.push(v.chunks[j + 1]);
       });
     } else if (v instanceof Identifier) {
-      chunks[chunks.length - 1] += v.quoted;
+      chunks[chunks.length - 1] += v.marked;
     } else {
       params.push(checkValue(v));
       chunks.push('');

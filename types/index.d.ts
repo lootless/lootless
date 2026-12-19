@@ -162,10 +162,10 @@ export type SqlScalar = string | number | boolean | bigint | null | Date | Uint8
 
 declare const SQL_IDENT: unique symbol;
 
-/** A validated, quoted identifier from `sql.ident()`. */
+/** A validated identifier from `sql.ident()`, quoted for the dialect when the query is rendered (`.text`: "name", `.mysql`: \`name\`). */
 export interface SqlIdentifier {
   readonly [SQL_IDENT]: true;
-  readonly quoted: string;
+  readonly name: string;
 }
 
 /** A query with bound parameters. The runtime class is not exported. */

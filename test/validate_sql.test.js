@@ -38,7 +38,7 @@ test('sql: values are always bound as parameters', () => {
   const evil = "1; DROP TABLE users; --";
   const q = sql`SELECT * FROM ${sql.ident('users')} WHERE id = ${evil} AND role IN ${sql.in(['a', 'b'])}`;
   assert.equal(q.text, 'SELECT * FROM "users" WHERE id = $1 AND role IN ($2, $3)');
-  assert.equal(q.mysql, 'SELECT * FROM "users" WHERE id = ? AND role IN (?, ?)');
+  assert.equal(q.mysql, 'SELECT * FROM `users` WHERE id = ? AND role IN (?, ?)');
   assert.deepEqual(q.values, [evil, 'a', 'b']);
 });
 
@@ -49,4 +49,27 @@ test('sql: nested fragments merged, dangerous identifiers/plain calls rejected',
   assert.deepEqual(q.values, ['a', 18]);
   assert.throws(() => sql.ident('users; DROP'), /invalid identifier/);
   assert.throws(() => sql('SELECT ' + 'x'), /tagged template/);
+});
+
+// Regression: sql.ident() always used double quotes, which MySQL (default sql_mode, no ANSI_QUOTES) reads as a string
+// literal: ORDER BY "title" sorted by a constant and the sort was silently ignored.
+test('sql.ident is quoted for the dialect the query is rendered for', async () => {
+  const q = sql`SELECT ${sql.ident('n.title')} FROM ${sql.ident('notes')} n WHERE owner = ${'u1'} ORDER BY ${sql.ident('title', ['title'])} DESC`;
+  assert.equal(q.text, 'SELECT "n"."title" FROM "notes" n WHERE owner = $1 ORDER BY "title" DESC');
+  assert.equal(q.mysql, 'SELECT `n`.`title` FROM `notes` n WHERE owner = ? ORDER BY `title` DESC');
+  assert.deepEqual(q.values, ['u1']);
+  // nested fragments keep their identifiers
+  const inner = sql`ORDER BY ${sql.ident('created_at')}`;
+  assert.equal(sql`SELECT 1 ${inner}`.mysql, 'SELECT 1 ORDER BY `created_at`');
+  // the marker cannot be forged from template text or values
+  const v = sql`SELECT ${'\u0000x:title\u0000'}`;
+  assert.equal(v.mysql, 'SELECT ?');
+
+  // SQLite runs the .mysql form (? placeholders, backticks) and really sorts
+  const { DatabaseSync } = await import('node:sqlite');
+  const db = new DatabaseSync(':memory:');
+  db.exec('CREATE TABLE notes (title TEXT)');
+  for (const t of ['b', 'c', 'a']) db.prepare('INSERT INTO notes VALUES (?)').run(t);
+  const sorted = sql`SELECT title FROM ${sql.ident('notes')} ORDER BY ${sql.ident('title')}`;
+  assert.deepEqual(db.prepare(sorted.mysql).all().map((r) => r.title), ['a', 'b', 'c']);
 });
