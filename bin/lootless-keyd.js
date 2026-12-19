@@ -9,7 +9,7 @@
 //   npx lootless-keyd keyd.json
 //
 //   {
-//     "socketPath": "/run/lootless/keyd.sock",
+//     "socketPath": "/run/keyd/keyd.sock",
 //     "fields": { "users.email": { "index": true, "normalize": "email" }, "notes.text": { "pad": 64 } },
 //     "limits": { "usersPerMinute": 1000, "opsPerUserPerMinute": 1000, "indexPerMinute": 6000 },
 //     "writeOnlyFields": ["payments.card"]           the only fields it signs write-only values for

@@ -5,19 +5,9 @@
 // rewrite (a web shell that runs on the next start), a debugger anyone reaching its port can drive, and no permission
 // model. They report; they do not refuse to start (containers commonly run as root by default, and the fix is
 // deployment configuration). The hardened setup is deploy/docker/compose.yaml.
-import { accessSync, constants, existsSync } from 'node:fs';
+import { accessSync, constants } from 'node:fs';
 import path from 'node:path';
-
-/** The folder holding the entry's package.json (the code a deployment ships), else the entry's folder. */
-function codeRoot(entry) {
-  let dir = path.dirname(entry);
-  for (let up = dir; ; ) {
-    if (existsSync(path.join(up, 'package.json'))) return up;
-    const parent = path.dirname(up);
-    if (parent === up) return dir;
-    up = parent;
-  }
-}
+import { codePaths } from './project.js';
 
 function writable(target, permission) {
   // under the permission model, access() reports the file system, not what the process may do: ask the model first
@@ -25,6 +15,20 @@ function writable(target, permission) {
   try {
     accessSync(target, constants.W_OK);
     return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Node flags from execArgv and NODE_OPTIONS (whose values may be quoted: "--inspect=0.0.0.0:9229"). */
+function nodeFlags(execArgv, nodeOptions) {
+  const fromEnv = String(nodeOptions).match(/"[^"]*"|'[^']*'|\S+/g) ?? [];
+  return [...execArgv, ...fromEnv.map((t) => t.replace(/^(["'])(.*)\1$/, '$2'))];
+}
+
+function inspectorActive() {
+  try {
+    return Boolean(process.getBuiltinModule?.('inspector')?.url());
   } catch {
     return false;
   }
@@ -39,22 +43,24 @@ export function hostChecks({
   nodeOptions = process.env.NODE_OPTIONS ?? '',
   getuid = typeof process.getuid === 'function' ? () => process.getuid() : null,
   permission = process.permission,
+  inspector = inspectorActive(),
+  platform = process.platform,
 } = {}) {
   const findings = [];
+  const flags = nodeFlags(execArgv, nodeOptions);
   if (getuid && getuid() === 0) {
     findings.push({ check: 'root', level: 'warn', message: 'running as root: a code execution bug in Node or a native addon owns the whole container. Run as an unprivileged user (USER node in deploy/docker/Dockerfile).' });
   }
   if (entry) {
-    const root = codeRoot(path.resolve(entry));
-    const targets = [root, path.join(root, 'node_modules')].filter((t) => existsSync(t));
-    const open = targets.filter((t) => writable(t, permission));
+    const open = codePaths(path.resolve(entry)).filter((p) => writable(p, permission));
     if (open.length) {
       findings.push({ check: 'writable_code', level: 'warn', message: `the app can write its own code (${open.join(', ')}): a bug that writes files can plant code that runs on the next start. Make code read-only (owned by root, a read-only filesystem, or lootless-start without --allow-write there).` });
     }
   }
-  const args = [...execArgv, ...nodeOptions.split(/\s+/)];
-  if (args.some((a) => /^--inspect(-brk|-wait)?(=|$)/.test(a))) {
-    findings.push({ check: 'inspector', level: 'warn', message: 'the inspector is enabled (--inspect): anyone who reaches its port runs code in the app. Never in production.' });
+  if (inspector || flags.some((a) => /^--inspect(-brk|-wait)?(=|$)/.test(a))) {
+    findings.push({ check: 'inspector', level: 'warn', message: 'the inspector is enabled: anyone who reaches its port runs code in the app. Never in production.' });
+  } else if (platform !== 'win32' && !flags.includes('--disable-sigusr1')) {
+    findings.push({ check: 'sigusr1', level: 'info', message: 'SIGUSR1 can start the inspector: start with lootless-start (or node --disable-sigusr1).' });
   }
   if (!permission) {
     findings.push({ check: 'permission_model', level: 'info', message: "not running under Node's permission model: start with lootless-start to refuse processes, native addons, and file access outside the project." });

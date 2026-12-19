@@ -13,9 +13,13 @@ import { start } from './helpers.js';
 const checks = (opts) => hostChecks(opts).map((f) => f.check).sort();
 
 test('root, an enabled inspector, and no permission model are reported', () => {
-  assert.deepEqual(checks({ entry: null, getuid: () => 0, execArgv: ['--inspect=0.0.0.0:9229'], nodeOptions: '', permission: undefined }), ['inspector', 'permission_model', 'root']);
-  assert.deepEqual(checks({ entry: null, getuid: () => 1000, execArgv: [], nodeOptions: '--inspect-brk', permission: {} }), ['inspector']);
-  assert.deepEqual(checks({ entry: null, getuid: () => 1000, execArgv: ['--inspect-port=0'], nodeOptions: '', permission: {} }), [], '--inspect-port alone does not enable it');
+  const quiet = { entry: null, inspector: false, platform: 'linux' };
+  assert.deepEqual(checks({ ...quiet, getuid: () => 0, execArgv: ['--inspect=0.0.0.0:9229'], nodeOptions: '', permission: undefined }), ['inspector', 'permission_model', 'root']);
+  assert.deepEqual(checks({ ...quiet, getuid: () => 1000, execArgv: [], nodeOptions: '--inspect-brk', permission: {} }), ['inspector']);
+  assert.deepEqual(checks({ ...quiet, getuid: () => 1000, execArgv: [], nodeOptions: '"--inspect=0.0.0.0:9229"', permission: {} }), ['inspector'], 'quoted NODE_OPTIONS');
+  assert.deepEqual(checks({ ...quiet, getuid: () => 1000, execArgv: [], nodeOptions: '', permission: {}, inspector: true }), ['inspector'], 'started at run time');
+  assert.deepEqual(checks({ ...quiet, getuid: () => 1000, execArgv: ['--inspect-port=0'], nodeOptions: '', permission: {} }), ['sigusr1'], '--inspect-port alone does not enable it');
+  assert.deepEqual(checks({ ...quiet, getuid: () => 1000, execArgv: ['--disable-sigusr1'], nodeOptions: '', permission: {} }), []);
 });
 
 test('code the app can write is reported: the entry package and its node_modules', () => {
@@ -23,11 +27,30 @@ test('code the app can write is reported: the entry package and its node_modules
   try {
     writeFileSync(path.join(dir, 'package.json'), '{}');
     writeFileSync(path.join(dir, 'server.js'), '');
-    const found = hostChecks({ entry: path.join(dir, 'server.js'), getuid: null, execArgv: [], nodeOptions: '', permission: {} });
+    const found = hostChecks({ entry: path.join(dir, 'server.js'), getuid: null, execArgv: ['--disable-sigusr1'], nodeOptions: '', permission: {}, inspector: false });
     assert.deepEqual(found.map((f) => f.check), ['writable_code']);
     assert.match(found[0].message, new RegExp(dir.replace(/[\\]/g, '\\\\')));
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a workspace: the hoisted node_modules at the root and a writable entry file are code too', async () => {
+  const { mkdirSync, chmodSync } = await import('node:fs');
+  const ws = mkdtempSync(path.join(tmpdir(), 'lootless-ws-'));
+  try {
+    writeFileSync(path.join(ws, 'package.json'), '{}');
+    writeFileSync(path.join(ws, 'package-lock.json'), '{}');
+    mkdirSync(path.join(ws, 'node_modules'));
+    mkdirSync(path.join(ws, 'packages', 'app', 'dist'), { recursive: true });
+    writeFileSync(path.join(ws, 'packages', 'app', 'dist', 'package.json'), '{"type":"module"}');
+    writeFileSync(path.join(ws, 'packages', 'app', 'dist', 'server.js'), '');
+    const found = hostChecks({ entry: path.join(ws, 'packages', 'app', 'dist', 'server.js'), getuid: null, execArgv: ['--disable-sigusr1'], nodeOptions: '', permission: {}, inspector: false });
+    assert.equal(found.length, 1);
+    for (const p of [ws, path.join(ws, 'node_modules'), path.join(ws, 'packages', 'app', 'dist', 'server.js')]) assert.ok(found[0].message.includes(p), p);
+    void chmodSync;
+  } finally {
+    rmSync(ws, { recursive: true, force: true });
   }
 });
 

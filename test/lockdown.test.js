@@ -174,6 +174,7 @@ test('[lockdown] lootless-start runs the app under the permission model and hard
       readProject: 'allowed',
       writeProject: 'ERR_ACCESS_DENIED',
       writeAllowed: 'allowed',
+      readBackAllowed: 'allowed', // a directory the app writes, it reads back (it could not)
       eval: 'EvalError',
       newFunction: 'EvalError',
       proto: 'ERR_PROTO_ACCESS',

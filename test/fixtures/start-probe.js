@@ -20,6 +20,7 @@ console.log(JSON.stringify({
   readProject: attempt(() => readFileSync(path.join(here, 'start-probe.js'))),
   writeProject: attempt(() => writeFileSync(path.join(here, 'webshell.js'), 'x')),
   writeAllowed: attempt(() => writeFileSync(path.join(writable, 'upload.bin'), 'x')),
+  readBackAllowed: attempt(() => readFileSync(path.join(writable, 'upload.bin'))),
   eval: attempt(() => eval('1')),
   newFunction: attempt(() => new Function('return 1')()),
   proto: attempt(() => ({}).__proto__),

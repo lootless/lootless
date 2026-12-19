@@ -3,7 +3,12 @@
 node_modules
 research_notes
 reports
+internal
 *.log
+# secrets never go into the image: env files (keyd.env, app.env, .env) are passed at run time
 .env
 .env.*
 !.env.example
+*.env
+*.pem
+*.key

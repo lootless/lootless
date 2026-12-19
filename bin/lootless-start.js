@@ -21,9 +21,10 @@
 // outside the project. The V8 flag stops eval and Function; vm and Module._compile are lockdown()'s to refuse.
 import { spawn } from 'node:child_process';
 import { existsSync, realpathSync, statSync } from 'node:fs';
-import { homedir, constants as osConstants } from 'node:os';
+import { constants as osConstants } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { projectRoot, isTop } from '../src/project.js';
 
 const FLAGS = new Set(['--allow-child-process', '--allow-worker', '--allow-addons', '--allow-code-generation', '--allow-proto']);
 const fail = (message) => {
@@ -54,25 +55,6 @@ const entry = argv[i];
 if (!entry || !existsSync(entry) || !statSync(entry).isFile()) usage();
 const main = realpathSync(entry);
 
-const LOCKFILES = ['package-lock.json', 'npm-shrinkwrap.json', 'pnpm-lock.yaml', 'yarn.lock', 'bun.lockb', 'bun.lock'];
-const isTop = (dir) => dir === path.parse(dir).root || dir === homedir();
-
-/**
- * The project: the outermost folder above the entry that has a package.json together with node_modules or a lockfile
- * (a workspace root, where dependencies are hoisted), else the nearest folder with a package.json (a dist/package.json
- * that only sets "type" is not enough on its own), else the entry's folder. Never the home folder or a filesystem root:
- * a stray package.json there would open everything below it.
- */
-function projectRoot(file) {
-  let nearest = null;
-  let outermost = null;
-  for (let dir = path.dirname(file); !isTop(dir); dir = path.dirname(dir)) {
-    if (!existsSync(path.join(dir, 'package.json'))) continue;
-    nearest ??= dir;
-    if (existsSync(path.join(dir, 'node_modules')) || LOCKFILES.some((f) => existsSync(path.join(dir, f)))) outermost = dir;
-  }
-  return outermost ?? nearest ?? path.dirname(file);
-}
 const root = rootOption ?? projectRoot(main);
 if (isTop(root)) fail(`refusing ${root} as the project root (it would open everything below it); pass --root`);
 if (path.relative(root, main).startsWith('..')) fail(`${main} is outside the project root ${root}`);
@@ -82,7 +64,8 @@ process.stderr.write(`[lootless-start] project root (readable): ${root}${writes.
 
 const flags = [
   '--permission',
-  ...[root, lootless, ...reads].map((p) => `--allow-fs-read=${p}`),
+  // a directory the app writes, it reads back too (uploads, SQLite files)
+  ...[root, lootless, ...reads, ...writes].map((p) => `--allow-fs-read=${p}`),
   ...writes.map((p) => `--allow-fs-write=${p}`),
   '--disable-sigusr1',
 ];
