@@ -9,16 +9,18 @@
 //
 // Protocol (IPC, JSON):
 //   app → runner  { t: 'req', id, handler, user, request }   { t: 'ret', id, callId, ok, data }
-//   runner → app  { t: 'call', id, callId, op, args }         { t: 'res', id, ok, value | status, limit }
+//   runner → app  { t: 'call', id, callId, op, args }         { t: 'res', id, ok, value | status, limit, error, logs }
+//                 { t: 'ready', handlers | error, logs }  (once, after loading the file)
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { EnginePool, execute, wrap } from './wasm-engine.js';
+import { EnginePool, execute, inspect, wrap } from './wasm-engine.js';
 
 const KEEP_ENV = new Set(['SystemRoot', 'SYSTEMROOT', 'windir']);
 for (const k of Object.keys(process.env)) if (!KEEP_ENV.has(k)) delete process.env[k];
 process.on('disconnect', () => process.exit(0));
 
-const source = wrap(readFileSync(fileURLToPath(process.argv[2]), 'utf8'));
+const text = readFileSync(fileURLToPath(process.argv[2]), 'utf8');
+const source = wrap(text);
 const cfg = JSON.parse(process.argv[3]);
 const engines = new EnginePool({ instances: cfg.instances, recycleAfter: cfg.recycleAfter });
 engines.warm();
@@ -36,15 +38,15 @@ async function handle(m) {
   let healthy = true;
   try {
     const input = JSON.stringify({ handler: m.handler, user: m.user, request: m.request });
-    const value = await execute(engine, source, input, cfg, (op, args) => new Promise((resolve) => {
+    const { value, logs } = await execute(engine, source, input, cfg, (op, args) => new Promise((resolve) => {
       const callId = ++callSeq;
       pendingCalls.set(`${m.id}:${callId}`, resolve);
       send({ t: 'call', id: m.id, callId, op, args });
     }));
-    send({ t: 'res', id: m.id, ok: true, value });
+    send({ t: 'res', id: m.id, ok: true, value, logs });
   } catch (e) {
     healthy = false;
-    send({ t: 'res', id: m.id, ok: false, status: e?.status === 503 ? 503 : 500, limit: e?.limit });
+    send({ t: 'res', id: m.id, ok: false, status: e?.status === 503 ? 503 : 500, limit: e?.limit, error: e?.detail, logs: e?.logs });
   } finally {
     for (const key of pendingCalls.keys()) if (key.startsWith(`${m.id}:`)) pendingCalls.delete(key);
     engine.end();
@@ -64,4 +66,16 @@ process.on('message', (m) => {
   }
 });
 
-send({ t: 'ready' });
+// Load the file once before taking requests: the app reports a syntax error, a missing handlers object, or a route
+// naming a handler the file does not define, at startup and with a location, instead of failing every request.
+const probe = await engines.acquire();
+let loaded;
+try {
+  loaded = inspect(probe, text, cfg);
+} catch (e) {
+  loaded = { e: String(e?.message ?? e) };
+} finally {
+  probe.end();
+  engines.release(probe, false);
+}
+send({ t: 'ready', handlers: loaded.h, error: loaded.e, logs: loaded.l });

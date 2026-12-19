@@ -5,7 +5,7 @@ Isolation is chosen per route. Routes without `isolate` run in the main process 
 ## Short version
 
 1. **Start with the wasm tier** (`iso.wasm()`). Its cost does not grow with the number of users, every request gets a fresh sandbox, and there is nothing inside to escape to.
-2. **Use the cell tier** (`iso.cells()`) for handlers that need Node APIs or npm packages that do not run in plain JavaScript.
+2. **Use the cell tier** (`iso.cells()`) for handlers that need Node APIs, npm packages that need them, or large libraries: the wasm tier runs pure-JS packages once bundled ([README](../README.md#isolation-experimental-limit-what-a-breach-can-reach)), but evaluates the whole bundle on every request (marked, 60KB: about 14ms).
 3. **Use the process tier** (`iso.pool()`) for a few high-assurance routes (payments, account settings) with modest traffic.
 4. **Use a transformer** (`iso.transformer()`) to parse or render data written by other users (markdown, rich text, images): no capability, fresh sandbox per call.
 

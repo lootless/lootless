@@ -307,7 +307,11 @@ export declare class CellPool implements PoolCommon {
 }
 
 export interface WasmPoolOptions {
-  /** Plain JavaScript file defining `const handlers = { ... }` (no imports). */
+  /**
+   * One JavaScript file defining `const handlers = { ... }`, or a bundle that assigns its exports to `handlers`
+   * (esbuild --bundle --format=iife --global-name=handlers --platform=neutral). A source map named by the file's
+   * sourceMappingURL comment is used for error locations.
+   */
   source: string | URL;
   /** Runner processes. Default 2. */
   runners?: number;
@@ -326,10 +330,11 @@ export interface WasmPoolOptions {
   remote?: string;
   /** Run runners in this process's machine in production anyway (they are Node processes under the permission model). */
   unsafeLocal?: boolean;
+  /** Receives handler failures (with locations), console output from handlers, and load errors. Default: stderr. */
   log?: (line: string) => void;
 }
 
-/** Wasm tier: a fresh QuickJS runtime per request. Has no unsafeLocal option. */
+/** Wasm tier: a fresh QuickJS runtime per request. */
 export declare class WasmPool implements PoolCommon {
   constructor(options: WasmPoolOptions, deps: PoolDeps);
   readonly tier: 'wasm';
@@ -339,6 +344,9 @@ export declare class WasmPool implements PoolCommon {
   opNames(): string[];
   /** No-op: every request already gets a fresh runtime. */
   release(session?: string): void;
+  /** Called by the app for each route on this pool; a name the file does not define is reported when it loads. */
+  expectHandler(name: string, where: string): void;
+  /** Resolves when the runners are up; rejects if the file did not load or a route names a handler it does not define. */
   warm(): Promise<void>;
   close(): Promise<void>;
 }

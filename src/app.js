@@ -318,6 +318,7 @@ export class App {
       if (access === undefined) throw new Error(`[lootless] ${where}: unknown broker op "${op}" (define broker ops before routes)`);
       if (SAFE_METHODS.has(method) && access !== 'read') throw new Error(`[lootless] ${where}: ${method} routes may only be granted read ops ("${op}" is ${access})`);
     }
+    iso.pool.expectHandler?.(iso.handler, where); // the wasm pool reports a handler the file does not define
     const ops = Object.freeze([...iso.ops]);
     return async (ctx) => {
       if (ctx.user?.id === undefined || ctx.user?.id === null) throw new Error('[lootless] authenticate() must return a user with an id for isolated routes');

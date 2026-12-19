@@ -11,16 +11,17 @@
 // - The capability token never leaves the app: runners ask for broker calls by op name and the app attaches the
 //   token. Neither the sandbox nor the runner process ever holds one.
 // - Cost: a fresh runtime per request costs well under a millisecond, so per-request isolation is the default.
-// Trade-offs: QuickJS is an interpreter (much slower than V8 for heavy compute), and handlers are plain
-// JavaScript with no imports, Node APIs, or npm packages. Only broker calls reach the outside.
+// Trade-offs: QuickJS is an interpreter (much slower than V8 for heavy compute), and handlers are one JavaScript file
+// with no imports or Node APIs (pure-JS npm packages work once bundled into it). Only broker calls reach the outside.
 import { fork } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { HttpError } from '../errors.js';
 import { positiveInt } from '../ratelimit.js';
 import { engineModule } from './wasm-engine.js';
 import { remoteLauncher } from './remote.js';
+import { sourceReporter, logBudget, consoleLines } from './wasm-report.js';
 import { minimalEnv, sanitizeLogText, assertNoSecretsReadable } from './util.js';
 
 export { ENGINE_SHA256 } from './wasm-engine.js';
@@ -41,12 +42,17 @@ export class WasmPool {
   #next = 0;
   #seq = 0;
   #closed = false;
+  #report;
+  #emit;
+  #loaded = null; // { handlers: Set } or { error: string[] }, from the first runner that loaded the file
+  #expected = new Map(); // handler name → routes that use it
 
   // production defaults to true, as for the other pools
   constructor(options, { issue, broker, onEvent, production = true }) {
     for (const k of Object.keys(options)) if (!KEYS.has(k)) throw new Error(`[lootless] unknown wasm pool option "${k}"`);
     this.#sourcePath = options.source instanceof URL ? fileURLToPath(options.source) : path.resolve(String(options.source ?? ''));
     if (!existsSync(this.#sourcePath)) throw new Error(`[lootless] wasm.source not found: ${this.#sourcePath}`);
+    this.#report = sourceReporter(this.#sourcePath, readFileSync(this.#sourcePath, 'utf8'));
     assertNoSecretsReadable([path.dirname(this.#sourcePath)]); // the runner can read the handler directory
     if (options.remote !== undefined && typeof options.remote !== 'string') throw new TypeError('[lootless] wasm.remote must be a socket path');
     if (options.log !== undefined && typeof options.log !== 'function') throw new TypeError('[lootless] wasm.log must be a function');
@@ -62,6 +68,7 @@ export class WasmPool {
       timeoutMs: positiveInt('wasm.timeoutMs', options.timeoutMs ?? 5_000),
       recycleAfter: positiveInt('wasm.recycleAfter', options.recycleAfter ?? 1_000),
     };
+    this.#emit = logBudget(this.#o.log);
     if (this.#cfg.memoryLimit >= 64 * 2 ** 20) throw new Error('[lootless] wasm.memoryLimitMb must be below the 64MB instance cap');
     engineModule(); // verify the engine hash at startup (the runner verifies it again before use)
     this.#issue = issue;
@@ -93,6 +100,7 @@ export class WasmPool {
       const onMsg = (m) => {
         if (m?.t === 'ready') {
           child.off('message', onMsg);
+          this.#onLoaded(m);
           resolve();
         }
       };
@@ -113,8 +121,48 @@ export class WasmPool {
     return runner;
   }
 
+  /** Wait until the runners are up. Rejects if the file did not load or a route names a handler it does not define. */
   async warm() {
     await Promise.all(this.#runners.map((r) => r.ready));
+    const problems = this.#problems();
+    if (problems.length) throw new Error(problems.join('\n'));
+  }
+
+  /** Called by the app for each route on this pool: a name the file does not define is reported when it loads. */
+  expectHandler(name, where) {
+    const routes = this.#expected.get(name) ?? [];
+    routes.push(where);
+    this.#expected.set(name, routes);
+    if (this.#loaded?.handlers) this.#logLines(this.#problems([name]));
+  }
+
+  #problems(names = [...this.#expected.keys()]) {
+    if (!this.#loaded) return [];
+    if (this.#loaded.error) return [`[lootless] wasm: ${this.#report.file} did not load: ${this.#loaded.error.join('\n')}`];
+    const defined = [...this.#loaded.handlers].join(', ') || 'none';
+    return names
+      .filter((n) => !this.#loaded.handlers.has(n))
+      .map((n) => `[lootless] wasm: ${this.#expected.get(n).join(', ')}: no handler "${n}" in ${this.#report.file} (defined: ${defined})`);
+  }
+
+  // The first runner to load the file reports for all: every runner loads the same file.
+  #onLoaded(m) {
+    if (this.#loaded) return;
+    const top = consoleLines(m.logs).map((l) => `[lootless] wasm ${this.#report.file} (loading): ${l}`);
+    if (top.length) this.#emit(top);
+    if (Array.isArray(m.handlers) && m.error === undefined) {
+      this.#loaded = { handlers: new Set(m.handlers.filter((h) => typeof h === 'string').slice(0, 1000)) };
+    } else {
+      const error = m.error === 'no_handlers'
+        ? ['the file defines no handlers (const handlers = { name: async (ctx) => ... }, or a bundle built with --global-name=handlers)']
+        : this.#report.format(typeof m.error === 'string' ? m.error : 'unknown error', 'input');
+      this.#loaded = { error };
+    }
+    this.#logLines(this.#problems());
+  }
+
+  #logLines(problems) {
+    for (const p of problems) for (const line of p.split('\n')) this.#o.log(line);
   }
 
   accessOf(op) {
@@ -157,6 +205,7 @@ export class WasmPool {
     if (this.#closed) throw new HttpError(503, 'Service unavailable');
     const runner = this.#pick();
     await runner.ready;
+    if (this.#loaded?.error) throw new HttpError(500, 'Internal Server Error'); // reported once, when the file loaded
     // The capability stays in this process: runners only see op names.
     const cap = this.#issue({ sub: user.id, sid: session, ops, aud: 'data-broker' });
     const id = ++this.#seq;
@@ -165,7 +214,7 @@ export class WasmPool {
         runner.pending.delete(id);
         reject(new HttpError(503, 'Service unavailable'));
       }, this.#cfg.timeoutMs + 1_000);
-      runner.pending.set(id, { resolve, reject, timer, cap, session });
+      runner.pending.set(id, { resolve, reject, timer, cap, session, handler });
       if (!this.#send(runner, { t: 'req', id, handler, user: { id: user.id }, request })) {
         clearTimeout(timer);
         runner.pending.delete(id);
@@ -192,6 +241,13 @@ export class WasmPool {
     } else if (m.t === 'res') {
       runner.pending.delete(m.id);
       clearTimeout(p.timer);
+      const tag = `[lootless] wasm ${String(p.handler).slice(0, 100)}`;
+      const out = consoleLines(m.logs).map((l) => `${tag}: ${l}`);
+      if (m.ok !== true && typeof m.error === 'string') {
+        const [message, ...frames] = this.#report.format(m.error);
+        out.push(`${tag} failed: ${message}`, ...frames);
+      }
+      if (out.length) this.#emit(out);
       if (m.ok === true) p.resolve(m.value ?? null);
       else {
         if (m.limit) this.#onEvent({ type: 'wasm_limit', session: p.session, reason: String(m.limit).slice(0, 80) });

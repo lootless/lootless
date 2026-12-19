@@ -1,0 +1,7 @@
+{
+  "version": 3,
+  "sources": ["src/handlers.js", "src/format.js"],
+  "sourcesContent": ["import { shout } from './format.js';\n\nexport const greet = async (ctx) => ({ message: shout(ctx.body.name) });\n", "export function shout(text) {\n  if (typeof text !== 'string') throw new TypeError('shout: text must be a string');\n  return text.toUpperCase() + '!';\n}\n"],
+  "mappings": "+aAAA,IAAAA,EAAA,GAAAC,EAAAD,EAAA,WAAAE,ICAO,SAASC,EAAMC,EAAM,CAC1B,GAAI,OAAOA,GAAS,SAAU,MAAM,IAAI,UAAU,8BAA8B,EAChF,OAAOA,EAAK,YAAY,EAAI,GAC9B,CDDO,IAAMC,EAAQ,MAAOC,IAAS,CAAE,QAASC,EAAMD,EAAI,KAAK,IAAI,CAAE",
+  "names": ["handlers_exports", "__export", "greet", "shout", "text", "greet", "ctx", "shout"]
+}

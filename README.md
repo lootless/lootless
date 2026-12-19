@@ -126,10 +126,10 @@ There are three isolation tiers, chosen per route ([how to choose, and what each
 | Capability token inside the sandbox | never (not even in the runner process) | yes (per request, short-lived) | never (the app attaches it; the shard channel is encrypted) |
 | State across requests | none | per user (unless `fresh`) | per user (unless `fresh`) |
 | Per-request isolation cost (measured) | p50 1.4ms, ~2,000 req/s (2 runners) | p50 ~7ms, ~135 req/s | p50 ~5.5ms, ~170 req/s |
-| Handlers | plain JavaScript, no imports or Node APIs | any Node module | any Node module |
+| Handlers | one JavaScript file, no Node APIs; pure-JS npm packages once bundled | any Node module | any Node module |
 | Use for | most handlers: per-request isolation at low cost | payments, personal data | handlers that need Node or npm |
 
-The wasm tier needs no deny list: Node APIs, timers, network, and module loading are absent, not sealed. A payload cannot persist (every request gets a new runtime), cannot steal a token (the app attaches it to broker calls), and is bounded in memory by the binary and in CPU by thread-CPU budgets. Engines run in runner processes (locally forked, or on the remote sandbox host with `remote`), so a CPU-bound payload never stalls the app. Its trade-offs: QuickJS is an interpreter, much slower than V8 for heavy computation, and handlers must be self-contained JavaScript.
+The wasm tier needs no deny list: Node APIs, timers, network, and module loading are absent, not sealed. A payload cannot persist (every request gets a new runtime), cannot steal a token (the app attaches it to broker calls), and is bounded in memory by the binary and in CPU by thread-CPU budgets. Engines run in runner processes (locally forked, or on the remote sandbox host with `remote`), so a CPU-bound payload never stalls the app. Its trade-offs: QuickJS is an interpreter, much slower than V8 for heavy computation, and handlers are one file of plain JavaScript (bundle npm packages into it, below).
 
 ```js
 // handlers.wasm.js — read as text and run inside the sandbox; Node never imports it
@@ -142,6 +142,16 @@ const handlers = {
 const w = iso.wasm({ source: new URL('./handlers.wasm.js', import.meta.url) });
 app.get('/notes', { isolate: { pool: w, handler: 'listNotes', ops: ['notes.list'] } });
 ```
+
+When a handler throws, the error and its location (`handlers.wasm.js:12:5`) go to the pool's `log`, and `console.log` output from handlers goes there too; clients only see a 500. The file is loaded once when each runner starts: a syntax error, a missing `handlers` object, or a route naming a handler the file does not define is logged then, and `await w.warm()` rejects with it. Sandbox output is untrusted, so it is stripped of control characters and capped (8KB per request, 64KB per minute per pool).
+
+**npm packages.** Pure-JS packages (no Node built-ins, no native code) work once bundled into the handler file:
+
+```sh
+esbuild src/handlers.js --bundle --format=iife --global-name=handlers --platform=neutral --minify --sourcemap --outfile=handlers.wasm.js
+```
+
+`src/handlers.js` exports its handlers (`export const listNotes = ...`, or `export default { ... }`). With `--sourcemap`, error locations point into your original files. Every request evaluates the whole file in a fresh runtime, so its size is paid on every request; measured per request: date-fns `format` (19KB) 3ms, marked (60KB) 14ms, zod (443KB) 32ms, against under 1ms for a small handler. Keep large libraries out of hot routes, or raise `cpuMs` for them.
 
 Cells seal process-wide APIs (V8 flags, kill, nested workers, sqlite, and more). Sealing is a deny list, so an **API surface audit test** compares every API visible inside a cell with a reviewed snapshot. A Node upgrade that adds a new API fails the test until it is reviewed.
 
@@ -351,7 +361,7 @@ Limits: Shield is a filter, not isolation. A vulnerability whose request looks n
 ## Running
 
 ```bash
-npm test          # 261 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
+npm test          # 273 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
 npm run test:os   # Docker: attack suite against a network-less sandbox host (network and memory isolation)
 npm run bench     # isolation performance
 npm run bench:per-request   # per-request isolation: wasm vs cell vs process
