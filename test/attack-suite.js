@@ -216,7 +216,8 @@ export function defineAttackSuite({ tier, makePool, makeTransformer, offHeapBomb
       async () => {
         // distinguish from ending by timeout (3s): if the memory defense works, it must end much sooner
         const t0 = Date.now();
-        const r = await attack('globalThis.k = []; for (;;) { k.push(Buffer.alloc(32 * 2 ** 20, 1)); await new Promise((r) => setTimeout(r, 5)); }');
+        // 64MB steps: the defense is reached in a few allocations even on a loaded machine (32MB steps sometimes took 2.5s)
+        const r = await attack('globalThis.k = []; for (;;) { k.push(Buffer.alloc(64 * 2 ** 20, 1)); await new Promise((r) => setTimeout(r, 5)); }');
         assert.equal(r.status, 503);
         assert.ok(Date.now() - t0 < 2_000, `ended by timeout, not by the memory defense (${Date.now() - t0}ms)`);
         assert.equal((await t.request('GET', '/notes', { headers: as(2) })).status, 200);
