@@ -93,10 +93,12 @@ function tameCodeGeneration(mode, log) {
 function tameCompile(mode, log) {
   const Module = module.Module;
   const compile = Module.prototype._compile;
+  // modules of packages in allow.codeGeneration load rewritten (src/preload.js), and it keeps what it gave the loader
+  const rewritten = globalThis[Symbol.for('lootless.rewritten')];
   define(Module.prototype, '_compile', function _compile(content, filename, ...rest) {
     let fromDisk = false;
     try {
-      fromDisk = typeof filename === 'string' && readFileSync(filename, 'utf8') === content;
+      fromDisk = typeof filename === 'string' && (readFileSync(filename, 'utf8') === content || rewritten?.has(filename, content) === true);
     } catch {
       fromDisk = false;
     }
