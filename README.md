@@ -5,7 +5,7 @@
   </picture>
 </h1>
 
-**A secure-by-default web framework and isolation layer for Node.js.** No npm dependencies (Node ≥ 24). The wasm tier ships a QuickJS engine built reproducibly from pinned sources ([`wasm/build.sh`](wasm/build.sh)); CI rebuilds it and fails if the committed binary differs.
+**A secure-by-default web framework and isolation layer for Node.js.** No npm dependencies (Node 22.15+ or 24+). The wasm tier ships a QuickJS engine built reproducibly from pinned sources ([`wasm/build.sh`](wasm/build.sh)); CI rebuilds it and fails if the committed binary differs.
 
 The name: *loot* + *-less*. Instead of promising a wall that stops every attack, Lootless is designed so that code execution gained through a bug reaches as little as possible: no secrets, no network, and only the capability of the request it runs in. The goal and its limits are stated precisely below ([what isolation does not cover](#what-isolation-does-not-cover)).
 
@@ -13,7 +13,7 @@ The name: *loot* + *-less*. Instead of promising a wall that stops every attack,
 npm install lootless
 ```
 
-Lootless is ESM-only and ships TypeScript declarations: route options infer `ctx.params`, `ctx.query`, and `ctx.body` from their schemas, and the user type comes from `authenticate`. TypeScript projects also need `@types/node`.
+Lootless is written as ES modules, and CommonJS apps load it with `require()` like any other package (`const { createApp } = require('lootless')`; Node loads ES modules from `require()` itself, and no module of Lootless uses top-level await). It ships TypeScript declarations: route options infer `ctx.params`, `ctx.query`, and `ctx.body` from their schemas, and the user type comes from `authenticate`. TypeScript projects also need `@types/node`.
 
 Releases are built by GitHub Actions with npm trusted publishing (no long-lived tokens) and provenance, and staged: each version goes live only after a maintainer approves it with 2FA. Verify with `npm audit signatures`.
 
@@ -533,7 +533,7 @@ Limits: Shield is a filter, not isolation. A vulnerability whose request looks n
 ## Running
 
 ```bash
-npm test          # 488 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
+npm test          # 490 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
 npm run test:os   # Docker: attack suite against a network-less sandbox host (network and memory isolation)
 npm run bench     # isolation performance
 npm run bench:per-request   # per-request isolation: wasm vs cell vs process
