@@ -22,7 +22,7 @@ const APP_OPTIONS = new Set([
   'env', 'secret', 'allowedHosts', 'authenticate', 'limits', 'rateLimit',
   'csp', 'cspMode', 'cookieDomain', 'cors', 'trustProxy', 'redirectHosts', 'logger', 'onSecurityEvent', 'lockdown', 'egress',
 ]);
-const EGRESS_KEYS = new Set(['allow']);
+const EGRESS_KEYS = new Set(['allow', 'allowMetadata']);
 const LOCKDOWN_KEYS = new Set(['allowCodeGeneration', 'allowModules']);
 const LIMIT_KEYS = new Set(['body', 'params']);
 const ROUTE_OPTIONS = new Set(['public', 'allow', 'body', 'query', 'params', 'csrf', 'rateLimit', 'bodyLimit', 'isolate', 'upload']);
@@ -245,7 +245,7 @@ export class App {
     this._onSecurityEvent = options.onSecurityEvent ?? ((e) => this.logger.warn?.(`[lootless:security] ${JSON.stringify(e)}`));
     const handle = this.handle.bind(this);
     // the request in progress, so an outbound connection refused by egress is reported with the request that caused it
-    this.handle = (req, res) => requestScope.run(req, handle, req, res);
+    this.handle = (req, res) => requestScope.run({ app: this, req }, handle, req, res);
   }
 
   // ── Route registration ──
@@ -381,6 +381,14 @@ export class App {
   _csrfValid(token) {
     const dot = token.indexOf('.');
     return dot > 0 && safeEqual(token.slice(dot + 1), hmac(this._keys.csrf, token.slice(0, dot)));
+  }
+
+  _egressRefused({ host, address, port, reason }, req) {
+    try {
+      this._onSecurityEvent({ type: 'egress_refused', method: req?.method, url: req ? String(req.url).slice(0, 200) : '', ip: req ? this.#clientIp(req) : undefined, host: String(host).slice(0, 255), address, port, reason });
+    } catch {
+      /* a logging failure must not break the request */
+    }
   }
 
   _event(type, ctxOrReq, detail) {
@@ -658,13 +666,10 @@ export class App {
       guardEgress({
         ...this._egress,
         log: (line) => this.logger.warn?.(line),
-        onRefused: ({ host: target, address, port: targetPort, reason }) => {
-          const req = requestScope.getStore();
-          try {
-            this._onSecurityEvent({ type: 'egress_refused', method: req?.method, url: req ? String(req.url).slice(0, 200) : '', ip: req ? this.#clientIp(req) : undefined, host: String(target).slice(0, 255), address, port: targetPort, reason });
-          } catch {
-            /* a logging failure must not break the request */
-          }
+        // the guard is process-wide: a refusal goes to the app whose request made the connection (this one otherwise)
+        onRefused: (info) => {
+          const scope = requestScope.getStore();
+          (scope?.app ?? this)._egressRefused(info, scope?.req);
         },
       });
     }
@@ -702,7 +707,8 @@ function egressPlan(option, env) {
   const extra = typeof option === 'object' ? option : {};
   checkKeys('egress', extra, EGRESS_KEYS);
   if (env === 'test' && option !== true) return null;
-  return { mode: env === 'development' && option !== true ? 'report' : 'enforce', allow: extra.allow };
+  if (extra.allowMetadata !== undefined && typeof extra.allowMetadata !== 'boolean') throw new TypeError('[lootless] egress.allowMetadata must be a boolean');
+  return { mode: env === 'development' && option !== true ? 'report' : 'enforce', allow: extra.allow, allowMetadata: extra.allowMetadata === true };
 }
 
 /**

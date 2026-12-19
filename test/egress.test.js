@@ -31,6 +31,12 @@ function scenario(policy, body) {
         res.on('end', () => resolve(t));
       }).on('error', (e) => resolve(code(e))).on('timeout', function () { this.destroy(new Error('timeout')); });
     });
+    // a direct connection: refused by the guard (ERR_LOOTLESS_EGRESS) or let through (anything else; given up after 500ms)
+    const viaNet = (host, p) => new Promise((resolve) => {
+      const s = net.connect({ host, port: p });
+      const t = setTimeout(() => { s.destroy(); resolve('let through'); }, 500);
+      s.on('error', (e) => { clearTimeout(t); resolve(code(e)); }).on('connect', () => { clearTimeout(t); s.destroy(); resolve('let through'); });
+    });
     const out = await (async () => { ${body} })();
     server.close();
     console.log(JSON.stringify({ out, logs }));
@@ -93,9 +99,9 @@ test('[egress] allow list: only listed names, wildcards, IPs, ranges, and ports'
 });
 
 test('[egress] naming an address overrides the metadata rule; ranges admit resolved names', async () => {
-  const { out } = await scenario({ allow: ['127.0.0.0/8', '169.254.169.254:1'] }, `return {
+  const { out } = await scenario({ allow: ['127.0.0.0/8', '169.254.169.254:80'] }, `return {
     range: await viaDns('anything.test', '127.0.0.1', false),
-    metadataNamed: await viaFetch('http://169.254.169.254:1/'),
+    metadataNamed: await viaNet('169.254.169.254', 80),
   }`);
   assert.equal(out.range, 'internal data');
   assert.notEqual(out.metadataNamed, 'ERR_LOOTLESS_EGRESS', 'allowed: fails, if at all, with a network error');
@@ -166,4 +172,79 @@ test('[egress] numeric host names the system resolver accepts are checked on the
   // glibc resolves 2852039166 to 169.254.169.254 (refused after lookup); Windows does not resolve it at all
   if (process.platform === 'linux') assert.equal(out, 'ERR_LOOTLESS_EGRESS');
   else assert.ok(['ERR_LOOTLESS_EGRESS', 'ENOTFOUND', 'EAI_AGAIN', 'EAI_NONAME'].includes(out), out);
+});
+
+// Regressions from an internal audit (2026-12-19) of egress.
+test('[egress] audit: string ports, wide ranges, and more metadata forms are refused', async () => {
+  const { out } = await scenario({ allow: ['0.0.0.0/0', '::/0'] }, `
+    const viaSocket = (...args) => new Promise((resolve) => {
+      const s = new net.Socket();
+      s.on('error', (e) => resolve(code(e))).on('connect', () => { s.destroy(); resolve('connected'); });
+      s.connect(...args);
+    });
+    return {
+      hexPort: await viaSocket('0x50', '169.254.169.254'),
+      spacePort: await viaSocket(' 80', '169.254.169.254'),
+      wideRange: await viaFetch('http://169.254.169.254/'),
+      eksV6: await viaFetch('http://[fd00:ec2::23]/'),
+      wireServer: await viaFetch('http://168.63.129.16/'),
+      nat64Other: await viaFetch('http://[64:ff9b::a9fe:1]/'),
+      nat64Local: await viaFetch('http://[64:ff9b:1::a9fe:a9fe]/'),
+      compatible: await viaFetch('http://[::a9fe:a9fe]/'),
+      sixToFour: await viaFetch('http://[2002:a9fe:a9fe::]/'),
+      stillAllowed: await viaFetch('http://127.0.0.1:' + port + '/'),
+    };`);
+  for (const k of ['hexPort', 'spacePort', 'wideRange', 'eksV6', 'wireServer', 'nat64Other', 'nat64Local', 'compatible', 'sixToFour']) assert.equal(out[k], 'ERR_LOOTLESS_EGRESS', k);
+  assert.equal(out.stillAllowed, 'internal data', 'a wide range still allows ordinary addresses');
+});
+
+test('[egress] audit: allowMetadata keeps the default policy (cloud SDKs that take credentials from the instance)', async () => {
+  const def = await scenario({ allowMetadata: true }, `return {
+    metadata: await viaNet('169.254.169.254', 80),
+    internal: await viaFetch('http://127.0.0.1:' + port + '/'),
+  }`);
+  assert.notEqual(def.out.metadata, 'ERR_LOOTLESS_EGRESS');
+  assert.equal(def.out.internal, 'internal data', 'everything else stays allowed: allowMetadata is not an allow list');
+  const strict = await scenario({ allowMetadata: true, allow: ['api.example.test'] }, `return {
+    metadata: await viaNet('169.254.169.254', 80),
+    internal: await viaFetch('http://127.0.0.1:' + port + '/'),
+  }`);
+  assert.notEqual(strict.out.metadata, 'ERR_LOOTLESS_EGRESS');
+  assert.equal(strict.out.internal, 'ERR_LOOTLESS_EGRESS');
+});
+
+test('[egress] audit: a prefix left empty is refused instead of meaning /0', async () => {
+  const { guardEgress } = await import('../src/egress.js');
+  assert.throws(() => guardEgress({ allow: ['10.0.0.0/'] }), /bad prefix/);
+  assert.throws(() => guardEgress({ allow: ['10.0.0.0/ 8'] }), /bad prefix/);
+  assert.throws(() => guardEgress({ allowMetadata: 'yes' }), /allowMetadata/);
+});
+
+test('[egress] audit: with two apps in one process, a refusal goes to the app whose request made it', async () => {
+  const INDEX = JSON.stringify(new URL('../src/index.js', import.meta.url).href);
+  const script = `
+    import http from 'node:http';
+    import { createApp } from ${INDEX};
+    const make = (name, events) => {
+      const app = createApp({ env: 'production', secret: 'x'.repeat(48), allowedHosts: ['a.test'], logger: { info() {}, warn() {} }, onSecurityEvent: (e) => e.type === 'egress_refused' && events.push(name) });
+      app.get('/go', { public: true }, async () => { try { await fetch('http://169.254.169.254/'); } catch {} return { ok: true }; });
+      return app;
+    };
+    const first = [];
+    const second = [];
+    const s1 = await make('first', first).listen(0);
+    const s2 = await make('second', second).listen(0);
+    await new Promise((res) => http.get({ port: s2.address().port, path: '/go', headers: { host: 'a.test' } }, (r) => { r.resume(); r.on('end', res); }));
+    s1.close(); s2.close();
+    console.log(JSON.stringify({ first, second }));
+    process.exit(0);`;
+  const out = await new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ['--input-type=module', '-e', script], { stdio: ['ignore', 'pipe', 'pipe'] });
+    let text = '';
+    let err = '';
+    child.stdout.on('data', (c) => { text += c; });
+    child.stderr.on('data', (c) => { err += c; });
+    child.on('exit', (c) => (c === 0 ? resolve(JSON.parse(text)) : reject(new Error(err))));
+  });
+  assert.deepEqual(out, { first: [], second: ['second'] });
 });

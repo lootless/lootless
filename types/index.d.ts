@@ -460,12 +460,17 @@ export interface EgressOptions {
    * IPs and CIDR ranges ("10.0.0.0/8"), each with an optional port ("db.internal:5432", "[::1]:6379").
    */
   allow?: readonly string[];
+  /**
+   * Allow the cloud metadata service (for SDKs that take credentials from the instance), keeping the rest of the policy.
+   * With AWS, require IMDSv2 and a hop limit of 1.
+   */
+  allowMetadata?: boolean;
 }
 
-/** Check every outbound TCP connection of this process (`app.listen()` does it). Idempotent; other options than the first call throw. */
+/** Check the outbound TCP connections of this thread (`app.listen()` does it). Idempotent; other options than the first call throw. */
 export declare function guardEgress(options?: EgressOptions & { mode?: 'enforce' | 'report'; log?: (line: string) => void; onRefused?: (info: { host: string; address: string; port: number; reason: string }) => void }): void;
 /** null until `guardEgress()` has run. */
-export declare function egressStatus(): { allow: string[] | null; mode: 'enforce' | 'report' } | null;
+export declare function egressStatus(): { allow: string[] | null; allowMetadata: boolean; mode: 'enforce' | 'report' } | null;
 
 export interface UploadOptions {
   /** Allowed types, detected from file content. Required, non-empty. */

@@ -2,8 +2,10 @@
 //
 // SSRF turns the app into a client the attacker steers: a URL from input (a webhook, an avatar URL, a PDF renderer) is
 // pointed at the cloud metadata service (169.254.169.254 hands out the machine's credentials) or at internal services.
-// Every outbound TCP connection in Node, whatever the client (fetch, http.request, axios, got, a database driver),
-// goes through net.Socket.prototype.connect: egress checks the destination there.
+// Outbound TCP connections of the main thread, whatever the client (fetch, http.request, axios, got, WebSocket, a database
+// driver), go through net.Socket.prototype.connect: egress checks the destination there. Not covered: worker threads
+// (each has its own net), child processes (a headless browser, curl, ImageMagick), and the target behind an HTTP proxy
+// (the proxy's address is what gets checked).
 //
 // The address checked is the one the socket connects to: host names are checked after DNS resolution, in the lookup
 // the socket itself uses, so a name that resolves to a forbidden address (including DNS rebinding, and numeric forms
@@ -11,7 +13,9 @@
 //
 // Policy:
 //   - always refused: cloud metadata and link-local addresses (169.254.0.0/16, fe80::/10, 100.100.100.200,
-//     fd00:ec2::254, and their IPv4-mapped and NAT64 forms), unless an allow entry names the address itself;
+//     fd00:ec2::254, fd00:ec2::23, 168.63.129.16, and their IPv4-mapped, NAT64, IPv4-compatible, and 6to4 forms),
+//     unless allowMetadata is set (cloud SDKs that take credentials from the instance) or an allow entry names the
+//     exact address;
 //   - with allow: everything not listed is refused (host names, *.domains, IPs, CIDR ranges, each with an optional port);
 //   - Unix sockets and named pipes are not network egress and are not checked.
 import net from 'node:net';
@@ -22,8 +26,17 @@ ALWAYS.addSubnet('169.254.0.0', 16, 'ipv4'); // link-local, AWS/GCP/Azure/OCI me
 ALWAYS.addAddress('100.100.100.200', 'ipv4'); // Alibaba Cloud metadata
 ALWAYS.addSubnet('fe80::', 10, 'ipv6');
 ALWAYS.addAddress('fd00:ec2::254', 'ipv6'); // AWS IMDS over IPv6
-ALWAYS.addAddress('64:ff9b::a9fe:a9fe', 'ipv6'); // NAT64 forms of the above
+ALWAYS.addAddress('fd00:ec2::23', 'ipv6'); // EKS Pod Identity over IPv6
+ALWAYS.addAddress('168.63.129.16', 'ipv4'); // Azure WireServer
+// 169.254.0.0/16 and 100.100.100.200 embedded in IPv6: NAT64 (64:ff9b::/96, and the local-use 64:ff9b:1::/48 whose
+// embedding varies), IPv4-compatible (::a.b.c.d), and 6to4 (2002:a9fe::/32)
+ALWAYS.addSubnet('64:ff9b::a9fe:0', 112, 'ipv6');
 ALWAYS.addAddress('64:ff9b::6464:64c8', 'ipv6');
+ALWAYS.addSubnet('64:ff9b:1::', 48, 'ipv6');
+ALWAYS.addSubnet('::a9fe:0', 112, 'ipv6');
+ALWAYS.addAddress('::6464:64c8', 'ipv6');
+ALWAYS.addSubnet('2002:a9fe::', 32, 'ipv6');
+ALWAYS.addAddress('2002:6464:64c8::', 'ipv6');
 
 let state = null;
 
@@ -62,11 +75,14 @@ function parseAllow(allow) {
     const [base, bits] = entry.split('/');
     if (net.isIP(base)) {
       const list = new net.BlockList();
+      if (bits !== undefined && !/^\d{1,3}$/.test(bits)) throw new TypeError(`[lootless] egress.allow: bad prefix in ${JSON.stringify(raw)}`);
       const prefix = bits === undefined ? null : Number(bits);
       if (prefix === null) list.addAddress(base, family(base));
       else if (Number.isInteger(prefix) && prefix >= 0 && prefix <= (net.isIPv6(base) ? 128 : 32)) list.addSubnet(base, prefix, family(base));
       else throw new TypeError(`[lootless] egress.allow: bad prefix in ${JSON.stringify(raw)}`);
-      ranges.push({ list, port });
+      // only an exact address may override the metadata rule: a wide range (0.0.0.0/0, ::/0) must not open it by accident
+      const exact = prefix === null || prefix === (net.isIPv6(base) ? 128 : 32);
+      ranges.push({ list, port, exact });
     } else if (/^(\*\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$/.test(entry) && bits === undefined) {
       hosts.push({ wildcard: entry.startsWith('*.'), name: entry.replace(/^\*\./, ''), port });
     } else {
@@ -76,10 +92,10 @@ function parseAllow(allow) {
   return { hosts, ranges };
 }
 
-function makePolicy(allow) {
+function makePolicy(allow, allowMetadata) {
   const parsed = allow === undefined ? null : parseAllow(allow);
   const portOk = (entryPort, port) => entryPort === null || entryPort === port;
-  const ipListed = (ip, port) => parsed?.ranges.some((r) => portOk(r.port, port) && (r.list.check(ip, family(ip)) || (ip !== unmap(ip) && r.list.check(unmap(ip), 'ipv4')))) ?? false;
+  const ipListed = (ip, port, exactOnly) => parsed?.ranges.some((r) => (!exactOnly || r.exact) && portOk(r.port, port) && (r.list.check(ip, family(ip)) || (ip !== unmap(ip) && r.list.check(unmap(ip), 'ipv4')))) ?? false;
   const hostListed = (host, port) => parsed?.hosts.some((h) => portOk(h.port, port) && (h.wildcard ? host.endsWith(`.${h.name}`) : host === h.name)) ?? false;
   const always = (ip) => ALWAYS.check(ip, family(ip)) || (ip !== unmap(ip) && ALWAYS.check(unmap(ip), 'ipv4'));
   return {
@@ -91,8 +107,12 @@ function makePolicy(allow) {
     },
     /** A resolved (or literal) address: a reason to refuse, or null. named: the host name was on the allow list. */
     address(ip, port, named) {
-      if (ipListed(ip, port)) return null; // naming the address itself overrides everything
-      if (always(ip)) return 'a metadata or link-local address';
+      if (always(ip)) {
+        // a metadata address only with allowMetadata, or named exactly in allow
+        if (allowMetadata || ipListed(ip, port, true)) return null;
+        return 'a metadata or link-local address';
+      }
+      if (ipListed(ip, port, false)) return null;
       if (parsed && !named) return 'not on egress.allow';
       return null;
     },
@@ -103,18 +123,19 @@ function makePolicy(allow) {
 }
 
 /**
- * Check every outbound TCP connection of this process from now on. mode 'enforce' refuses (the socket fails with
+ * Check the outbound TCP connections of this thread from now on (not worker threads or child processes). mode 'enforce' refuses (the socket fails with
  * ERR_LOOTLESS_EGRESS), 'report' logs. onRefused({ host, address, port, reason }) is called either way.
  * Idempotent; a second call with other options throws.
  */
-export function guardEgress({ allow, mode = 'enforce', log = (line) => process.stderr.write(`${line}\n`), onRefused = () => {} } = {}) {
+export function guardEgress({ allow, allowMetadata = false, mode = 'enforce', log = (line) => process.stderr.write(`${line}\n`), onRefused = () => {} } = {}) {
+  if (typeof allowMetadata !== 'boolean') throw new TypeError('[lootless] egress.allowMetadata must be a boolean');
   if (mode !== 'enforce' && mode !== 'report') throw new TypeError("[lootless] egress mode must be 'enforce' or 'report'");
-  const wanted = JSON.stringify({ allow: allow ?? null, mode });
+  const wanted = JSON.stringify({ allow: allow ?? null, allowMetadata, mode });
   if (state) {
     if (state !== wanted) throw new Error('[lootless] egress already guarded with other options');
     return;
   }
-  const policy = makePolicy(allow);
+  const policy = makePolicy(allow, allowMetadata);
 
   const refuse = (socket, info) => {
     onRefused(info);
@@ -135,7 +156,8 @@ export function guardEgress({ allow, mode = 'enforce', log = (line) => process.s
       let rest = null;
       if (options === null || typeof options !== 'object') {
         // connect(port[, host][, cb]) or connect(path[, cb])
-        if (typeof options === 'string' && !/^\d+$/.test(options)) return connect.apply(this, args); // a pipe or socket path
+        // a pipe or socket path, by net's own rule (isPipeName): '0x50', ' 80', or '8e1' are TCP ports
+        if (typeof options === 'string' && !(Number(options) >= 0)) return connect.apply(this, args);
         const port = Number(options);
         const host = typeof args[1] === 'string' ? args[1] : 'localhost';
         const cb = args.find((a) => typeof a === 'function');

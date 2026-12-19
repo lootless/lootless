@@ -138,9 +138,9 @@ Isolation and Vault limit what such a bug can take.
 
 ## Egress: where the app may connect
 
-Server-side request forgery turns the app into a client the attacker steers: a URL from input (a webhook, an avatar or link preview, a PDF renderer) is pointed at the cloud metadata service, which hands out the machine's credentials, or at internal services. `app.listen()` checks every outbound TCP connection of the process, whatever the client (`fetch`, `http.request`, axios, a database driver), where the socket connects:
+Server-side request forgery turns the app into a client the attacker steers: a URL from input (a webhook, an avatar or link preview, a PDF renderer) is pointed at the cloud metadata service, which hands out the machine's credentials, or at internal services. `app.listen()` checks the outbound TCP connections of the main thread, whatever the client (`fetch`, `http.request`, axios, `WebSocket`, a database driver), where the socket connects:
 
-- Cloud metadata and link-local addresses are refused by default in production: `169.254.0.0/16`, `fe80::/10`, `100.100.100.200`, `fd00:ec2::254`, in any spelling (`2852039166`, `[::ffff:a9fe:a9fe]`, NAT64).
+- Cloud metadata and link-local addresses are refused by default in production: `169.254.0.0/16`, `fe80::/10`, `100.100.100.200`, `fd00:ec2::254`, `fd00:ec2::23`, `168.63.129.16`, in any spelling (`2852039166`, `[::ffff:a9fe:a9fe]`, NAT64, 6to4).
 - Names are checked after DNS resolution, on the address the socket actually connects to, so a name that resolves to a forbidden address is refused, including through DNS rebinding.
 - With an allow list, everything not listed is refused:
 
@@ -148,7 +148,15 @@ Server-side request forgery turns the app into a client the attacker steers: a U
 createApp({ egress: { allow: ['api.stripe.com', '*.amazonaws.com:443', 'db.internal:5432', '10.0.0.0/8'] } });
 ```
 
-A refused connection fails with `ERR_LOOTLESS_EGRESS`, and `onSecurityEvent` receives `egress_refused` with the request that made it. Reported instead of refused in development, off in test, `egress: false` to turn it off; `guardEgress()` does the same in a process without an app. Unix sockets and named pipes are not network egress and are not checked. UDP is not covered (Node's TCP clients are). [`test/egress.test.js`](test/egress.test.js) covers the encodings, rebinding, and allow lists.
+A wide range (`0.0.0.0/0`) does not open metadata addresses; only naming the exact address does. If the app takes cloud credentials from the instance (an AWS, GCP, or Azure SDK with an instance or task role), allow the metadata service and keep the rest of the policy:
+
+```js
+createApp({ egress: { allowMetadata: true } });   // with AWS, require IMDSv2 and a hop limit of 1: a GET-only SSRF cannot use it
+```
+
+A refused connection fails with `ERR_LOOTLESS_EGRESS`, and `onSecurityEvent` receives `egress_refused` with the request that made it. Reported instead of refused in development, off in test, `egress: false` to turn it off. `guardEgress()` does the same in a process without `app.listen()` (a custom server such as `https.createServer(app.handle)`, which should also call `lockdown()`). Tracing tools that wrap sockets must load before `listen()`.
+
+Not covered: worker threads (each has its own `net`), child processes (a headless browser, curl, ImageMagick: run those in a sandbox without a network), UDP, and the destination behind an HTTP proxy (`NODE_USE_ENV_PROXY`, proxy agents), where only the proxy's address is checked. Unix sockets and named pipes are not network egress. [`test/egress.test.js`](test/egress.test.js) covers the encodings, rebinding, allow lists, and these limits' edges.
 
 ## Isolation (experimental): limit what a breach can reach
 
@@ -418,7 +426,7 @@ Limits: Shield is a filter, not isolation. A vulnerability whose request looks n
 ## Running
 
 ```bash
-npm test          # 355 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
+npm test          # 359 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
 npm run test:os   # Docker: attack suite against a network-less sandbox host (network and memory isolation)
 npm run bench     # isolation performance
 npm run bench:per-request   # per-request isolation: wasm vs cell vs process
