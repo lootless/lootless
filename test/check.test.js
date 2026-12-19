@@ -99,20 +99,31 @@ test('audit: JSX and unterminated strings do not shift lines (an ignore comment 
 });
 
 test('audit: linear time on large and adversarial inputs, and no crash on deep nesting', () => {
+  // the best of a few runs: a busy machine slows a run down, it does not speed one up
   const time = (src) => {
-    const t0 = performance.now();
-    checkSource(src);
-    return performance.now() - t0;
+    let best = Infinity;
+    for (let i = 0; i < 3; i++) {
+      const t0 = performance.now();
+      checkSource(src);
+      best = Math.min(best, performance.now() - t0);
+    }
+    return best;
   };
-  const parts = (n) => 'const s = `' + '${a}x'.repeat(n) + '`;';
-  assert.ok(time(parts(16_000)) < 500, 'template parts (8,000 took 2s when each part re-counted lines)');
-  const nested = (n) => 'f('.repeat(n) + 'x' + ')'.repeat(n);
-  assert.ok(time(nested(16_000)) < 2_000, 'nested calls');
+  // growth, not wall time (which depends on the machine and what else runs): 4x the input takes about 4x the time
+  // when linear and 16x when quadratic; a generous absolute bound still catches a blow-up
+  const linear = (make, n, what) => {
+    time(make(n / 4)); // warm up
+    const small = Math.max(time(make(n / 4)), 1);
+    const large = time(make(n));
+    assert.ok(large / small < 8, `${what}: 4x the input took ${(large / small).toFixed(1)}x the time (${small.toFixed(0)}ms to ${large.toFixed(0)}ms)`);
+    assert.ok(large < 10_000, `${what}: ${large.toFixed(0)}ms`);
+  };
+  linear((n) => 'const s = `' + '${a}x'.repeat(n) + '`;', 64_000, 'template parts (8,000 took 2s when each part re-counted lines)');
+  linear((n) => 'f('.repeat(n) + 'x' + ')'.repeat(n), 64_000, 'nested calls');
   let deep = 'x';
   for (let i = 0; i < 3_000; i++) deep = '`${' + deep + '}`';
   assert.doesNotThrow(() => checkSource(`const s = ${deep};`));
-  const big = 'const a = db.query(sql`SELECT ${id}`);\n'.repeat(30_000); // about 1.2MB
-  assert.ok(time(big) < 3_000, 'a 1MB file');
+  linear((n) => 'const a = db.query(sql`SELECT ${id}`);\n'.repeat(n), 30_000, 'a 1MB file'); // 30,000 lines: about 1.2MB
 });
 
 test('audit: common shapes of the same sinks are found', () => {
