@@ -121,11 +121,15 @@ The project is the outermost folder above the app with a `package.json` and `nod
 
 `lockdown: { strict: true }` adds the same refusals in JavaScript for processes not started by `lootless-start` (`eval` and `Function`, `Module.prototype._compile` on a string, late loads of `child_process`, `cluster`, `vm`, `worker_threads`, `inspector`, module hooks, `process.binding`, `process.dlopen` outside `node_modules`, `process.execve`, and the inspector), enforced in production and reported in development. It is a deny list: it needs updating as Node adds APIs, and code that already runs can use references taken before it (a library holding its own `Function`, such as lodash's `_.template`). Shield and the key server run strict, since they run only Lootless code.
 
-Code generation is what conflicts with libraries, under `lootless-start` as under strict. Measured with 26 common libraries:
+Code generation is what conflicts with libraries. Measured with 26 common libraries and TypeScript, in CI on every change ([`test/compat`](test/compat)):
 
-| Works | Compile before `listen()` (or allow code generation) | Needs code generation |
-|---|---|---|
-| express, zod, joi, lodash (except `_.template`), axios, jsonwebtoken, pino, winston, pg, mysql2, bcrypt, mongoose, knex, graphql, socket.io, nodemailer, dayjs, uuid | ejs, handlebars, pug, ajv (compile schemas at startup), fastify (`ready()` first) | nunjucks, better-sqlite3 (builds row objects with `Function`; `node:sqlite` does not) |
+| Library | Default lockdown | `strict: true` | `lootless-start` |
+|---|---|---|---|
+| express, zod, joi, lodash, axios, jsonwebtoken, pino, winston, pg, mysql2, mongoose, knex, graphql, socket.io, nodemailer, dayjs, uuid | works | works | works (`_.template`: needs `--allow-code-generation`) |
+| bcrypt | works | works | works with `--allow-addons` |
+| ejs, handlebars, pug, ajv, fastify | works | compile templates and schemas, and call fastify's `ready()`, before `listen()` | needs `--allow-code-generation` (V8 refuses from the first line, so ejs and pug do not even load) |
+| nunjucks, better-sqlite3 (builds row objects with `Function`; `node:sqlite` does not) | works | refused | needs `--allow-code-generation` (and `--allow-addons`) |
+| TypeScript | works (tsx) | works (tsx) | works with Node's own type stripping (`lootless-start app.ts`); tsx writes a cache, so it does not start |
 
 The default lockdown conflicts with none of them. Whatever the layer, this makes it much harder to turn a bug into code execution; it is not a sandbox. Memory corruption (in V8, Node, or a native addon) is out of reach of anything inside the process, and neither layer covers the network (egress, below, does). Isolation and Vault limit what such a bug can take.
 
@@ -461,7 +465,7 @@ Limits: Shield is a filter, not isolation. A vulnerability whose request looks n
 ## Running
 
 ```bash
-npm test          # 429 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
+npm test          # 430 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
 npm run test:os   # Docker: attack suite against a network-less sandbox host (network and memory isolation)
 npm run bench     # isolation performance
 npm run bench:per-request   # per-request isolation: wasm vs cell vs process

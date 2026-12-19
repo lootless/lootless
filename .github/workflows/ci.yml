@@ -84,3 +84,24 @@ jobs:
         run: |
           expected=$(grep -oE "ENGINE_SHA256 = '[0-9a-f]{64}'" src/isolation/wasm-engine.js | grep -oE '[0-9a-f]{64}')
           echo "$expected  src/isolation/vendor/quickjs.wasm" | sha256sum -c -
+
+  # Compatibility: 26 common libraries (frameworks, template engines, validators, ORMs and drivers, native addons) and
+  # TypeScript, used under each protection layer (none, default lockdown, strict lockdown, lootless-start), compared
+  # with test/compat/compat.expected.json; plus Shield in front of Express and Lootless beside Express. A library newly
+  # refused, or newly working, fails until the expected file is updated on purpose. Installed from a committed lockfile.
+  # Install scripts run here (bcrypt and better-sqlite3 fetch or build their binaries): the job has a read-only token,
+  # no secrets, and no credentials persisted, and nothing it installs reaches the package.
+  compat:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24.24.0'
+      - run: npm ci --no-audit --no-fund
+        working-directory: test/compat
+      - run: npm test
+        working-directory: test/compat

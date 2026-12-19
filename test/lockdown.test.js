@@ -342,6 +342,22 @@ describe('[lockdown] lootless-start audit regressions', () => {
     }
   });
 
+  // found by the compatibility matrix (test/compat): node-gyp-build checks /etc/alpine-release to pick a prebuilt
+  // binary, and a permission error is not 'missing', so bcrypt failed to load under --allow-addons on Linux
+  test('with --allow-addons, native loaders can read the files that tell glibc from musl', { skip: process.platform !== 'linux' && 'Linux files' }, async () => {
+    const ws = mkdtempSync(path.join(tmpdir(), 'lootless-addons-'));
+    try {
+      writeFileSync(path.join(ws, 'package.json'), '{"type":"module"}');
+      writeFileSync(path.join(ws, 'main.js'), "import { existsSync } from 'node:fs';\nconsole.log(JSON.stringify(['/etc/alpine-release', '/etc/os-release', '/usr/bin/ldd'].map((f) => { try { existsSync(f); return 'ok'; } catch (e) { return e.code; } })));");
+      const r = await runStart(['--allow-addons', path.join(ws, 'main.js')]);
+      assert.deepEqual(JSON.parse(r.out), ['ok', 'ok', 'ok'], r.err);
+      const without = await runStart([path.join(ws, 'main.js')]);
+      assert.deepEqual(JSON.parse(without.out), ['ERR_ACCESS_DENIED', 'ERR_ACCESS_DENIED', 'ERR_ACCESS_DENIED'], 'only with --allow-addons');
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
   test('permission options in NODE_OPTIONS do not widen the flags', async () => {
     const probe = fileURLToPath(new URL('./fixtures/start-probe.js', import.meta.url));
     const writable = mkdtempSync(path.join(tmpdir(), 'lootless-writable-'));

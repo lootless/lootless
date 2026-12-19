@@ -12,7 +12,8 @@
 //   --allow-read <path>        another path the app may read (repeatable)
 //   --allow-child-process      start processes: local isolation runners in development, serveCluster
 //   --allow-worker             worker threads
-//   --allow-addons             native addons (better-sqlite3, bcrypt, sharp, ...)
+//   --allow-addons             native addons (better-sqlite3, bcrypt, sharp, ...); on Linux also the files their loaders
+//                              read to tell glibc from musl (PLATFORM_FILES: no secrets in them)
 //   --allow-code-generation    eval / new Function (libraries that compile templates or validators)
 //   --allow-proto              the __proto__ accessor (old libraries)
 //
@@ -27,6 +28,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { projectRoot, isTop } from '../src/project.js';
 
+// node-gyp-build and detect-libc read these to choose a prebuilt binary, and fail when they cannot (permission errors
+// are not 'missing')
+const PLATFORM_FILES = ['/etc/alpine-release', '/etc/os-release', '/usr/lib/os-release', '/usr/bin/ldd'];
 const FLAGS = new Set(['--allow-child-process', '--allow-worker', '--allow-addons', '--allow-code-generation', '--allow-proto']);
 const fail = (message) => {
   process.stderr.write(`[lootless-start] ${message}\n`);
@@ -67,6 +71,7 @@ const flags = [
   '--permission',
   // a directory the app writes, it reads back too (uploads, SQLite files)
   ...[root, lootless, ...reads, ...writes].map((p) => `--allow-fs-read=${p}`),
+  ...(on.has('--allow-addons') && process.platform === 'linux' ? PLATFORM_FILES.map((p) => `--allow-fs-read=${p}`) : []),
   ...writes.map((p) => `--allow-fs-write=${p}`),
   '--disable-sigusr1',
 ];

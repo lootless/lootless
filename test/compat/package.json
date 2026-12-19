@@ -1,0 +1,37 @@
+{
+  "name": "lootless-compat",
+  "private": true,
+  "type": "module",
+  "description": "Compatibility matrix: common libraries under each Lootless protection layer (run in CI, not part of npm test)",
+  "scripts": {
+    "test": "node --test --test-concurrency=1 compat.test.js together.test.js"
+  },
+  "dependencies": {
+    "ajv": "8.20.0",
+    "axios": "1.22.0",
+    "bcrypt": "6.0.0",
+    "better-sqlite3": "13.2.0",
+    "dayjs": "1.11.23",
+    "ejs": "7.0.2",
+    "express": "5.3.0",
+    "fastify": "5.12.10",
+    "graphql": "17.1.0",
+    "handlebars": "4.7.10",
+    "joi": "18.3.2",
+    "jsonwebtoken": "9.0.3",
+    "knex": "3.3.0",
+    "lodash": "4.18.1",
+    "mongoose": "9.13.6",
+    "mysql2": "3.27.0",
+    "nodemailer": "10.6.8",
+    "nunjucks": "3.2.4",
+    "pg": "8.23.1",
+    "pino": "10.4.0",
+    "pug": "3.0.4",
+    "socket.io": "4.8.4",
+    "tsx": "4.21.0",
+    "uuid": "14.0.3",
+    "winston": "3.19.0",
+    "zod": "4.6.7"
+  }
+}
