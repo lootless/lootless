@@ -2,125 +2,192 @@
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { secretScanner, redactingLogger } from '../src/secrets.js';
-import { s } from '../src/index.js';
+import { s, html } from '../src/index.js';
 import { start } from './helpers.js';
 
 const KEY = 'sk_live_51HxYzAbCdEfGhIjKlMnOp';
 
 describe('[secrets] scanner', () => {
   const scanner = secretScanner({ secrets: [{ name: 'api key', value: KEY }], fromEnv: false });
+  const found = (text) => scanner.find(text)?.name ?? null;
 
   test('finds a secret raw, URL- and JSON-escaped, hex, and base64 at any byte offset inside a larger blob', () => {
-    assert.equal(scanner.find(`config: ${KEY}`), 'api key');
-    assert.equal(scanner.find(JSON.stringify({ k: KEY })), 'api key');
-    assert.equal(scanner.find(Buffer.from(KEY).toString('hex')), 'api key');
+    assert.equal(found(`config: ${KEY}`), 'api key');
+    assert.equal(found(JSON.stringify({ k: KEY })), 'api key');
+    assert.equal(found(Buffer.from(KEY).toString('hex')), 'api key');
     for (const prefix of ['', 'a', 'ab', 'abc']) {
-      assert.equal(scanner.find(Buffer.from(`${prefix}{"STRIPE":"${KEY}","x":1}`).toString('base64')), 'api key', `offset ${prefix.length}`);
-      assert.equal(scanner.find(Buffer.from(`${prefix}${KEY}!`).toString('base64url')), 'api key', `base64url offset ${prefix.length}`);
+      assert.equal(found(Buffer.from(`${prefix}{"STRIPE":"${KEY}","x":1}`).toString('base64')), 'api key', `offset ${prefix.length}`);
+      assert.equal(found(Buffer.from(`${prefix}${KEY}!`).toString('base64url')), 'api key', `base64url offset ${prefix.length}`);
     }
-    assert.equal(scanner.find('nothing to see here, just a long and ordinary response'), null);
+    assert.equal(found('nothing to see here, just a long and ordinary response'), null);
   });
 
-  test('a secret with characters that need escaping is found in JSON and URLs', () => {
-    const odd = secretScanner({ secrets: [{ name: 'odd', value: 'p@ss"word/with?chars' }], fromEnv: false });
-    assert.equal(odd.find(JSON.stringify({ v: 'p@ss"word/with?chars' })), 'odd');
-    assert.equal(odd.find(`https://x.test/?q=${encodeURIComponent('p@ss"word/with?chars')}`), 'odd');
+  test('a secret with characters that need escaping is found in JSON, URLs, and as ctx.json and html escape it', async () => {
+    const { safeJsonStringify, escapeHtml } = await import('../src/html.js');
+    const value = 'p@ss"word/with?<chars>&more';
+    const odd = secretScanner({ secrets: [{ name: 'odd', value }], fromEnv: false });
+    for (const text of [JSON.stringify({ v: value }), `https://x.test/?q=${encodeURIComponent(value)}`, safeJsonStringify({ v: value }), `<p>${escapeHtml(value)}</p>`]) assert.equal(odd.find(text)?.name, 'odd', text);
   });
 
-  test('environment: names that hold secrets, long values, and the password inside URLs; not paths or short values', () => {
+  test('environment: secret-looking names and URL passwords are reported, never blocked; public names and paths are not', () => {
     const env = {
       DATABASE_URL: 'postgres://app:s3cretPassw0rd@db.internal:5432/app',
+      REDIS_URL: 'redis://:r3disPassw0rd1@cache:6379',
       STRIPE_API_KEY: KEY,
+      PGPASSWORD: 'pg-password-0123456789',
+      STRIPE_PUBLISHABLE_KEY: 'pk_live_0123456789abcdefghij',
+      RECAPTCHA_SITE_KEY: '6LcABCDEFGHIJKLMNOPQRSTUV',
       SHORT_TOKEN: 'abc123',
+      LOCAL_DB: 'postgres://postgres:postgres@localhost/app',
       PWD: '/home/app/very/long/working/directory',
       SSH_AUTH_SOCK: '/tmp/ssh-XXXXXXXXXX/agent.12345',
-      HOME: '/home/app/somewhere/long/enough',
     };
     const fromEnv = secretScanner({ env });
-    assert.deepEqual(fromEnv.names.sort(), ['env DATABASE_URL', 'env DATABASE_URL (password)', 'env STRIPE_API_KEY'].sort());
-    assert.equal(fromEnv.find('error: password authentication failed for s3cretPassw0rd'), 'env DATABASE_URL (password)');
-    assert.equal(fromEnv.find('cwd /home/app/very/long/working/directory'), null);
+    assert.deepEqual(fromEnv.names.sort(), ['env DATABASE_URL (password)', 'env PGPASSWORD', 'env REDIS_URL (password)', 'env STRIPE_API_KEY'].sort());
+    assert.deepEqual(fromEnv.find('error: password authentication failed for s3cretPassw0rd'), { name: 'env DATABASE_URL (password)', blockable: false });
+    assert.equal(fromEnv.find('<script src="https://js.stripe.com" data-key="pk_live_0123456789abcdefghij">'), null);
+    assert.equal(fromEnv.find('a page about postgres and the postgres database'), null, 'a short URL password is not a secret to look for');
   });
 
-  test('redaction replaces every form; a redacting logger cleans strings and errors', () => {
+  test('redaction replaces every form; the logger wrapper keeps classes, causes, child loggers, and level', () => {
     assert.equal(scanner.redact(`a ${KEY} b ${KEY}`), 'a [redacted] b [redacted]');
     const lines = [];
-    const log = redactingLogger({ error: (...a) => lines.push(a), warn: (...a) => lines.push(a) }, scanner);
-    log.error('failed', new Error(`token ${KEY} rejected`));
-    assert.equal(lines[0][0], 'failed');
-    assert.equal(lines[0][1].message, 'token [redacted] rejected');
-    assert.doesNotMatch(lines[0][1].stack, new RegExp(KEY));
+    class DbError extends Error {}
+    const base = { level: 'info', error: (...a) => lines.push(a), warn: (...a) => lines.push(a), child() { return { info: (...a) => lines.push(a) }; } };
+    const log = redactingLogger(base, scanner);
+    log.error('failed', Object.assign(new DbError(`token ${KEY} rejected`), { detail: `key=${KEY}`, cause: new Error(`inner ${KEY}`) }));
+    const [, err] = lines[0];
+    assert.ok(err instanceof DbError);
+    assert.equal(err.message, 'token [redacted] rejected');
+    assert.equal(err.detail, 'key=[redacted]');
+    assert.equal(err.cause.message, 'inner [redacted]');
+    assert.doesNotMatch(err.stack, new RegExp(KEY));
+    log.child({ module: 'x' }).info(`child ${KEY}`);
+    assert.equal(lines[1][0], 'child [redacted]');
+    log.level = 'debug';
+    assert.equal(base.level, 'debug');
   });
 });
 
 describe('[secrets] in an app', () => {
+  const SPECIAL = 'Abc&def<ghi>"jk\'lmnop';
   const routes = (app) => {
     app.get('/leak', { public: true }, () => ({ config: { apiKey: KEY } }));
     app.get('/leak-b64', { public: true }, () => ({ blob: Buffer.from(`x{"k":"${KEY}"}`).toString('base64') }));
+    app.get('/special-json', { public: true }, () => ({ v: SPECIAL }));
+    app.get('/special-html', { public: true }, () => html`<p>${SPECIAL}</p>`);
+    app.get('/header', { public: true }, (ctx) => {
+      ctx.header('X-Debug', KEY);
+      return { ok: true };
+    });
+    app.get('/redirect', { public: true }, (ctx) => ctx.redirect(`/next?k=${KEY}`));
+    app.get('/env', { public: true }, () => ({ v: process.env.LOOTLESS_TEST_DB_TOKEN }));
+    app.get('/echo', { public: true, query: { q: s.string({ max: 200 }) } }, (ctx) => ({ q: ctx.query.q }));
     app.get('/ok', { public: true }, (ctx) => {
       ctx.cookies.set('a', '1');
       return { ok: true };
     });
     app.get('/throws', { public: true }, () => {
-      throw new Error(`upstream rejected ${KEY}`);
+      throw Object.assign(new Error(`upstream rejected ${KEY}`), { cause: new Error(`inner ${KEY}`) });
     });
-    app.get('/own', { public: true, query: { k: s.string() } }, () => ({ k: 'x'.repeat(48) }));
   };
+  process.env.LOOTLESS_TEST_DB_TOKEN = 'env-token-0123456789abcdef';
 
-  test('production: a response with a secret becomes a 500 and is reported; logs are redacted', async () => {
+  async function app(options) {
     const events = [];
     const logs = [];
     const t = await start(routes, {
       rateLimit: false,
-      secrets: { values: [KEY] },
+      egress: false,
+      lockdown: false,
       onSecurityEvent: (e) => events.push(e),
-      logger: { info() {}, warn() {}, error: (...a) => logs.push(a.map(String).join(' ')) },
+      logger: { info() {}, warn: (...a) => logs.push(a), error: (...a) => logs.push(a) },
+      ...options,
     });
+    return { t, events, logs };
+  }
+
+  test('by default leaks are reported, not blocked; logs are redacted with causes and classes kept', async () => {
+    const { t, events, logs } = await app({ secrets: { values: [KEY] } });
     try {
-      const leak = await t.request('GET', '/leak');
-      assert.equal(leak.status, 500);
-      assert.doesNotMatch(leak.text, new RegExp(KEY));
-      assert.equal((await t.request('GET', '/leak-b64')).status, 500);
-      assert.deepEqual(events.filter((e) => e.type === 'secret_leak').map((e) => [e.secret, e.url]), [['secrets.values[0]', '/leak'], ['secrets.values[0]', '/leak-b64']]);
-      const ok = await t.request('GET', '/ok');
-      assert.equal(ok.status, 200);
-      assert.ok(ok.headers['set-cookie']);
+      assert.equal((await t.request('GET', '/leak')).status, 200);
+      assert.deepEqual(events.filter((e) => e.type === 'secret_leak').map((e) => e.secret), ['secrets.values[0]']);
       assert.equal((await t.request('GET', '/throws')).status, 500);
-      assert.match(logs.join('\n'), /upstream rejected \[redacted\]/);
-      assert.doesNotMatch(logs.join('\n'), new RegExp(KEY));
-      // the app's own key (helpers use 'x' * 48) is a secret too
-      assert.equal((await t.request('GET', '/own?k=1')).status, 500);
+      const [, err] = logs.find((l) => String(l[0]).includes('unhandled error'));
+      assert.equal(err.message, 'upstream rejected [redacted]');
+      assert.equal(err.cause.message, 'inner [redacted]');
+      assert.ok(err instanceof Error);
     } finally {
       await t.close();
     }
   });
 
-  test('development reports instead; test and secrets: false do nothing', async () => {
-    const warns = [];
-    // egress and lockdown are process-wide and already enforced by the app above: off here
-    const dev = await start(routes, { env: 'development', rateLimit: false, egress: false, lockdown: false, secrets: { values: [KEY] }, logger: { info() {}, warn: (l) => warns.push(String(l)), error() {} } });
+  test('block: true stops unguessable secrets in bodies (as ctx.json and html escape them), headers, and redirects', async () => {
+    const { t, events } = await app({ secrets: { values: [KEY, SPECIAL], block: true } });
     try {
-      assert.equal((await dev.request('GET', '/leak')).status, 200);
-      assert.match(warns.join('\n'), /secrets \(report mode\): a response contained secrets\.values\[0\]/);
+      for (const p of ['/leak', '/leak-b64', '/special-json', '/special-html']) {
+        const r = await t.request('GET', p);
+        assert.equal(r.status, 500, p);
+        assert.doesNotMatch(r.text, /sk_live|Abc/, p);
+      }
+      const h = await t.request('GET', '/header');
+      assert.equal(h.status, 500);
+      assert.equal(h.headers['x-debug'], undefined);
+      const red = await t.request('GET', '/redirect');
+      assert.equal(red.status, 500);
+      assert.equal(red.headers.location, undefined);
+      const ok = await t.request('GET', '/ok');
+      assert.equal(ok.status, 200);
+      assert.ok(ok.headers['set-cookie']);
+      // the event never carries the value, not even inside the URL
+      assert.ok(events.every((e) => !JSON.stringify(e).includes(KEY)));
     } finally {
-      await dev.close();
+      await t.close();
     }
-    for (const opts of [{ env: 'test', secrets: { values: [KEY] } }, { secrets: false }]) {
-      const t = await start(routes, { rateLimit: false, egress: false, lockdown: false, ...opts });
+  });
+
+  test('environment values are never blocked: a page that echoes input cannot become an oracle for them', async () => {
+    const { t, events } = await app({ secrets: { block: true } });
+    try {
+      assert.equal((await t.request('GET', '/env')).status, 200);
+      assert.equal((await t.request('GET', `/echo?q=${process.env.LOOTLESS_TEST_DB_TOKEN}`)).status, 200);
+      assert.ok(events.some((e) => e.type === 'secret_leak' && e.secret === 'env LOOTLESS_TEST_DB_TOKEN'));
+      assert.ok(events.every((e) => !String(e.url).includes(process.env.LOOTLESS_TEST_DB_TOKEN)), 'the echoed value is redacted from the event URL');
+      // the app's own key is unguessable: blocked when block is on (helpers use 'x' * 48)
+      assert.equal((await t.request('GET', `/echo?q=${'x'.repeat(48)}`)).status, 500);
+    } finally {
+      await t.close();
+    }
+  });
+
+  test('an app in a server of its own (createServer(app.handle)) checks too', async () => {
+    const http = await import('node:http');
+    const { createApp } = await import('../src/index.js');
+    const events = [];
+    const a = createApp({ env: 'production', secret: 'x'.repeat(48), allowedHosts: ['a.test'], secrets: { values: [KEY] }, hostChecks: false, onSecurityEvent: (e) => events.push(e), logger: { info() {}, warn() {}, error() {} } });
+    a.get('/leak', { public: true }, () => ({ k: KEY }));
+    const server = http.createServer(a.handle).listen(0);
+    await new Promise((r) => server.once('listening', r));
+    await new Promise((r) => http.get({ port: server.address().port, path: '/leak', headers: { host: 'a.test' } }, (res) => { res.resume(); res.on('end', r); }));
+    server.close();
+    assert.ok(events.some((e) => e.type === 'secret_leak'));
+  });
+
+  test('test and secrets: false do nothing; options are validated', async () => {
+    for (const opts of [{ env: 'test', secrets: { values: [KEY], block: true } }, { secrets: false }]) {
+      const { t, events } = await app(opts);
       try {
-        const r = await t.request('GET', '/leak');
-        assert.equal(r.status, 200, JSON.stringify(opts) + r.text);
+        assert.equal((await t.request('GET', '/leak')).status, 200);
+        assert.equal(events.filter((e) => e.type === 'secret_leak').length, 0);
       } finally {
         await t.close();
       }
     }
-  });
-
-  test('options are validated', async () => {
     const { createApp } = await import('../src/index.js');
     const base = { env: 'production', secret: 'x'.repeat(48), allowedHosts: ['a.test'] };
     assert.throws(() => createApp({ ...base, secrets: 'yes' }), /secrets must be/);
     assert.throws(() => createApp({ ...base, secrets: { values: [1] } }), /values/);
+    assert.throws(() => createApp({ ...base, secrets: { block: 'yes' } }), /block/);
     assert.throws(() => createApp({ ...base, secrets: { extra: true } }), /unknown/i);
   });
 });

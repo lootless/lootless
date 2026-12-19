@@ -398,7 +398,7 @@ export type SecurityEvent = {
   | { type: 'forbidden'; route: string }
   /** An outbound connection refused by egress; method, url, and ip are those of the request that made it, if any. */
   | { type: 'egress_refused'; host: string; address: string; port: number; reason: string }
-  /** A response contained one of the app's secrets (named, never the value) and was replaced with a 500. */
+  /** A response contained one of the app's secrets (named, never the value; the URL is redacted). */
   | { type: 'secret_leak'; secret: string }
   | { type: 'rate_limited' }
   | { type: 'open_redirect_blocked' }
@@ -455,11 +455,11 @@ export interface AppOptions<U = unknown> {
    */
   egress?: boolean | EgressOptions;
   /**
-   * Responses that contain one of the app's secrets (its key, environment variables named like secrets, `values`) are
-   * replaced with a 500, and logs have them redacted. Default: enforced in production, reported in development, off in
-   * test. `false` turns it off.
+   * Responses that contain one of the app's secrets (its key, secret-named environment variables, URL passwords, `values`)
+   * are reported as secret_leak, and logs have them redacted. `block: true` also replaces responses that carry an
+   * unguessable one (the key or `values`) with a 500. On outside test; `false` turns it off.
    */
-  secrets?: boolean | { values?: readonly (string | Buffer)[]; env?: boolean };
+  secrets?: boolean | { values?: readonly (string | Buffer)[]; env?: boolean; block?: boolean };
   /** Log host findings (root, writable code, inspector, no permission model) when listening. Default: on in production. */
   hostChecks?: boolean;
 }

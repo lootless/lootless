@@ -52,7 +52,7 @@ await app.listen(3000);   // binds to 127.0.0.1 by default
 | **CSRF** | On by default for state-changing methods. Fetch Metadata (`Sec-Fetch-Site`) check, `Origin` check, HMAC-signed double-submit token (`__Host-` cookie, SameSite=Strict) |
 | **SQL injection** | `sql` tagged template. Values are always bound parameters, only scalars can be bound (no object/array expansion), and calling `sql(string)` is not possible. Identifiers only through `sql.ident()` with an allow-list. With mysql2, run queries with `execute(q.mysql, q.values)`: its `query()` substitutes values on the client |
 | **SSRF** | Outbound connections are checked where the socket connects, after DNS: cloud metadata and link-local addresses are refused in any spelling, and an allow list refuses everything else ([Egress](#egress-where-the-app-may-connect)) |
-| **Leaked secrets** | A response that contains one of the app's secrets (its key, secret-named environment variables, given values; raw or encoded) is replaced with a 500 and reported; logs have them redacted ([Secrets](#secrets-tripwires-on-responses-and-logs)) |
+| **Leaked secrets** | A response that contains one of the app's secrets (its key, secret-named environment variables, URL passwords, given values; raw or encoded, in the body or headers) is reported and the value redacted from logs; with `block: true`, unguessable ones are replaced with a 500 ([Secrets](#secrets-tripwires-on-responses-and-logs)) |
 | **Mass assignment** | Fields not in the schema → 400 |
 | **Prototype pollution** | `__proto__`/`constructor`/`prototype` keys are dropped while parsing JSON |
 | **HTTP parameter pollution** | Duplicate query keys → 400 (unless the schema is an array) |
@@ -161,16 +161,17 @@ Not covered: worker threads (each has its own `net`), child processes (a headles
 
 ## Secrets: tripwires on responses and logs
 
-Most leaks of configuration end in a response or a log line: an error page with the environment, a debug endpoint left on, an injection that dumps `process.env`, a template that renders a config object. The app knows its secrets: its own key, environment variables named like secrets (`*_PASSWORD`, `*_SECRET`, `*_TOKEN`, `*_KEY`, `DATABASE_URL` and the password inside it; values of 16 characters or more), and any it is given. From `app.listen()` on:
+Most leaks of configuration end in a response or a log line: an error page with the environment, a debug endpoint left on, an injection that dumps `process.env`, a template that renders a config object. The app knows its secrets: its own key, environment variables named like secrets (`*PASSWORD*`, `*SECRET*`, `*TOKEN*`, `*_KEY`, ...; values of 16 characters or more; not names that say public, such as `*_PUBLISHABLE_KEY` or `*_SITE_KEY`), the password inside any URL-shaped variable (`DATABASE_URL`, `REDIS_URL`), and any it is given.
 
-- A response body that contains one, raw or base64 (at any offset in a larger blob), hex, URL- or JSON-escaped, is not sent: the client gets a 500, and `onSecurityEvent` receives `secret_leak` with the secret's name (never its value).
-- The app's log lines have them replaced with `[redacted]`, in messages and error stacks.
+- A response whose body or headers contain one, raw or as `ctx.json()` and `html` escape it, base64 (at any offset in a larger blob), hex, URL- or JSON-escaped, is reported: `onSecurityEvent` receives `secret_leak` with the secret's name (never its value, and the request URL redacted).
+- The app's log lines have them replaced with `[redacted]`: strings, and errors (message, stack, string properties, causes). Other objects passed to the logger are not inspected.
+- With `block: true`, a response that carries a secret nobody can guess (the app's key, or `values`) is replaced with a bare 500, and the headers that carried it are dropped. Environment values are only reported, never blocked: blocking on a value that can be guessed turns any page that echoes input into an oracle (send candidates, watch for the 500), and blocking on names that look secret would break pages that show public keys.
 
 ```js
-createApp({ secrets: { values: [process.env.PAYMENT_WEBHOOK_SIGNING_SECRET] } });   // more secrets; env: false to skip the environment
+createApp({ secrets: { values: [webhookSigningSecret], block: true } });   // env: false skips the environment
 ```
 
-Enforced in production, reported in development, off in test; `secrets: false` turns it off. Checking costs microseconds for ordinary responses and about half a millisecond for a 200KB body. It is a tripwire for the plain leak, not a boundary: code an attacker already runs can encode or split a value, streamed responses (static files) are not checked, and only the app's logger is redacted.
+On by default outside test (also for an app run in its own server with `createServer(app.handle)`, from its first request); `secrets: false` turns it off. Checking costs microseconds for ordinary responses; for large bodies it grows with the number of secrets (a 286KB body: about 0.3ms with a few, 3ms with 30). It is a tripwire for the plain leak, not a boundary: code an attacker already runs can encode or split a value, and streamed responses (static files) and Shield are not checked.
 
 ## Isolation (experimental): limit what a breach can reach
 

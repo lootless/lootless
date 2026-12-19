@@ -24,7 +24,7 @@ const APP_OPTIONS = new Set([
   'env', 'secret', 'allowedHosts', 'authenticate', 'limits', 'rateLimit',
   'csp', 'cspMode', 'cookieDomain', 'cors', 'trustProxy', 'redirectHosts', 'logger', 'onSecurityEvent', 'lockdown', 'egress', 'secrets', 'hostChecks',
 ]);
-const SECRETS_KEYS = new Set(['values', 'env']);
+const SECRETS_KEYS = new Set(['values', 'env', 'block']);
 const EGRESS_KEYS = new Set(['allow', 'allowMetadata']);
 const LOCKDOWN_KEYS = new Set(['allowCodeGeneration', 'allowModules']);
 const LIMIT_KEYS = new Set(['body', 'params']);
@@ -128,12 +128,11 @@ class Context {
 
   #send(status, type, body) {
     if (this.sent) throw new Error('[lootless] response already sent');
-    if (this.app._leaked(body, this.req)) {
-      // one of the app's secrets is in the body: send nothing of it (reported as secret_leak)
+    if (this.app._leaked(body, this.req, this.res)) {
+      // a blockable secret is in the body or headers: send nothing of it (reported as secret_leak)
       status = 500;
       type = 'application/json; charset=utf-8';
       body = '{"error":"Internal Server Error"}';
-      this.res.removeHeader('Set-Cookie');
     }
     if (status) this.res.statusCode = status;
     // 204 and 304 have no body (RFC 9110): sending one with a Content-Length confuses clients and proxies
@@ -181,6 +180,12 @@ class Context {
     if (this.sent) throw new Error('[lootless] response already sent');
     this.res.statusCode = status;
     this.res.setHeader('Location', loc);
+    if (this.app._leaked('', this.req, this.res)) {
+      this.res.statusCode = 500;
+      this.res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      this.res.end('{"error":"Internal Server Error"}');
+      return;
+    }
     this.res.end();
   }
 
@@ -266,7 +271,10 @@ export class App {
     this._onSecurityEvent = options.onSecurityEvent ?? ((e) => this.logger.warn?.(`[lootless:security] ${JSON.stringify(e)}`));
     const handle = this.handle.bind(this);
     // the request in progress, so an outbound connection refused by egress is reported with the request that caused it
-    this.handle = (req, res) => requestScope.run({ app: this, req }, handle, req, res);
+    this.handle = (req, res) => {
+      this._activate(); // a server of its own (createServer(app.handle)) never calls listen()
+      return requestScope.run({ app: this, req }, handle, req, res);
+    };
   }
 
   // ── Route registration ──
@@ -404,21 +412,51 @@ export class App {
     return dot > 0 && safeEqual(token.slice(dot + 1), hmac(this._keys.csrf, token.slice(0, dot)));
   }
 
-  /** True if body contains one of the app's secrets and the response must not be sent (reported either way). */
-  _leaked(body, req) {
+  /**
+   * Checks a response body and its headers for the app's secrets. Every hit is reported (secret_leak, with the secret's
+   * name and the request URL redacted). Returns true only when blocking is on and the secret is one nobody can guess
+   * (the app's key, secrets.values): the caller then sends a bare 500, and the headers that carried it are removed.
+   */
+  _leaked(body, req, res) {
+    this._activate();
     if (!this._leaks) return false;
-    const name = this._leaks.scanner.find(typeof body === 'string' ? body : String(body ?? ''));
-    if (!name) return false;
+    const { scanner, block } = this._leaks;
+    let hit = scanner.find(typeof body === 'string' ? body : String(body ?? ''));
+    const badHeaders = [];
+    if (res) {
+      for (const [name, value] of Object.entries(res.getHeaders())) {
+        const h = scanner.find([].concat(value).join('\n'));
+        if (!h) continue;
+        badHeaders.push(name);
+        if (!hit || (h.blockable && !hit.blockable)) hit = h;
+      }
+    }
+    if (!hit) return false;
     try {
-      this._onSecurityEvent({ type: 'secret_leak', method: req?.method, url: req ? String(req.url).slice(0, 200) : '', ip: req ? this.#clientIp(req) : undefined, secret: name });
+      this._onSecurityEvent({ type: 'secret_leak', method: req?.method, url: req ? scanner.redact(String(req.url)).slice(0, 200) : '', ip: req ? this.#clientIp(req) : undefined, secret: hit.name });
     } catch {
       /* a logging failure must not break the request */
     }
-    if (this._leaks.mode === 'report') {
-      this.logger.warn?.(`[lootless] secrets (report mode): a response contained ${name}; it would not be sent in production`);
-      return false;
-    }
+    if (!block || !hit.blockable) return false;
+    for (const name of badHeaders) res.removeHeader(name);
+    res?.removeHeader('Set-Cookie');
     return true;
+  }
+
+  /** Secrets and host checks start with listen(), or with the first request when the app runs in a server of its own. */
+  _activate() {
+    if (this._activated) return;
+    this._activated = true;
+    if (this._secretsPlan) {
+      const scanner = secretScanner({ secrets: [...this._ownSecrets, ...this._secretsPlan.values.map((value, i) => ({ name: `secrets.values[${i}]`, value }))], fromEnv: this._secretsPlan.env });
+      this._leaks = { scanner, block: this._secretsPlan.block };
+      this.logger = redactingLogger(this.logger, scanner);
+    }
+    // what the machine lets a bug in Node itself do (src/hostcheck.js): reported, once per process
+    if (this._hostChecks && !hostChecksReported) {
+      hostChecksReported = true;
+      for (const f of hostChecks()) this.logger[f.level === 'warn' ? 'warn' : 'info']?.(`[lootless] host: ${f.message}`);
+    }
   }
 
   _egressRefused({ host, address, port, reason }, req) {
@@ -653,7 +691,10 @@ export class App {
     if (status >= 500) res.removeHeader('Set-Cookie');
     if (status === 413) res.setHeader('Connection', 'close');
     let payload = safeJsonStringify(body);
-    if (this._leaked(payload, req)) payload = safeJsonStringify({ error: 'Internal Server Error', requestId });
+    if (this._leaked(payload, req, res)) {
+      payload = safeJsonStringify({ error: 'Internal Server Error', requestId });
+      status = 500;
+    }
     res.statusCode = status;
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
     res.setHeader('Content-Length', Buffer.byteLength(payload));
@@ -720,16 +761,7 @@ export class App {
       });
     }
     // Lock the process down now that the app has loaded (src/lockdown.js)
-    if (this._secretsPlan && !this._leaks) {
-      const scanner = secretScanner({ secrets: [...this._ownSecrets, ...this._secretsPlan.values.map((value, i) => ({ name: `secrets.values[${i}]`, value }))], fromEnv: this._secretsPlan.env });
-      this._leaks = { scanner, mode: this._secretsPlan.mode };
-      this.logger = redactingLogger(this.logger, scanner);
-    }
-    // what the machine lets a bug in Node itself do (src/hostcheck.js): reported, once per process
-    if (this._hostChecks && !hostChecksReported) {
-      hostChecksReported = true;
-      for (const f of hostChecks()) this.logger[f.level === 'warn' ? 'warn' : 'info']?.(`[lootless] host: ${f.message}`);
-    }
+    this._activate();
     if (this._lockdown) lockdown({ ...this._lockdown, log: (line) => this.logger.warn?.(line) });
     else if (!LOCAL_ENVS.has(this.env)) this.logger.warn?.('[lootless] lockdown is off in production (lockdown: false): eval, prototype pollution, and late module loads are not refused');
     if (this.dev) {
@@ -755,9 +787,9 @@ const requestScope = new AsyncLocalStorage();
 let hostChecksReported = false;
 
 /**
- * What listen() checks responses and logs for (src/secrets.js). Default: enforced in production (a response containing a
- * secret is replaced with a 500), reported in development, off in test. values: more secrets (strings or Buffers);
- * env: false to skip environment variables named like secrets.
+ * What the app checks responses and logs for (src/secrets.js). Default: reported (secret_leak) and redacted from logs,
+ * outside test. block: true also replaces responses that carry an unguessable secret (the app's key, values) with a
+ * 500. values: more secrets (strings or Buffers); env: false to skip environment variables.
  */
 function secretsPlan(option, env) {
   if (option === false) return null;
@@ -766,8 +798,9 @@ function secretsPlan(option, env) {
   checkKeys('secrets', extra, SECRETS_KEYS);
   if (extra.values !== undefined && (!Array.isArray(extra.values) || extra.values.some((v) => typeof v !== 'string' && !Buffer.isBuffer(v)))) throw new TypeError('[lootless] secrets.values must be an array of strings or Buffers');
   if (extra.env !== undefined && typeof extra.env !== 'boolean') throw new TypeError('[lootless] secrets.env must be a boolean');
+  if (extra.block !== undefined && typeof extra.block !== 'boolean') throw new TypeError('[lootless] secrets.block must be a boolean');
   if (env === 'test' && option !== true) return null;
-  return { mode: env === 'development' && option !== true ? 'report' : 'enforce', values: extra.values ?? [], env: extra.env !== false };
+  return { block: extra.block === true, values: extra.values ?? [], env: extra.env !== false };
 }
 
 /**

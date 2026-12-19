@@ -3,20 +3,29 @@
 // A bug that leaks memory or configuration (an error page with the environment, a debug endpoint left on, an
 // injection that dumps process.env, a template that renders a config object) usually ends in a response or a log
 // line. The app knows its secrets: its own key, the values of environment variables named like secrets, and any it is
-// given. A response body that contains one, raw or base64 or hex or URL-encoded, is not sent; log lines have them
-// replaced with [redacted].
+// given. A response that contains one, raw or encoded, is reported (secret_leak); log lines have them replaced with
+// [redacted].
 //
-// This catches the plain leak, not an attacker who already runs code and encodes or splits the value; it is a tripwire,
-// not a boundary.
+// A tripwire, not a boundary: code an attacker already runs can encode or split a value. Blocking is opt-in and only
+// for secrets nobody can guess (the app's key and values given explicitly): blocking on a guessable value turns a page
+// that echoes input into an oracle (send candidates, watch for the 500), and blocking on names that look secret breaks
+// pages that legitimately show public keys.
 import { Buffer } from 'node:buffer';
+import { safeJsonStringify, escapeHtml } from './html.js';
 
-// Names of environment variables that usually hold secrets
-// (not PWD, AUTH, or SESSION alone: PWD is the working directory, SSH_AUTH_SOCK a socket path)
-const SECRET_NAME = /(^|_)(PASSWORD|PASSWD|PASS|SECRET|SECRETS|TOKEN|API_?KEY|KEY|PRIVATE_?KEY|ACCESS_?KEY|SIGNING_?KEY|CREDENTIALS?|DSN|DATABASE_URL|CONNECTION_STRING)($|_)/i;
+// Names of environment variables that usually hold secrets (PGPASSWORD and MYSQL_PWD included; not PWD alone, which
+// is the working directory, nor AUTH or SESSION alone, which name sockets and ids)
+const SECRET_NAME = /(PASSWORD|PASSWD|PASSPHRASE|SECRET|TOKEN|PRIVATE_?KEY|API_?KEY|ACCESS_?KEY|SIGNING_?KEY|CREDENTIAL|WEBHOOK|SALT|DSN)|_(KEY|PWD|PASS)$/i;
+// ...unless the name says the value is meant to be public
+const PUBLIC_NAME = /(PUBLIC|PUBLISHABLE|SITE_?KEY|_ISSUER$)/i;
 const MIN_ENV_LENGTH = 16; // shorter values are too likely to appear in ordinary output
+const MIN_URL_PASSWORD = 12;
 const MIN_VALUE_LENGTH = 8;
 
-/** The forms a secret may take in a response: raw, base64 (at every byte alignment), base64url, hex, URL- and JSON-escaped. */
+/**
+ * The forms a secret may take in a response: raw, as escaped by ctx.json (safeJsonStringify) and html (escapeHtml),
+ * URL- and JSON-escaped, hex, and base64 / base64url at every byte alignment.
+ */
 function forms(bytes) {
   const out = new Set();
   const text = bytes.toString('utf8');
@@ -24,6 +33,8 @@ function forms(bytes) {
     out.add(text);
     out.add(encodeURIComponent(text));
     out.add(JSON.stringify(text).slice(1, -1));
+    out.add(safeJsonStringify(text).slice(1, -1));
+    out.add(escapeHtml(text));
   }
   out.add(bytes.toString('hex'));
   out.add(bytes.toString('hex').toUpperCase());
@@ -39,8 +50,9 @@ function forms(bytes) {
   return [...out].filter((f) => f.length >= MIN_VALUE_LENGTH);
 }
 
-/** The password in a URL-shaped value (postgres://user:pass@host/db): leaked alone as often as the whole string. */
+/** The password in a URL-shaped value (postgres://user:pass@host/db, redis://:pass@host). */
 function urlPassword(value) {
+  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(value)) return null;
   try {
     const u = new URL(value);
     return u.password ? decodeURIComponent(u.password) : null;
@@ -50,25 +62,25 @@ function urlPassword(value) {
 }
 
 /**
- * secrets: [{ name, value }] with string or Buffer values. fromEnv: also take environment variables named like
- * secrets (values of at least 16 characters, and the password inside URL-shaped ones).
- * Returns { names, find(text) → name | null, redact(text) → text }.
+ * secrets: [{ name, value, blockable }] with string or Buffer values. fromEnv: also take environment variables named
+ * like secrets (values of at least 16 characters; never blockable), and the password inside any URL-shaped value.
+ * Returns { names, find(text) → { name, blockable } | null, redact(text) → text }.
  */
 export function secretScanner({ secrets = [], fromEnv = true, env = process.env } = {}) {
   const entries = [];
-  const add = (name, value, minLength) => {
+  const add = (name, value, minLength, blockable) => {
     if (value === undefined || value === null) return;
     const bytes = Buffer.isBuffer(value) ? value : Buffer.from(String(value), 'utf8');
     if (bytes.length < minLength) return;
-    for (const form of forms(bytes)) entries.push({ name, form });
+    for (const form of forms(bytes)) entries.push({ name, form, blockable });
   };
-  for (const { name, value } of secrets) add(name, value, MIN_VALUE_LENGTH);
+  for (const { name, value, blockable = true } of secrets) add(name, value, MIN_VALUE_LENGTH, blockable);
   if (fromEnv) {
     for (const [name, value] of Object.entries(env)) {
-      if (typeof value !== 'string' || !SECRET_NAME.test(name)) continue;
-      add(`env ${name}`, value, MIN_ENV_LENGTH);
+      if (typeof value !== 'string') continue;
+      if (SECRET_NAME.test(name) && !PUBLIC_NAME.test(name)) add(`env ${name}`, value, MIN_ENV_LENGTH, false);
       const password = urlPassword(value);
-      if (password) add(`env ${name} (password)`, password, MIN_VALUE_LENGTH);
+      if (password) add(`env ${name} (password)`, password, MIN_URL_PASSWORD, false);
     }
   }
   // longest first: a form that contains a shorter one is reported and redacted as itself
@@ -78,8 +90,13 @@ export function secretScanner({ secrets = [], fromEnv = true, env = process.env 
     names,
     find(text) {
       if (typeof text !== 'string' || text.length < MIN_VALUE_LENGTH) return null;
-      for (const e of entries) if (text.includes(e.form)) return e.name;
-      return null;
+      let hit = null;
+      for (const e of entries) {
+        if (!text.includes(e.form)) continue;
+        if (e.blockable) return { name: e.name, blockable: true };
+        hit ??= { name: e.name, blockable: false };
+      }
+      return hit;
     },
     redact(text) {
       if (typeof text !== 'string') return text;
@@ -90,22 +107,42 @@ export function secretScanner({ secrets = [], fromEnv = true, env = process.env 
   };
 }
 
-/** A logger whose string arguments, and Error messages and stacks, have secrets replaced. */
-export function redactingLogger(logger, scanner) {
-  const clean = (a) => {
-    if (typeof a === 'string') return scanner.redact(a);
-    if (a instanceof Error) {
-      const copy = new Error(scanner.redact(a.message));
-      copy.name = a.name;
-      copy.stack = scanner.redact(String(a.stack ?? ''));
-      if (a.code !== undefined) copy.code = a.code;
-      return copy;
+/** A copy of an error with its message, stack, and string properties redacted; class, cause, and errors kept. */
+function redactError(err, scanner, depth = 0) {
+  if (depth > 5) return err;
+  const copy = Object.create(Object.getPrototypeOf(err));
+  for (const key of Reflect.ownKeys(err)) {
+    let d = Object.getOwnPropertyDescriptor(err, key);
+    // stack is an accessor on V8 errors, and reads nothing on a copy: copied as its value
+    if (!('value' in d)) d = { value: err[key], writable: true, configurable: true, enumerable: d.enumerable };
+    {
+      let v = d.value;
+      if (typeof v === 'string') v = scanner.redact(v);
+      else if (v instanceof Error) v = redactError(v, scanner, depth + 1);
+      else if (key === 'errors' && Array.isArray(v)) v = v.map((e) => (e instanceof Error ? redactError(e, scanner, depth + 1) : e));
+      d.value = v;
     }
-    return a;
-  };
-  const wrapped = Object.create(logger);
-  for (const level of ['error', 'warn', 'info', 'log', 'debug']) {
-    if (typeof logger[level] === 'function') wrapped[level] = (...args) => logger[level](...args.map(clean));
+    Object.defineProperty(copy, key, d);
   }
-  return wrapped;
+  return copy;
+}
+
+/**
+ * A logger whose string arguments, and errors (message, stack, string properties, causes), have secrets replaced.
+ * Other objects are passed through unchanged. child() loggers are wrapped too.
+ */
+export function redactingLogger(logger, scanner) {
+  const clean = (a) => (typeof a === 'string' ? scanner.redact(a) : a instanceof Error ? redactError(a, scanner) : a);
+  return new Proxy(logger, {
+    get(target, prop, receiver) {
+      const v = Reflect.get(target, prop, target);
+      if (typeof v !== 'function') return v;
+      if (prop === 'child') return (...args) => redactingLogger(v.apply(target, args), scanner);
+      if (['error', 'warn', 'info', 'log', 'debug', 'trace', 'fatal'].includes(prop)) return (...args) => v.apply(target, args.map(clean));
+      return v.bind(target);
+    },
+    set(target, prop, value) {
+      return Reflect.set(target, prop, value); // logger.level = ... reaches the real logger
+    },
+  });
 }
