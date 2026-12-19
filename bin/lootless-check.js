@@ -35,7 +35,7 @@ function ignoresFor(file) {
   if (!policies.has(policyFile)) {
     try {
       const p = loadPolicy(policyFile);
-      policies.set(policyFile, { dir: p.dir, rules: p.ignore.map((i) => ({ rule: i.rule, match: globMatcher(i.path) })) });
+      policies.set(policyFile, { dir: p.dir, rules: p.ignore.map((i) => ({ rule: i.rule, covers: globMatcher(i.path) })) });
     } catch (e) {
       errors.push(e.message);
       policies.set(policyFile, null);
@@ -49,7 +49,7 @@ function scanFile(file) {
     const ignores = ignoresFor(file);
     const rel = ignores ? path.relative(ignores.dir, realpathSync(file)).split(path.sep).join('/') : null;
     for (const f of checkSource(readFileSync(file, 'utf8'))) {
-      if (ignores?.rules.some((i) => i.rule === f.rule && i.match(rel))) {
+      if (ignores?.rules.some((i) => i.rule === f.rule && i.covers(rel))) {
         ignoredByPolicy++;
         continue;
       }

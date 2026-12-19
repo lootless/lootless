@@ -68,7 +68,7 @@ function compilePath(pattern) {
   const names = parts.filter((p) => p.startsWith(':')).map((p) => p.slice(1));
   return {
     names,
-    match(segments) {
+    paramsOf(segments) {
       const params = {};
       for (let i = 0; i < parts.length; i++) {
         const p = parts[i];
@@ -533,7 +533,7 @@ export class App {
     const lookup = method === 'HEAD' ? 'GET' : method;
     const allowed = new Set();
     for (const route of this.#routes) {
-      const params = route.matcher.match(segments);
+      const params = route.matcher.paramsOf(segments);
       if (!params) continue;
       if (route.method === lookup) return { route, params };
       allowed.add(route.method);
