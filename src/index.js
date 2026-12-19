@@ -4,3 +4,4 @@ export { s, validate, ValidationError } from './validate.js';
 export { sql } from './sql.js';
 export { HttpError } from './errors.js';
 export { lockdown, status as lockdownStatus } from './lockdown.js';
+export { guardEgress, egressStatus } from './egress.js';

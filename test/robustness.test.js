@@ -102,23 +102,33 @@ describe('resources are released when the client goes away', () => {
 
 describe('hot paths stay fast when full', () => {
   test('rate limiter: a full key map costs O(1) per new client (it scanned the whole map)', () => {
+    const time = (rl, prefix) => {
+      const t0 = performance.now();
+      for (let i = 0; i < 20_000; i++) rl.hit(`${prefix}.${i >> 8}.${i & 255}`);
+      return (performance.now() - t0) / 20_000;
+    };
+    // 20,000 new clients into an empty limiter, then 20,000 more into a full one: a ratio, so machine load cancels out
     const rl = new RateLimiter({ windowMs: 60_000, max: 10, maxKeys: 20_000 });
-    for (let i = 0; i < 20_000; i++) rl.hit(`10.0.${i >> 8}.${i & 255}`);
-    const t0 = performance.now();
-    for (let i = 0; i < 20_000; i++) rl.hit(`10.1.${i >> 8}.${i & 255}`);
-    const per = ((performance.now() - t0) * 1000) / 20_000;
-    assert.ok(per < 20, `${per.toFixed(1)}µs per new client`);
+    const empty = time(rl, '10.0');
+    const full = time(rl, '10.1');
+    // evicting the oldest entry costs a little (V8 skips holes left by deletions); scanning the map cost ~300x
+    assert.ok(full < empty * 30, `${(full * 1000).toFixed(1)}µs vs ${(empty * 1000).toFixed(1)}µs per new client`);
   });
 
   test('capability verifier: past 10,000 live tokens, verification stays cheap', () => {
     const issuer = new CapabilityIssuer({ ttlMs: 60_000 });
     const verifier = new CapabilityVerifier(() => issuer.verificationKeys());
     const tokens = Array.from({ length: 15_000 }, (_, i) => issuer.issue({ sub: `u${i}`, sid: 's', ops: ['a'], aud: 'data-broker' }));
+    const time = (v, list) => {
+      const t0 = performance.now();
+      for (const tok of list) v.verify(tok, { aud: 'data-broker', op: 'a' });
+      return (performance.now() - t0) / list.length;
+    };
+    // the same 3,000 verifications with an empty map and with 12,000 live entries: a ratio, so machine load cancels out
+    const baseline = time(new CapabilityVerifier(() => issuer.verificationKeys()), tokens.slice(12_000));
     for (const tok of tokens.slice(0, 12_000)) verifier.verify(tok, { aud: 'data-broker', op: 'a' });
-    const t0 = performance.now();
-    for (const tok of tokens.slice(12_000)) verifier.verify(tok, { aud: 'data-broker', op: 'a' });
-    const per = ((performance.now() - t0) * 1000) / 3_000;
-    assert.ok(per < 50, `${per.toFixed(1)}µs per verification`);
+    const full = time(verifier, tokens.slice(12_000));
+    assert.ok(full < baseline * 4, `${(full * 1000).toFixed(1)}µs vs ${(baseline * 1000).toFixed(1)}µs per verification`);
   });
 });
 

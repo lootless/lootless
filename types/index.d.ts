@@ -396,6 +396,8 @@ export type SecurityEvent = {
   | { type: 'invalid_host'; host: string }
   | { type: 'csrf_rejected'; reason: 'cross_site' | 'origin_mismatch' | 'token' }
   | { type: 'forbidden'; route: string }
+  /** An outbound connection refused by egress; method, url, and ip are those of the request that made it, if any. */
+  | { type: 'egress_refused'; host: string; address: string; port: number; reason: string }
   | { type: 'rate_limited' }
   | { type: 'open_redirect_blocked' }
 );
@@ -445,7 +447,25 @@ export interface AppOptions<U = unknown> {
    * exceptions to the environment's mode.
    */
   lockdown?: boolean | LockdownExceptions;
+  /**
+   * Where `listen()` lets this process connect. Default: cloud metadata and link-local addresses refused in production,
+   * reported in development, off in test. `{ allow }` refuses everything not listed. `false` turns it off.
+   */
+  egress?: boolean | EgressOptions;
 }
+
+export interface EgressOptions {
+  /**
+   * Destinations to allow; everything else is refused: host names ("api.example.com"), subdomains ("*.example.com"),
+   * IPs and CIDR ranges ("10.0.0.0/8"), each with an optional port ("db.internal:5432", "[::1]:6379").
+   */
+  allow?: readonly string[];
+}
+
+/** Check every outbound TCP connection of this process (`app.listen()` does it). Idempotent; other options than the first call throw. */
+export declare function guardEgress(options?: EgressOptions & { mode?: 'enforce' | 'report'; log?: (line: string) => void; onRefused?: (info: { host: string; address: string; port: number; reason: string }) => void }): void;
+/** null until `guardEgress()` has run. */
+export declare function egressStatus(): { allow: string[] | null; mode: 'enforce' | 'report' } | null;
 
 export interface UploadOptions {
   /** Allowed types, detected from file content. Required, non-empty. */

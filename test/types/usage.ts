@@ -491,3 +491,12 @@ createApp({ lockdown: false });
 // @ts-expect-error unknown exception
 createApp({ lockdown: { allowEverything: true } });
 void locked; void maybe;
+
+// egress
+import { guardEgress, egressStatus } from 'lootless';
+createApp({ egress: { allow: ['api.example.com', '10.0.0.0/8', 'db.internal:5432'] } });
+createApp({ egress: false });
+// @ts-expect-error unknown option
+createApp({ egress: { deny: [] } });
+const eg = egressStatus();
+void eg; void guardEgress;

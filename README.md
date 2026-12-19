@@ -51,6 +51,7 @@ await app.listen(3000);   // binds to 127.0.0.1 by default
 | **XSS** | Auto-escaping `html` templates with a tokenizer-based context check: interpolation is allowed only in text and quoted attribute values. `ctx.html()` rejects strings, and returning a raw string from a handler is an error. `javascript:`/`data:` URLs are neutralized. Interpolating into `<script>`/`<style>` bodies, `on*`/`style`/`srcdoc` attributes, tag or attribute names, or unquoted attributes throws. Per-request nonce CSP (`strict-dynamic`) |
 | **CSRF** | On by default for state-changing methods. Fetch Metadata (`Sec-Fetch-Site`) check, `Origin` check, HMAC-signed double-submit token (`__Host-` cookie, SameSite=Strict) |
 | **SQL injection** | `sql` tagged template. Values are always bound parameters, only scalars can be bound (no object/array expansion), and calling `sql(string)` is not possible. Identifiers only through `sql.ident()` with an allow-list |
+| **SSRF** | Outbound connections are checked where the socket connects, after DNS: cloud metadata and link-local addresses are refused in any spelling, and an allow list refuses everything else ([Egress](#egress-where-the-app-may-connect)) |
 | **Mass assignment** | Fields not in the schema → 400 |
 | **Prototype pollution** | `__proto__`/`constructor`/`prototype` keys are dropped while parsing JSON |
 | **HTTP parameter pollution** | Duplicate query keys → 400 (unless the schema is an array) |
@@ -134,6 +135,20 @@ What lockdown stops is a single gadget: one `eval` of input, one polluting merge
 - Memory corruption (in V8, Node, or a native addon) is out of reach of anything inside the process, and the permission model does not cover the network.
 
 Isolation and Vault limit what such a bug can take.
+
+## Egress: where the app may connect
+
+Server-side request forgery turns the app into a client the attacker steers: a URL from input (a webhook, an avatar or link preview, a PDF renderer) is pointed at the cloud metadata service, which hands out the machine's credentials, or at internal services. `app.listen()` checks every outbound TCP connection of the process, whatever the client (`fetch`, `http.request`, axios, a database driver), where the socket connects:
+
+- Cloud metadata and link-local addresses are refused by default in production: `169.254.0.0/16`, `fe80::/10`, `100.100.100.200`, `fd00:ec2::254`, in any spelling (`2852039166`, `[::ffff:a9fe:a9fe]`, NAT64).
+- Names are checked after DNS resolution, on the address the socket actually connects to, so a name that resolves to a forbidden address is refused, including through DNS rebinding.
+- With an allow list, everything not listed is refused:
+
+```js
+createApp({ egress: { allow: ['api.stripe.com', '*.amazonaws.com:443', 'db.internal:5432', '10.0.0.0/8'] } });
+```
+
+A refused connection fails with `ERR_LOOTLESS_EGRESS`, and `onSecurityEvent` receives `egress_refused` with the request that made it. Reported instead of refused in development, off in test, `egress: false` to turn it off; `guardEgress()` does the same in a process without an app. Unix sockets and named pipes are not network egress and are not checked. UDP is not covered (Node's TCP clients are). [`test/egress.test.js`](test/egress.test.js) covers the encodings, rebinding, and allow lists.
 
 ## Isolation (experimental): limit what a breach can reach
 
@@ -403,7 +418,7 @@ Limits: Shield is a filter, not isolation. A vulnerability whose request looks n
 ## Running
 
 ```bash
-npm test          # 346 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
+npm test          # 355 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
 npm run test:os   # Docker: attack suite against a network-less sandbox host (network and memory isolation)
 npm run bench     # isolation performance
 npm run bench:per-request   # per-request isolation: wasm vs cell vs process

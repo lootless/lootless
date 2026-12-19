@@ -12,14 +12,17 @@ import { compileCors, applyCors, isAllowedOrigin } from './cors.js';
 import { RateLimiter, positiveInt, checkKeys } from './ratelimit.js';
 import { serveStatic } from './static.js';
 import { lockdown } from './lockdown.js';
+import { guardEgress } from './egress.js';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { deriveKey, hmac, randomToken, resolveSecret, safeEqual } from './crypto.js';
 
 const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 const SUPPORTED_METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']);
 const APP_OPTIONS = new Set([
   'env', 'secret', 'allowedHosts', 'authenticate', 'limits', 'rateLimit',
-  'csp', 'cspMode', 'cookieDomain', 'cors', 'trustProxy', 'redirectHosts', 'logger', 'onSecurityEvent', 'lockdown',
+  'csp', 'cspMode', 'cookieDomain', 'cors', 'trustProxy', 'redirectHosts', 'logger', 'onSecurityEvent', 'lockdown', 'egress',
 ]);
+const EGRESS_KEYS = new Set(['allow']);
 const LOCKDOWN_KEYS = new Set(['allowCodeGeneration', 'allowModules']);
 const LIMIT_KEYS = new Set(['body', 'params']);
 const ROUTE_OPTIONS = new Set(['public', 'allow', 'body', 'query', 'params', 'csrf', 'rateLimit', 'bodyLimit', 'isolate', 'upload']);
@@ -237,9 +240,12 @@ export class App {
     }
     this._trustProxy = options.trustProxy === true;
     this._lockdown = lockdownPlan(options.lockdown, this.env);
+    this._egress = egressPlan(options.egress, this.env);
     this._redirectHosts = new Set((options.redirectHosts ?? []).map((h) => h.toLowerCase()));
     this._onSecurityEvent = options.onSecurityEvent ?? ((e) => this.logger.warn?.(`[lootless:security] ${JSON.stringify(e)}`));
-    this.handle = this.handle.bind(this);
+    const handle = this.handle.bind(this);
+    // the request in progress, so an outbound connection refused by egress is reported with the request that caused it
+    this.handle = (req, res) => requestScope.run(req, handle, req, res);
   }
 
   // ── Route registration ──
@@ -648,6 +654,20 @@ export class App {
 
   /** Binds to 127.0.0.1 by default. Exposing externally requires an explicit host. */
   listen(port = 3000, host = '127.0.0.1') {
+    if (this._egress) {
+      guardEgress({
+        ...this._egress,
+        log: (line) => this.logger.warn?.(line),
+        onRefused: ({ host: target, address, port: targetPort, reason }) => {
+          const req = requestScope.getStore();
+          try {
+            this._onSecurityEvent({ type: 'egress_refused', method: req?.method, url: req ? String(req.url).slice(0, 200) : '', ip: req ? this.#clientIp(req) : undefined, host: String(target).slice(0, 255), address, port: targetPort, reason });
+          } catch {
+            /* a logging failure must not break the request */
+          }
+        },
+      });
+    }
     // Lock the process down now that the app has loaded (src/lockdown.js)
     if (this._lockdown) lockdown({ ...this._lockdown, log: (line) => this.logger.warn?.(line) });
     else if (!LOCAL_ENVS.has(this.env)) this.logger.warn?.('[lootless] lockdown is off in production (lockdown: false): eval, prototype pollution, and late module loads are not refused');
@@ -670,6 +690,20 @@ export class App {
 export const createApp = (options) => new App(options);
 
 const LOCAL_ENVS = new Set(['development', 'test']);
+const requestScope = new AsyncLocalStorage();
+
+/**
+ * Where listen() lets this process connect (src/egress.js). Default: metadata and link-local addresses refused in
+ * production, reported in development, nothing in test. { allow } refuses everything else too. false turns it off.
+ */
+function egressPlan(option, env) {
+  if (option === false) return null;
+  if (option !== undefined && option !== true && (option === null || typeof option !== 'object' || Array.isArray(option))) throw new TypeError('[lootless] egress must be true, false, or { allow }');
+  const extra = typeof option === 'object' ? option : {};
+  checkKeys('egress', extra, EGRESS_KEYS);
+  if (env === 'test' && option !== true) return null;
+  return { mode: env === 'development' && option !== true ? 'report' : 'enforce', allow: extra.allow };
+}
 
 /**
  * What listen() locks down. Default: enforce in production, report in development (what production would refuse is
