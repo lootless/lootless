@@ -124,6 +124,7 @@ The project is the outermost folder above the app with a `package.json` and `nod
     "write":        [{ "path": "./data", "reason": "uploads and the SQLite file" }],
     "read":         [{ "path": "/etc/app/ca.pem", "reason": "the database's CA certificate" }],
     "addons":       [{ "package": "bcrypt", "reason": "password hashing" }],
+    "codeGeneration": [{ "package": "ejs", "reason": "templates compiled at run time" }],
     "childProcess": { "reason": "image conversion with an external tool" },
     "worker":       { "reason": "CPU-heavy reports off the event loop" },
     "proto":        { "reason": "an old library reads __proto__" }
@@ -135,6 +136,8 @@ The project is the outermost folder above the app with a `package.json` and `nod
 ```
 
 Unknown keys, a missing reason, and paths that do not exist stop the app before it starts, naming the field. A write path may not hold code (the project root, `package.json`, `node_modules`, or a folder above them). Native addons load only from the packages under `allow.addons`, not from any package that ships one.
+
+**Code generation for named packages only.** V8 keeps refusing `eval` and `Function` for the whole process; each package under `allow.codeGeneration` gets, as its modules load, the `Function` of a separate realm where strings may become code. Code made there sees that realm's globals, not Node's (no `process`, `require`, or `Buffer`), and objects passed in from the app lead back to the main `Function`, which V8 refuses: a template injection in an allowed engine (`<%= this.constructor.constructor('return process')() %>`) does not become code in the process ([`test/compat/ssti.mjs`](test/compat/ssti.mjs)). It is not a sandbox: generated code can call what it is given. Name the packages that call `Function`, which may be a dependency (fastify's router, `find-my-way`; pug's `promise`); the error's stack shows which. With such a policy every library in the table above works except lodash's `_.template`, which takes `Function` from `globalThis`; `allow.codeGenerationEverywhere` is the whole-process exception, for that. Objects made by generated code belong to the realm (a better-sqlite3 row is a plain object, but `row instanceof Object` is false).
 
 **`app.listen()`** locks the process down too, with what no ordinary library does at run time and V8's flag does not cover: nothing can be added to JavaScript's or Node's built-in prototypes (`Object.prototype`, `Array.prototype`, `Buffer`, `EventEmitter`, streams, `URL`, `Headers`, `Intl`, ...), so a polluting merge fails instead of planting a gadget; code is not loaded from `data:` or `http:` URLs, from a file URL with a query or hash (which re-runs a module), or from a directory `lootless-start` lets the app write; and `Module.prototype._compile` does not compile strings. `vm` is not refused, since some libraries use it at run time (`lootless-check` finds it in your code), but where eval and `Function` are refused (under `lootless-start`, or strict), a context made with `vm` refuses them too: Node otherwise allows them in every new context, whatever V8's flag says. Overriding an inherited method on your own objects still works; replacing an existing member such as `toString` through pollution is not refused, and only breaks things. `lockdown: false` turns it off.
 
@@ -486,7 +489,7 @@ Limits: Shield is a filter, not isolation. A vulnerability whose request looks n
 ## Running
 
 ```bash
-npm test          # 443 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
+npm test          # 447 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
 npm run test:os   # Docker: attack suite against a network-less sandbox host (network and memory isolation)
 npm run bench     # isolation performance
 npm run bench:per-request   # per-request isolation: wasm vs cell vs process

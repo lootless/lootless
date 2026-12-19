@@ -80,6 +80,7 @@ if (policyFile) {
   if (policy.childProcess) on.add('--allow-child-process');
   if (policy.worker) on.add('--allow-worker');
   if (policy.proto) on.add('--allow-proto');
+  if (policy.codeGenerationEverywhere) on.add('--allow-code-generation');
 }
 
 const root = rootOption ?? projectRoot(main);
@@ -102,12 +103,18 @@ if (on.has('--allow-worker')) flags.push('--allow-worker');
 if (on.has('--allow-addons')) flags.push('--allow-addons');
 if (!on.has('--allow-code-generation')) flags.push('--disallow-code-generation-from-strings');
 if (!on.has('--allow-proto')) flags.push('--disable-proto=throw');
+// packages named in allow.codeGeneration get a realm where strings may become code; the rest of the process keeps V8's
+// refusal (src/codegen-hooks.js)
+const codegenPackages = policy && !policy.codeGenerationEverywhere ? policy.codeGeneration.length : 0;
+if (codegenPackages) flags.push(`--import=${new URL('../src/codegen-hooks.js', import.meta.url).href}`);
 
 // NODE_OPTIONS reaches the child too: permission options there would widen what the flags above grant
 const env = { ...process.env, LOOTLESS_WRITABLE: writes.join(path.delimiter) };
 // lockdown() reads the policy too (native addons only from the packages it names)
 if (policy) env.LOOTLESS_POLICY = policy.file;
 else delete env.LOOTLESS_POLICY;
+if (codegenPackages) env.LOOTLESS_CODEGEN_PRELOAD = '1';
+else delete env.LOOTLESS_CODEGEN_PRELOAD;
 if (env.NODE_OPTIONS) {
   const kept = env.NODE_OPTIONS.split(/\s+/).filter((o) => o && !/^--(permission|experimental-permission|allow-)/.test(o));
   if (kept.length !== env.NODE_OPTIONS.split(/\s+/).filter(Boolean).length) process.stderr.write('[lootless-start] ignoring permission options in NODE_OPTIONS\n');
