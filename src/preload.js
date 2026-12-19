@@ -28,7 +28,7 @@ import module from 'node:module';
 import vm from 'node:vm';
 import { randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { loadPolicy, packageOf } from './policy.js';
+import { loadPolicy, packageOf, canonical } from './policy.js';
 import { limitAddons } from './lockdown.js';
 
 const SELF = import.meta.url;
@@ -57,7 +57,14 @@ function callerFile(fn) {
 /** A Function of the code-generation realm, for the module whose rewritten source holds this token; once. */
 export function take(token) {
   const file = typeof token === 'string' ? tokens.get(token) : undefined;
-  if (!file || callerFile(take) !== file) throw new EvalError('[lootless] code generation: not a module of a package in allow.codeGeneration');
+  const caller = (() => {
+    try {
+      return canonical(callerFile(take));
+    } catch {
+      return null;
+    }
+  })();
+  if (!file || caller !== file) throw new EvalError('[lootless] code generation: not a module of a package in allow.codeGeneration');
   tokens.delete(token);
   return realmFunction;
 }
@@ -179,7 +186,13 @@ function installRealm(packages, root) {
     load(url, context, next) {
       const r = next(url, context);
       if (r.source == null || !url.startsWith('file:')) return r;
-      const file = fileURLToPath(url);
+      let file = fileURLToPath(url);
+      if (!file.includes('node_modules')) return r;
+      try {
+        file = canonical(file); // the form packageOf compares with the policy's (Windows short names)
+      } catch {
+        return r;
+      }
       const pkg = packageOf(file, root);
       if (!pkg || !packages.has(pkg)) return r;
       const src = typeof r.source === 'string' ? r.source : Buffer.from(r.source).toString('utf8');

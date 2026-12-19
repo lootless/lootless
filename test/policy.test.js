@@ -14,7 +14,7 @@ const LOCKDOWN = new URL('../src/lockdown.js', import.meta.url).href;
 
 /** A project folder: package.json, a lockfile (so it is the root), and the given files. */
 function project(files = {}) {
-  const dir = realpathSync(mkdtempSync(path.join(tmpdir(), 'lootless-policy-')));
+  const dir = realpathSync.native(mkdtempSync(path.join(tmpdir(), 'lootless-policy-')));
   writeFileSync(path.join(dir, 'package.json'), '{"type":"module"}');
   writeFileSync(path.join(dir, 'package-lock.json'), '{}');
   for (const [name, content] of Object.entries(files)) {

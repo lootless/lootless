@@ -53,16 +53,17 @@ for (; i < argv.length; i++) {
     const v = argv[++i];
     if (!v) usage();
     if (!existsSync(v)) fail(`${a}: ${v} does not exist`);
-    // canonical names (case, Windows short names): lockdown compares module paths with the writable directories
-    if (a === '--root') rootOption = realpathSync.native(v);
-    else (a === '--allow-write' ? writes : reads).push(realpathSync.native(v));
+    if (a === '--root') rootOption = realpathSync(v);
+    else (a === '--allow-write' ? writes : reads).push(realpathSync(v));
   } else if (FLAGS.has(a)) on.add(a);
   else if (a.startsWith('--')) usage();
   else break;
 }
 const entry = argv[i];
 if (!entry || !existsSync(entry) || !statSync(entry).isFile()) usage();
-const main = realpathSync(entry);
+// canonical (case, Windows short names), as the policy and lockdown compare paths
+const main = realpathSync.native(entry);
+const mainAsGiven = realpathSync(entry);
 
 // With a policy file, it is the only source of exceptions: the options above would widen it out of review
 const policyFile = findPolicy(main);
@@ -88,15 +89,24 @@ const root = rootOption ?? projectRoot(main);
 if (isTop(root)) fail(`refusing ${root} as the project root (it would open everything below it); pass --root`);
 if (path.relative(root, main).startsWith('..')) fail(`${main} is outside the project root ${root}`);
 // lootless itself may be installed outside the project (a linked or global install): it must stay readable
-const lootless = fileURLToPath(new URL('..', import.meta.url));
+const lootless = realpathSync.native(fileURLToPath(new URL('..', import.meta.url)));
 process.stderr.write(`[lootless-start] project root (readable): ${root}${writes.length ? `; writable: ${writes.join(', ')}` : ''}${policy ? `; policy: ${policy.file}` : ''}\n`);
 
+// The permission model compares paths as written: grant each as given and by its canonical name (on Windows a folder
+// can also be named in 8.3 form, C:\\PROGRA~1), so the app may use either
+const forms = (list) => [...new Set(list.flatMap((p) => {
+  try {
+    return [p, realpathSync.native(p)];
+  } catch {
+    return [p];
+  }
+}))];
 const flags = [
   '--permission',
   // a directory the app writes, it reads back too (uploads, SQLite files)
-  ...[root, lootless, ...reads, ...writes].map((p) => `--allow-fs-read=${p}`),
+  ...forms([root, ...(rootOption ? [] : [projectRoot(mainAsGiven)]), lootless, ...reads, ...writes]).map((p) => `--allow-fs-read=${p}`),
   ...(on.has('--allow-addons') && process.platform === 'linux' ? PLATFORM_FILES.map((p) => `--allow-fs-read=${p}`) : []),
-  ...writes.map((p) => `--allow-fs-write=${p}`),
+  ...forms(writes).map((p) => `--allow-fs-write=${p}`),
   '--disable-sigusr1',
 ];
 if (on.has('--allow-child-process')) flags.push('--allow-child-process');
@@ -109,7 +119,7 @@ if (!on.has('--allow-proto')) flags.push('--disable-proto=throw');
 if (policy) flags.push(`--import=${new URL('../src/preload.js', import.meta.url).href}`);
 
 // NODE_OPTIONS reaches the child too: permission options there would widen what the flags above grant
-const env = { ...process.env, LOOTLESS_WRITABLE: writes.join(path.delimiter) };
+const env = { ...process.env, LOOTLESS_WRITABLE: forms(writes).join(path.delimiter) };
 // lockdown() reads the policy too (native addons only from the packages it names)
 if (policy) env.LOOTLESS_POLICY = policy.file;
 else delete env.LOOTLESS_POLICY;
