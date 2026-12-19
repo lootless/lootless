@@ -6,6 +6,7 @@ import { sealCell } from './seal.js';
 const { parentPort, workerData } = process.getBuiltinModule('node:worker_threads');
 sealCell({ wasm: workerData.wasm === true });
 
+// lootless-ignore dynamic-load: the handler module named by the pool configuration, not by input
 const handlers = (await import(workerData.handlerUrl)).default;
 const pendingCalls = new Map();
 let seq = 0;

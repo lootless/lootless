@@ -10,6 +10,7 @@
 const KEEP_ENV = new Set(['SystemRoot', 'SYSTEMROOT', 'windir']);
 for (const k of Object.keys(process.env)) if (!KEEP_ENV.has(k)) delete process.env[k];
 
+// lootless-ignore dynamic-load: the handler module named by the pool configuration, not by input
 const handlers = (await import(process.argv[2])).default;
 const pendingCalls = new Map();
 let seq = 0;
