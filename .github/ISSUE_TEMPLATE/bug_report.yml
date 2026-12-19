@@ -1,0 +1,50 @@
+name: Bug report
+description: Something does not work as documented. For security problems, use the private report instead.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: "**Security vulnerabilities:** do not report them here. Use Security → Advisories → Report a vulnerability."
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction
+      description: The smallest code or steps that show it.
+      render: js
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Lootless version
+      placeholder: "0.8.0"
+    validations:
+      required: true
+  - type: input
+    id: node
+    attributes:
+      label: Node version and OS
+      placeholder: "Node 24.13, Ubuntu 24.04"
+    validations:
+      required: true
+  - type: dropdown
+    id: layer
+    attributes:
+      label: Part
+      options:
+        - Framework (createApp, routes, schemas, sessions)
+        - Lockdown or lootless-start
+        - lootless.policy.json or code generation
+        - Templates (lootless-build or createTemplates)
+        - Isolation (wasm, process, or cell tier)
+        - Shield
+        - Vault or lootless-keyd
+        - lootless-check
+        - Other
