@@ -14,10 +14,11 @@
 //   cookie attributes are added when the app does not set them
 // Shield is a filter in front of the app, not isolation: a bug the filter does not recognize still reaches the app.
 // Pair it with the isolation layer for code you control (see README).
+import { lockdown } from './lockdown.js';
 import http from 'node:http';
 import { RateLimiter, positiveInt, checkKeys } from './ratelimit.js';
 
-const KEYS = new Set(['upstream', 'allowedHosts', 'env', 'trustProxy', 'rateLimit', 'limits', 'csrf', 'allowedOrigins', 'paths', 'pollutionGuard', 'hideErrors', 'headers', 'cookies', 'timeouts', 'onEvent']);
+const KEYS = new Set(['upstream', 'allowedHosts', 'env', 'trustProxy', 'rateLimit', 'limits', 'csrf', 'allowedOrigins', 'paths', 'pollutionGuard', 'hideErrors', 'headers', 'cookies', 'timeouts', 'onEvent', 'lockdown']);
 const LIMIT_KEYS = new Set(['body', 'url', 'jsonDepth', 'queryParams']);
 const PATH_KEYS = new Set(['allowSemicolon']);
 const HEADER_KEYS = new Set(['frameOptions', 'hsts', 'referrerPolicy', 'csp', 'cspReportOnly']);
@@ -114,6 +115,7 @@ function checkJson(buf, maxDepth) {
 }
 
 export class Shield {
+  #lockdown;
   #o;
   #upstream;
   #agent;
@@ -127,6 +129,10 @@ export class Shield {
     checkKeys('shield', options, KEYS);
     const env = options.env ?? process.env.NODE_ENV ?? 'production'; // fail closed when nothing says otherwise
     const dev = env === 'development' || env === 'test';
+    if (options.lockdown !== undefined && typeof options.lockdown !== 'boolean') throw new TypeError('[lootless] shield.lockdown must be a boolean');
+    // Shield runs only its own code: outside development its process is locked down when it listens (src/lockdown.js).
+    // lockdown: false is for embedding Shield in a process that runs other code.
+    this.#lockdown = !dev && options.lockdown !== false;
     if (options.upstream === undefined) throw new Error('[lootless] shield.upstream is required');
     this.#upstream = parseUpstream(options.upstream);
     if (!dev && !options.allowedHosts?.length) throw new Error('[lootless] shield.allowedHosts is required outside development (Host header / DNS rebinding protection)');
@@ -423,6 +429,7 @@ export class Shield {
 
   /** Binds to 127.0.0.1 unless a host is given, like the app: exposing Shield is an explicit choice. */
   listen(port, host = '127.0.0.1') {
+    if (this.#lockdown) lockdown();
     const server = this.createServer();
     return new Promise((resolve, reject) => {
       server.once('error', reject);

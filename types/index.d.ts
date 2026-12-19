@@ -197,6 +197,30 @@ export declare const sql: SqlTag;
 // ───────────────────────── errors ─────────────────────────
 
 /** An HTTP error that is safe to show the client. 5xx messages are hidden unless `expose` is true. */
+export interface LockdownExceptions {
+  /** Keep eval / new Function (libraries that compile templates or validators). */
+  allowCodeGeneration?: boolean;
+  /** Modules that may still be loaded after startup (e.g. 'vm'). */
+  allowModules?: readonly string[];
+}
+
+export interface LockdownOptions extends LockdownExceptions {
+  /** 'enforce' refuses; 'report' logs what production would refuse. Default 'enforce'. */
+  mode?: 'enforce' | 'report';
+  log?: (line: string) => void;
+}
+
+export interface LockdownStatus {
+  mode: 'enforce' | 'report';
+  allowCodeGeneration: boolean;
+  allowModules: string[];
+}
+
+/** Lock this process down for the rest of its life (`app.listen()` does it). Idempotent; other options than the first call throw. */
+export declare function lockdown(options?: LockdownOptions): LockdownStatus;
+/** null until `lockdown()` has run. */
+export declare function lockdownStatus(): LockdownStatus | null;
+
 export declare class HttpError extends Error {
   constructor(status: number, message?: string, options?: { expose?: boolean });
   status: number;
@@ -413,6 +437,12 @@ export interface AppOptions<U = unknown> {
   logger?: Logger;
   /** Default: logged with logger.warn. */
   onSecurityEvent?: (event: SecurityEvent) => void;
+  /**
+   * What `listen()` locks down in this process (eval and Function, prototype pollution, late loads of child_process,
+   * vm, worker_threads, inspector, code from URLs, native bindings). Default: enforced in production, reported in
+   * development, off in test. `false` turns it off; an object keeps it on with exceptions.
+   */
+  lockdown?: boolean | LockdownExceptions;
 }
 
 export interface UploadOptions {

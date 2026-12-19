@@ -18,6 +18,7 @@
 // Generate keys with: node -e "import('lootless/vault').then((m) => console.log(m.generateVaultKey()))"
 import { readFileSync } from 'node:fs';
 import { startKeyServer } from '../src/vault.js';
+import { lockdown } from '../src/lockdown.js';
 
 const file = process.argv[2];
 if (!file || process.argv.length > 3) {
@@ -49,4 +50,6 @@ if (signingPair) {
 }
 
 const server = await startKeyServer({ ...config, keys, indexKey, token, signing });
+// The key server runs only its own code: refuse eval, prototype pollution, and late module loads (src/lockdown.js)
+lockdown();
 for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => server.close().then(() => process.exit(0)));

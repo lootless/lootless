@@ -17,8 +17,9 @@ const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 const SUPPORTED_METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']);
 const APP_OPTIONS = new Set([
   'env', 'secret', 'allowedHosts', 'authenticate', 'limits', 'rateLimit',
-  'csp', 'cspMode', 'cookieDomain', 'cors', 'trustProxy', 'redirectHosts', 'logger', 'onSecurityEvent',
+  'csp', 'cspMode', 'cookieDomain', 'cors', 'trustProxy', 'redirectHosts', 'logger', 'onSecurityEvent', 'lockdown',
 ]);
+const LOCKDOWN_KEYS = new Set(['allowCodeGeneration', 'allowModules']);
 const LIMIT_KEYS = new Set(['body', 'params']);
 const ROUTE_OPTIONS = new Set(['public', 'allow', 'body', 'query', 'params', 'csrf', 'rateLimit', 'bodyLimit', 'isolate', 'upload']);
 const UPLOAD_KEYS = new Set(['types', 'maxFiles', 'maxFileBytes', 'maxFields']);
@@ -234,6 +235,7 @@ export class App {
       this._cookieDomain = d;
     }
     this._trustProxy = options.trustProxy === true;
+    this._lockdown = lockdownPlan(options.lockdown, this.env);
     this._redirectHosts = new Set((options.redirectHosts ?? []).map((h) => h.toLowerCase()));
     this._onSecurityEvent = options.onSecurityEvent ?? ((e) => this.logger.warn?.(`[lootless:security] ${JSON.stringify(e)}`));
     this.handle = this.handle.bind(this);
@@ -640,6 +642,9 @@ export class App {
 
   /** Binds to 127.0.0.1 by default. Exposing externally requires an explicit host. */
   listen(port = 3000, host = '127.0.0.1') {
+    // Lock the process down now that the app has loaded (src/lockdown.js)
+    if (this._lockdown) lockdown({ ...this._lockdown, log: (line) => this.logger.warn?.(line) });
+    else if (!LOCAL_ENVS.has(this.env)) this.logger.warn?.('[lootless] lockdown is off in production (lockdown: false): eval, prototype pollution, and late module loads are not refused');
     if (this.dev) {
       const text = this.formatPermissions();
       if (text) this.logger.info?.(`[lootless] isolated routes and their permissions:\n${text}`);
@@ -657,3 +662,21 @@ export class App {
 }
 
 export const createApp = (options) => new App(options);
+
+const LOCAL_ENVS = new Set(['development', 'test']);
+
+/**
+ * What listen() locks down. Default: enforce in production, report in development (what production would refuse is
+ * logged), nothing in test. lockdown: false turns it off; an object keeps it on with exceptions.
+ */
+function lockdownPlan(option, env) {
+  if (option === false) return null;
+  if (option !== undefined && option !== true && (option === null || typeof option !== 'object' || Array.isArray(option))) throw new TypeError('[lootless] lockdown must be true, false, or { allowCodeGeneration, allowModules }');
+  const extra = typeof option === 'object' ? option : {};
+  checkKeys('lockdown', extra, LOCKDOWN_KEYS);
+  if (extra.allowCodeGeneration !== undefined && typeof extra.allowCodeGeneration !== 'boolean') throw new TypeError('[lootless] lockdown.allowCodeGeneration must be a boolean');
+  if (extra.allowModules !== undefined && (!Array.isArray(extra.allowModules) || extra.allowModules.some((m) => typeof m !== 'string'))) throw new TypeError('[lootless] lockdown.allowModules must be an array of module names');
+  if (env === 'test' && option === undefined) return null;
+  return { mode: env === 'development' && option === undefined ? 'report' : 'enforce', allowCodeGeneration: extra.allowCodeGeneration === true, allowModules: extra.allowModules ?? [] };
+}import { lockdown } from './lockdown.js';
+

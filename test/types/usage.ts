@@ -481,3 +481,13 @@ sink(schemas, templates, app, isolation, vaults, shield);
   // @ts-expect-error  the user has no id
   named.get('/x', { isolate: { pool, handler: 'h', ops: [] } });
 }
+
+// lockdown
+import { lockdown, lockdownStatus, type LockdownStatus } from 'lootless';
+const locked: LockdownStatus = lockdown({ mode: 'report', allowModules: ['vm'] });
+const maybe: LockdownStatus | null = lockdownStatus();
+createApp({ lockdown: { allowCodeGeneration: true } });
+createApp({ lockdown: false });
+// @ts-expect-error unknown exception
+createApp({ lockdown: { allowEverything: true } });
+void locked; void maybe;

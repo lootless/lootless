@@ -79,6 +79,8 @@ export interface ShieldOptions {
   timeouts?: ShieldTimeouts;
   /** Default: JSON lines on stderr. */
   onEvent?: (event: ShieldEvent) => void;
+  /** Lock the process down when Shield listens (default outside development). `false` when Shield shares the process with other code. */
+  lockdown?: boolean;
 }
 
 /** A hardening reverse proxy for apps you cannot rewrite. A filter, not isolation. */

@@ -54,7 +54,8 @@
   },
   "bin": {
     "lootless-shield": "bin/lootless-shield.js",
-    "lootless-keyd": "bin/lootless-keyd.js"
+    "lootless-keyd": "bin/lootless-keyd.js",
+    "lootless-start": "bin/lootless-start.js"
   },
   "files": [
     "bin/",

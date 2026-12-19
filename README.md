@@ -99,6 +99,34 @@ html`${jsonScript('state', data)}
      <script nonce="${ctx.nonce}">const state = JSON.parse(document.getElementById('state').textContent)</script>`
 ```
 
+## Lockdown: refuse the usual steps from a bug to code execution
+
+Most remote code execution in Node apps passes through one of a few steps: a string becomes code (`eval`, `new Function`, reached through template injection, an unsafe deserializer, or a `constructor.constructor` chain), a polluted prototype feeds a gadget, or the app loads something it never needed (`child_process`, `vm`, code from a `data:` URL, a native binding, the inspector). `app.listen()` refuses all of them for the rest of the process's life, once the app has loaded:
+
+| Step | After lockdown |
+|---|---|
+| `eval`, `new Function`, and the async and generator function constructors | throw `EvalError` (`instanceof Function` keeps working) |
+| Adding a property to `Object.prototype` or another built-in prototype | throws (overriding an inherited method on your own objects still works) |
+| Loading `child_process`, `vm`, `worker_threads`, `inspector`, `repl`, `wasi` after startup (`import`, `require`, `process.getBuiltinModule`) | refused; modules imported before `listen()` keep working |
+| `import()` of `data:`, `http:`, or other non-file URLs | refused |
+| `process.binding`, `process.dlopen`, starting the inspector (`process._debugProcess`, SIGUSR1) | refused |
+
+It is enforced in production, reported in development (what production would refuse is logged, so you find an incompatible library before deploying; prototype pollution is refused in both), and off in test. Exceptions, for libraries that compile templates or validators at runtime:
+
+```js
+createApp({ lockdown: { allowCodeGeneration: true, allowModules: ['vm'] } });   // or lockdown: false
+```
+
+[`test/lockdown.test.js`](test/lockdown.test.js) attacks a deliberately vulnerable app (`new Function` on input, `eval`, a constructor chain, a naive deep merge, `import()` of input) twice: without lockdown every attack runs its payload, with lockdown none does. Shield and the key server lock their processes down too.
+
+For a second layer enforced by Node rather than by JavaScript, start the app with `lootless-start`: Node's permission model (read the project, write nowhere unless allowed, no processes, workers, or native addons), code generation disabled in V8, `__proto__` disabled, and SIGUSR1 ignored.
+
+```sh
+npx lootless-start --allow-write ./data app.js     # --allow-child-process, --allow-addons, ... when an app needs them
+```
+
+Lockdown makes it much harder to turn a bug into code execution; it is not a sandbox. Code that already runs can use what the app's modules hold, memory corruption (in V8, Node, or a native addon) is out of reach of anything inside the process, and the permission model does not cover the network. Isolation and Vault limit what such a bug can take.
+
 ## Isolation (experimental): limit what a breach can reach
 
 Handlers run in a **per-user sandbox** instead of the main process:
@@ -367,7 +395,7 @@ Limits: Shield is a filter, not isolation. A vulnerability whose request looks n
 ## Running
 
 ```bash
-npm test          # 293 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
+npm test          # 321 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
 npm run test:os   # Docker: attack suite against a network-less sandbox host (network and memory isolation)
 npm run bench     # isolation performance
 npm run bench:per-request   # per-request isolation: wasm vs cell vs process

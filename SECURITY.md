@@ -25,6 +25,7 @@ Lootless makes specific claims. Breaking any of them is in scope:
 4. **Shield:** a request shape Shield documents as blocked reaches the upstream app, or Shield leaks what it documents as hidden.
 5. **Vault:** a value sealed by Vault can be read, or opened as another user, record, or field, without the deployment key; or a broker op's scoped vault opens another user's values; or the key server hands out a key to anyone, or serves values beyond its configured limits; or a write-only value can be opened without its recipient's private key.
 6. **Secure defaults:** a framework default allows XSS, CSRF, injection, path traversal, open redirect, host header attacks, or fails open on bad configuration.
+7. **Lockdown:** after `app.listen()` in production (or `lockdown()`), a request makes the process turn a string into code, add a property to a built-in prototype, or load a module, URL, binding, or debugger that lockdown documents as refused; or `lootless-start` lets the app do what its flags refuse.
 
 ### Known limitations (not vulnerabilities, documented in the README under "What isolation does not cover")
 - Outbound network access from sandboxes, and off-heap memory limits for the process tier, require the OS layer (see the README section "Production: a sandbox host without a network"). Bypasses of the documented OS-layer recipe **are** in scope.

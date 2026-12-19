@@ -5,6 +5,11 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createApp, html, s, HttpError } from '../src/index.js';
 import { start, cookieHeader, SECRET, HOST, silent } from './helpers.js';
+// Loaded up front: helpers' apps run in production, and listen() locks the process down (no new child_process
+// loads afterwards), as it would in a real app.
+import '../src/isolation/index.js';
+import '../src/cluster.js';
+import './attack-suite.js';
 
 const staticDir = mkdtempSync(path.join(tmpdir(), 'lootless-'));
 writeFileSync(path.join(staticDir, 'hello.txt'), 'hi');
