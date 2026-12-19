@@ -191,3 +191,21 @@ describe('[secrets] in an app', () => {
     assert.throws(() => createApp({ ...base, secrets: { extra: true } }), /unknown/i);
   });
 });
+
+// Regressions from an internal audit (2026-12-19) of the 0.8.0 candidate.
+test('[secrets] a frozen logger works (listen threw), and strings in plain objects inside errors are redacted', async () => {
+  const lines = [];
+  const logger = Object.freeze({ info() {}, warn: (...a) => lines.push(a), error: (...a) => lines.push(a) });
+  const t = await start((app) => {
+    app.get('/fail', { public: true }, () => {
+      throw Object.assign(new Error('request failed'), { config: { headers: { Authorization: `Bearer ${KEY}` } } });
+    });
+  }, { rateLimit: false, egress: false, lockdown: false, secrets: { values: [KEY] }, logger });
+  try {
+    assert.equal((await t.request('GET', '/fail')).status, 500);
+    const [, err] = lines.find((l) => String(l[0]).includes('unhandled error'));
+    assert.equal(err.config.headers.Authorization, 'Bearer [redacted]');
+  } finally {
+    await t.close();
+  }
+});

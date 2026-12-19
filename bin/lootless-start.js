@@ -18,7 +18,8 @@
 //
 // The permission model does not cover the network, and Node does not claim it as a boundary against code already
 // running in the process; it removes the usual next steps after a bug: a shell, a web shell on disk, reading files
-// outside the project. The V8 flag stops eval and Function; vm and Module._compile are lockdown()'s to refuse.
+// outside the project. The V8 flag stops eval and Function; lockdown() (app.listen) refuses Module._compile on strings
+// and code from writable directories, which it learns from LOOTLESS_WRITABLE. vm is not refused: lootless-check finds it.
 import { spawn } from 'node:child_process';
 import { existsSync, realpathSync, statSync } from 'node:fs';
 import { constants as osConstants } from 'node:os';
@@ -76,7 +77,7 @@ if (!on.has('--allow-code-generation')) flags.push('--disallow-code-generation-f
 if (!on.has('--allow-proto')) flags.push('--disable-proto=throw');
 
 // NODE_OPTIONS reaches the child too: permission options there would widen what the flags above grant
-const env = { ...process.env };
+const env = { ...process.env, LOOTLESS_WRITABLE: writes.join(path.delimiter) };
 if (env.NODE_OPTIONS) {
   const kept = env.NODE_OPTIONS.split(/\s+/).filter((o) => o && !/^--(permission|experimental-permission|allow-)/.test(o));
   if (kept.length !== env.NODE_OPTIONS.split(/\s+/).filter(Boolean).length) process.stderr.write('[lootless-start] ignoring permission options in NODE_OPTIONS\n');

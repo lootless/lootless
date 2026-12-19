@@ -115,7 +115,7 @@ npx lootless-start --allow-write ./data app.js     # --allow-code-generation, --
 
 The project is the outermost folder above the app with a `package.json` and `node_modules` or a lockfile (a workspace root), never the home folder or a filesystem root; it is printed at startup, and `--root` sets it. A directory the app may write, it may read. Permission options in `NODE_OPTIONS` are ignored.
 
-**`app.listen()`** locks the process down too, with what conflicts with nothing: nothing can be added to JavaScript's or Node's built-in prototypes (`Object.prototype`, `Array.prototype`, `Buffer`, `EventEmitter`, streams, `URL`, `Headers`, `Intl`, ...), so a polluting merge fails instead of planting a gadget, and code cannot be loaded from `data:` or `http:` URLs, which V8's flag does not cover. Overriding an inherited method on your own objects still works; replacing an existing member such as `toString` through pollution is not refused, and only breaks things. `lockdown: false` turns it off.
+**`app.listen()`** locks the process down too, with what no ordinary library does at run time and V8's flag does not cover: nothing can be added to JavaScript's or Node's built-in prototypes (`Object.prototype`, `Array.prototype`, `Buffer`, `EventEmitter`, streams, `URL`, `Headers`, `Intl`, ...), so a polluting merge fails instead of planting a gadget; code is not loaded from `data:` or `http:` URLs, from a file URL with a query or hash (which re-runs a module), or from a directory `lootless-start` lets the app write; and `Module.prototype._compile` does not compile strings. `vm` is not refused, since some libraries use it at run time: `lootless-check` finds it in your code. Overriding an inherited method on your own objects still works; replacing an existing member such as `toString` through pollution is not refused, and only breaks things. `lockdown: false` turns it off.
 
 [`test/lockdown.test.js`](test/lockdown.test.js) attacks a deliberately vulnerable app (`new Function` on input, `eval`, a constructor chain, a naive deep merge, `import()` of input, `process.binding`): without protection every payload runs; under `lootless-start` with the default lockdown none does.
 
@@ -134,20 +134,20 @@ The default lockdown conflicts with none of them. Whatever the layer, this makes
 The runtime layers refuse these steps when they happen; `lootless-check` finds them in your source, where the fix belongs, and fails CI until each is fixed or marked as reviewed:
 
 ```sh
-npx lootless-check src            # exit code 1 on findings; --json for tooling
+npx lootless-check src            # exit 1 on findings, 2 on files it could not read; --json for tooling
 ```
 
 | Rule | Finds |
 |---|---|
-| `eval`, `function-constructor` | `eval(...)`, `new Function(...)`, `Function(...)` |
+| `eval`, `function-constructor`, `module-compile` | `eval` (called, `(0, eval)(...)`, `globalThis.eval`, or passed around), `Function(...)`, `.constructor.constructor(...)`, `._compile(...)` |
 | `vm` | `vm.runInNewContext`, `new vm.Script`, ... (not a security boundary) |
-| `shell-injection`, `shell-option` | `exec`/`execSync` of anything but a literal; `shell: true` |
-| `sql-concat` | `.query(`, `.execute(`, `.prepare(`, `$queryRawUnsafe(`, ... with a template or `+` (the `sql` tag is fine) |
+| `shell-injection`, `shell-option` | `exec`/`execSync` of anything but a literal (also as `cp['exec']`, `require('child_process').exec`, or renamed on import); `shell: true` |
+| `sql-concat` | `.query(`, `.execute(`, `.exec(`, `.prepare(`, `whereRaw(`, `$queryRawUnsafe(`, ... with a template (other than the `sql` or `Prisma.sql` tag) or `+` with a value |
 | `unsafe-raw` | `unsafeRaw()` of a value that is not a literal |
 | `dynamic-load` | `import()` or `require()` of a value that is not a literal |
 | `lodash-template` | `_.template()`, which compiles with its own `Function` and so escapes the runtime refusals |
 
-It reads tokens (comments and strings are skipped, code inside `${}` is code), not types: a finding is something to review, not proof of a bug. A reviewed line is marked `// lootless-ignore <rule>: <reason>` on it or the line above. Lootless runs it on itself in CI.
+It reads tokens (comments and strings are skipped, code inside `${}` is code) and follows names imported from `vm`, `child_process`, and lodash; it does not follow types or values across files, so an options object built elsewhere (`spawn(cmd, args, opts)`) is not inspected. A finding is something to review, not proof of a bug. A reviewed line is marked `// lootless-ignore <rule>: <reason>` on it or the line above. Walking directories, it skips `node_modules`, build output (`dist`, `build`, `coverage`, `out`), symbolic links, and files over 2MB; it is linear in file size. Lootless runs it on itself in CI.
 
 ## Egress: where the app may connect
 
@@ -461,7 +461,7 @@ Limits: Shield is a filter, not isolation. A vulnerability whose request looks n
 ## Running
 
 ```bash
-npm test          # 415 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
+npm test          # 429 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
 npm run test:os   # Docker: attack suite against a network-less sandbox host (network and memory isolation)
 npm run bench     # isolation performance
 npm run bench:per-request   # per-request isolation: wasm vs cell vs process

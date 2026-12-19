@@ -388,3 +388,33 @@ test('[lockdown] an addon installed in node_modules may load after startup; one 
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+// Regressions from an internal audit (2026-12-19) of the 0.8.0 candidate: what the default refuses that V8 does not.
+test('[lockdown] the default refuses Module._compile on strings, re-imports with a query, and code from writable directories', async () => {
+  const writable = mkdtempSync(path.join(tmpdir(), 'lootless-writable-'));
+  writeFileSync(path.join(writable, 'planted.mjs'), 'export default "planted";');
+  try {
+    const out = await runScript(`
+      import module from 'node:module';
+      import { pathToFileURL } from 'node:url';
+      import { lockdown } from ${SRC('lockdown.js')};
+      lockdown();
+      const r = async (f) => { try { const v = await f(); return v === undefined ? 'ran' : String(v); } catch (e) { return /lockdown/.test(e.message) ? 'refused' : e.message; } };
+      console.log(JSON.stringify({
+        compile: await r(() => { const m = new module.Module('x'); m._compile('module.exports = 1', '/nowhere.js'); return m.exports; }),
+        query: await r(() => import(${SRC('ratelimit.js')} + '?again=1').then(() => 'loaded')),
+        planted: await r(() => import(pathToFileURL(${JSON.stringify(path.join(writable, 'planted.mjs'))}).href).then((m) => m.default)),
+      }));`, { env: { ...process.env, LOOTLESS_WRITABLE: writable } });
+    assert.deepEqual(out, { compile: 'refused', query: 'refused', planted: 'refused' });
+  } finally {
+    rmSync(writable, { recursive: true, force: true });
+  }
+});
+
+test('[lockdown] strict in development (report mode) still refuses code from data: URLs (it only reported it)', async () => {
+  const out = await runScript(`
+    import { lockdown } from ${SRC('lockdown.js')};
+    lockdown({ mode: 'report', strict: true, log() {} });
+    try { await import('data:text/javascript,export default 42'); console.log(JSON.stringify('ran')); } catch (e) { console.log(JSON.stringify(/lockdown/.test(e.message) ? 'refused' : e.message)); }`);
+  assert.equal(out, 'refused');
+});

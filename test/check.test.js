@@ -76,7 +76,7 @@ test('the CLI scans a tree, skips node_modules, and fails CI on findings', () =>
     const bin = fileURLToPath(new URL('../bin/lootless-check.js', import.meta.url));
     const r = spawnSync(process.execPath, [bin, '--json', dir], { encoding: 'utf8' });
     assert.equal(r.status, 1);
-    const found = JSON.parse(r.stdout);
+    const found = JSON.parse(r.stdout).findings;
     assert.deepEqual(found.map((f) => [path.relative(dir, f.file), f.rule, f.line]), [[path.join('src', 'a.js'), 'eval', 1]]);
     writeFileSync(path.join(dir, 'src', 'a.js'), 'export const run = (x) => JSON.parse(x);\n');
     assert.equal(spawnSync(process.execPath, [bin, dir], { encoding: 'utf8' }).status, 0);
@@ -90,4 +90,89 @@ test('Lootless itself passes its own check', () => {
   const bin = path.join(root, 'bin', 'lootless-check.js');
   const r = spawnSync(process.execPath, [bin, path.join(root, 'src'), path.join(root, 'bin'), path.join(root, 'examples')], { encoding: 'utf8' });
   assert.equal(r.status, 0, r.stdout);
+});
+
+// Regressions from an internal audit (2026-12-19) of lootless-check.
+test('audit: JSX and unterminated strings do not shift lines (an ignore comment hid a later finding)', () => {
+  const src = "const v = eval('1'); // lootless-ignore eval: literal, reviewed\nconst A = () => <p>hi</p>;\nconst B = () => <p>don't</p>;\neval(input);\n";
+  assert.deepEqual(checkSource(src).map((f) => [f.rule, f.line]), [['eval', 4]]);
+});
+
+test('audit: linear time on large and adversarial inputs, and no crash on deep nesting', () => {
+  const time = (src) => {
+    const t0 = performance.now();
+    checkSource(src);
+    return performance.now() - t0;
+  };
+  const parts = (n) => 'const s = `' + '${a}x'.repeat(n) + '`;';
+  assert.ok(time(parts(16_000)) < 500, 'template parts (8,000 took 2s when each part re-counted lines)');
+  const nested = (n) => 'f('.repeat(n) + 'x' + ')'.repeat(n);
+  assert.ok(time(nested(16_000)) < 2_000, 'nested calls');
+  let deep = 'x';
+  for (let i = 0; i < 3_000; i++) deep = '`${' + deep + '}`';
+  assert.doesNotThrow(() => checkSource(`const s = ${deep};`));
+  const big = 'const a = db.query(sql`SELECT ${id}`);\n'.repeat(30_000); // about 1.2MB
+  assert.ok(time(big) < 3_000, 'a 1MB file');
+});
+
+test('audit: common shapes of the same sinks are found', () => {
+  for (const [src, rule] of [
+    ['const e = eval; e(x)', 'eval'],
+    ['globalThis.eval(x)', 'eval'],
+    ['(0, eval)(x)', 'eval'],
+    ['globalThis.Function(x)()', 'function-constructor'],
+    ['x.constructor.constructor(code)()', 'function-constructor'],
+    ["child_process['exec'](c)", 'shell-injection'],
+    ["require('child_process').exec(`ls ${d}`)", 'shell-injection'],
+    ["import * as proc from 'node:child_process'; proc.exec(c)", 'shell-injection'],
+    ["import { exec as run } from 'child_process'; run(cmd)", 'shell-injection'],
+    ["const { execSync: sh } = require('child_process'); sh(cmd)", 'shell-injection'],
+    ['db.exec(`DELETE FROM t WHERE id = ${id}`)', 'sql-concat'],
+    ['db.query(String.raw`SELECT ${id}`)', 'sql-concat'],
+    ['db.query(dedent`SELECT ${id}`)', 'sql-concat'],
+    ['knex("t").whereRaw(`id = ${id}`)', 'sql-concat'],
+    ["require('vm').runInThisContext(code)", 'vm'],
+    ["const { runInNewContext } = require('node:vm'); runInNewContext(code)", 'vm'],
+    ['m._compile(code, file)', 'module-compile'],
+    ['module.require(name)', 'dynamic-load'],
+    ["import { template } from 'lodash'; template(t)(d)", 'lodash-template'],
+    ["import template from 'lodash/template'; template(t)", 'lodash-template'],
+  ]) assert.ok(rules(src).includes(rule), `${src} → ${rules(src)}`);
+});
+
+test('audit: no findings on safe code of the same shape', () => {
+  for (const src of [
+    "db.query('SELECT 1' + ' FROM t')",
+    'prisma.$queryRaw(Prisma.sql`SELECT ${id}`)',
+    "knex.raw('select * from t where id = ?', [id])",
+    "res.raw('x')",
+    'const re = /x/; re.exec(input)',
+    "import { exec } from 'node:child_process'; exec('ls')",
+    "import vm from 'node:vm'; const ctx = vm.createContext({})",
+  ]) assert.deepEqual(rules(src), [], src);
+});
+
+test('audit: the CLI does not follow symlinks, reports unreadable paths with exit 2, and warns on files it cannot check', async () => {
+  const { symlinkSync } = await import('node:fs');
+  const dir = mkdtempSync(path.join(tmpdir(), 'lootless-check-'));
+  const bin = fileURLToPath(new URL('../bin/lootless-check.js', import.meta.url));
+  try {
+    mkdirSync(path.join(dir, 'a'));
+    writeFileSync(path.join(dir, 'a', 'x.js'), 'eval(x)');
+    let linked = true;
+    try {
+      symlinkSync(path.join(dir, 'a'), path.join(dir, 'a', 'loop'), 'dir');
+    } catch {
+      linked = false; // no permission for symlinks (Windows without developer mode)
+    }
+    writeFileSync(path.join(dir, 'only.vue'), '<script>eval(x)</script>');
+    const r = spawnSync(process.execPath, [bin, '--json', dir, path.join(dir, 'only.vue'), path.join(dir, 'missing.js')], { encoding: 'utf8' });
+    const out = JSON.parse(r.stdout);
+    assert.equal(r.status, 2, 'a path that cannot be read');
+    assert.equal(out.findings.length, 1, linked ? 'the symlink loop is not followed' : 'one finding');
+    assert.ok(out.warnings.some((w) => w.includes('only.vue')));
+    assert.ok(out.errors.some((e) => e.includes('missing.js')));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

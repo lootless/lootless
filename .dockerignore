@@ -10,5 +10,7 @@ internal
 .env.*
 !.env.example
 *.env
+# registry credentials: passed to the build as a secret (deploy/docker/Dockerfile), never copied
+.npmrc
 *.pem
 *.key

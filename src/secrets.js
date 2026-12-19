@@ -107,6 +107,16 @@ export function secretScanner({ secrets = [], fromEnv = true, env = process.env 
   };
 }
 
+const isPlain = (v) => v !== null && typeof v === 'object' && (Object.getPrototypeOf(v) === Object.prototype || Object.getPrototypeOf(v) === null);
+
+/** A copy of a plain object (inside an error) with its strings redacted, a few levels deep. */
+function redactPlain(obj, scanner, depth) {
+  if (depth > 5) return obj;
+  const out = {};
+  for (const [k, v] of Object.entries(obj)) out[k] = typeof v === 'string' ? scanner.redact(v) : isPlain(v) ? redactPlain(v, scanner, depth + 1) : v;
+  return out;
+}
+
 /** A copy of an error with its message, stack, and string properties redacted; class, cause, and errors kept. */
 function redactError(err, scanner, depth = 0) {
   if (depth > 5) return err;
@@ -119,6 +129,7 @@ function redactError(err, scanner, depth = 0) {
       let v = d.value;
       if (typeof v === 'string') v = scanner.redact(v);
       else if (v instanceof Error) v = redactError(v, scanner, depth + 1);
+      else if (isPlain(v)) v = redactPlain(v, scanner, depth + 1); // e.g. axios: err.config.headers.Authorization
       else if (key === 'errors' && Array.isArray(v)) v = v.map((e) => (e instanceof Error ? redactError(e, scanner, depth + 1) : e));
       d.value = v;
     }
@@ -133,16 +144,21 @@ function redactError(err, scanner, depth = 0) {
  */
 export function redactingLogger(logger, scanner) {
   const clean = (a) => (typeof a === 'string' ? scanner.redact(a) : a instanceof Error ? redactError(a, scanner) : a);
-  return new Proxy(logger, {
-    get(target, prop, receiver) {
-      const v = Reflect.get(target, prop, target);
+  // The proxy's target is an empty object, not the logger: a frozen logger's methods are non-configurable, and a proxy
+  // may not return anything else for those (listen() threw). Every access goes to the real logger.
+  return new Proxy(Object.create(null), {
+    get(_, prop) {
+      const v = Reflect.get(logger, prop, logger);
       if (typeof v !== 'function') return v;
-      if (prop === 'child') return (...args) => redactingLogger(v.apply(target, args), scanner);
-      if (['error', 'warn', 'info', 'log', 'debug', 'trace', 'fatal'].includes(prop)) return (...args) => v.apply(target, args.map(clean));
-      return v.bind(target);
+      if (prop === 'child') return (...args) => redactingLogger(v.apply(logger, args), scanner);
+      if (['error', 'warn', 'info', 'log', 'debug', 'trace', 'fatal'].includes(prop)) return (...args) => v.apply(logger, args.map(clean));
+      return v.bind(logger);
     },
-    set(target, prop, value) {
-      return Reflect.set(target, prop, value); // logger.level = ... reaches the real logger
+    set(_, prop, value) {
+      return Reflect.set(logger, prop, value); // logger.level = ... reaches the real logger
+    },
+    has(_, prop) {
+      return prop in logger;
     },
   });
 }

@@ -9,8 +9,10 @@
 //     data: or http: URLs, module hooks, native bindings (process.binding, process.dlopen), process.execve, or
 //     activating the debugger.
 //
-// By default lockdown() refuses prototype pollution and code loaded from data: or http: URLs, for the rest of the
-// process's life: neither conflicts with ordinary libraries, and each stops a whole class of gadgets. strict: true also refuses the other steps in JavaScript; that is a deny
+// By default lockdown() refuses, for the rest of the process's life, what no ordinary library does at run time and V8's
+// flag does not cover: adding to built-in prototypes (pollution), code from data: or http: URLs, file URLs with a query
+// or hash, modules in directories the app may write (as lootless-start reports them), and Module.prototype._compile on
+// strings. Not vm, which some libraries use at run time: lootless-check finds it in your code. strict: true also refuses the other steps in JavaScript; that is a deny
 // list (it conflicts with libraries that compile at run time, and Node keeps adding APIs), so the recommended way to
 // refuse code generation, processes, native addons, and file writes is lootless-start, where Node and V8 enforce them.
 // It is meant to run once the app has loaded (app.listen() calls it): modules imported before it keep working.
@@ -23,6 +25,8 @@
 // bin/lootless-start (the permission model and flags).
 import module from 'node:module';
 import { readFileSync, realpathSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { constants as osConstants } from 'node:os';
 import { EventEmitter } from 'node:events';
 import { Readable, Writable, Duplex, Transform, Stream } from 'node:stream';
@@ -76,8 +80,14 @@ function tameCodeGeneration(mode, log) {
       },
     }.eval);
   }
-  // Module.prototype._compile turns a string into a CommonJS module. The loader passes it the file it read; anything else
-  // (process.mainModule._compile(input), new Module()._compile(input)) is code from a string.
+}
+
+/**
+ * Module.prototype._compile turns a string into a CommonJS module. The loader passes it the file it read; anything else
+ * (process.mainModule._compile(input), new Module()._compile(input)) is code from a string, which V8's flag in
+ * lootless-start does not stop. Part of the default: the loader's own calls always match their file.
+ */
+function tameCompile(mode, log) {
   const Module = module.Module;
   const compile = Module.prototype._compile;
   define(Module.prototype, '_compile', function _compile(content, filename, ...rest) {
@@ -139,13 +149,29 @@ function denyLoads(allowModules, mode, log, strict) {
     const bare = String(id).replace(/^node:/, '');
     return DENIED_MODULES.has(bare) && !allowModules.has(bare) ? bare : null;
   };
+  const always = (what) => {
+    throw Object.assign(new Error(`[lootless] lockdown: ${what} is refused`), { code: 'ERR_LOOTLESS_LOCKDOWN' });
+  };
+  // Directories the app may write (lootless-start passes them): a module there could have been planted by a file-write bug
+  const writable = String(process.env.LOOTLESS_WRITABLE ?? '').split(path.delimiter).filter(Boolean).map((d) => path.resolve(d));
   module.registerHooks({
     resolve(specifier, context, next) {
       const bare = deniedName(specifier);
       if (bare) refuse(`loading ${bare} after startup (import it before app.listen(), or list it in lockdown: { allowModules })`);
       const scheme = /^[a-z][a-z0-9+.-]*:/i.exec(specifier)?.[0].toLowerCase();
-      if (scheme && scheme.length > 2 && !ALLOWED_SCHEMES.has(scheme)) refuse(`loading code from a ${scheme} URL`);
-      return next(specifier, context);
+      // code from URLs: refused in every mode (no app imports those at run time; V8's flag does not stop them)
+      if (scheme && scheme.length > 2 && !ALLOWED_SCHEMES.has(scheme)) always(`loading code from a ${scheme} URL`);
+      const resolved = next(specifier, context);
+      if (resolved?.url?.startsWith('file:')) {
+        const u = new URL(resolved.url);
+        // a query or hash loads a file again as a new module: the app entry re-run, a module evaluated twice
+        if (u.search || u.hash) refuse('loading a file URL with a query or hash after startup');
+        if (writable.length) {
+          const file = path.resolve(fileURLToPath(u));
+          if (writable.some((d) => file === d || file.startsWith(d + path.sep))) always(`loading code from a writable directory (${file})`);
+        }
+      }
+      return resolved;
     },
   });
   if (!strict) return;
@@ -261,8 +287,10 @@ export function lockdown({ mode = 'enforce', strict = false, allowCodeGeneration
   for (const o of intrinsics()) Object.preventExtensions(o);
   // strict: the JavaScript-level refusals. They conflict with libraries that compile at run time and keep needing
   // updates as Node adds APIs; lootless-start enforces the same steps from below (the permission model, V8 flags).
-  // Code from data: and http: URLs: no app imports those at run time, and the V8 flag of lootless-start does not stop it
-  denyLoads(new Set(wanted.allowModules), strict ? mode : 'enforce', log, strict);
+  // Code from data: and http: URLs, from writable directories, and Module._compile on strings: no app does these at run
+  // time, and the V8 flag of lootless-start does not stop them
+  denyLoads(new Set(wanted.allowModules), mode, log, strict);
+  tameCompile(mode, log);
   if (strict) {
     if (!wanted.allowCodeGeneration) tameCodeGeneration(mode, log);
     denyNative(mode, log);
