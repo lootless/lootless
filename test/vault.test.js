@@ -49,7 +49,7 @@ function notesApp(vault, events = []) {
   const iso = createIsolation({ env: 'test', vault, onEvent: (e) => events.push(e) });
   iso.broker.define('notes.create', { access: 'write', owner: (n) => n.owner, args: {} }, async (cap, _args, { vault: v }) => {
     const id = randomUUID();
-    db.notes.push({ id, owner: cap.sub, text: await v.seal('notes.text', id, `diary of ${cap.sub}: the vault code is 0451`) });
+    db.notes.push({ id, owner: cap.sub, text: await v.seal('notes.text', id, `diary of ${cap.sub}: the vault code is zq-0451-zq`) });
     return { id, owner: cap.sub };
   });
   iso.broker.define('notes.list', { access: 'read', owner: (n) => n.owner }, async (cap, _args, { vault: v }) => {
@@ -88,7 +88,8 @@ for (const mode of ['local', 'remote']) {
         for (const u of ['alice', 'bob']) await call(u, 'notes.create');
         assert.match((await call('alice', 'notes.list'))[0].text, /diary of alice/);
         const dump = JSON.stringify({ db, keys: store.entries() });
-        for (const secret of ['diary', '0451', K1, Buffer.from(K1, 'base64').toString('hex')]) assert.ok(!dump.includes(secret), `dump leaks ${secret}`);
+        // a marker that cannot occur in hex or base64 by chance ('0451' did, in hex key material)
+        for (const secret of ['diary', 'zq-0451-zq', K1, Buffer.from(K1, 'base64').toString('hex')]) assert.ok(!dump.includes(secret), `dump leaks ${secret}`);
       } finally {
         await iso.close();
       }
