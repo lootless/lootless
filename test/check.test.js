@@ -102,20 +102,22 @@ test('audit: linear time on large and adversarial inputs, and no crash on deep n
   // the best of a few runs: a busy machine slows a run down, it does not speed one up
   const time = (src) => {
     let best = Infinity;
-    for (let i = 0; i < 3; i++) {
+    for (let i = 0; i < 5; i++) {
       const t0 = performance.now();
       checkSource(src);
       best = Math.min(best, performance.now() - t0);
     }
     return best;
   };
-  // growth, not wall time (which depends on the machine and what else runs): 4x the input takes about 4x the time
-  // when linear and 16x when quadratic; a generous absolute bound still catches a blow-up
+  // growth, not wall time (which depends on the machine and what else runs): 8x the input takes about 8x the time
+  // when linear and 64x when quadratic. The bound sits between them with room for a garbage collection landing in
+  // the large run (4x with a bound of 8 failed on CI runners twice: 8.1x and 9.8x for linear code). A generous
+  // absolute bound still catches a blow-up.
   const linear = (make, n, what) => {
-    time(make(n / 4)); // warm up
-    const small = Math.max(time(make(n / 4)), 1);
+    time(make(n / 8)); // warm up
+    const small = Math.max(time(make(n / 8)), 1);
     const large = time(make(n));
-    assert.ok(large / small < 8, `${what}: 4x the input took ${(large / small).toFixed(1)}x the time (${small.toFixed(0)}ms to ${large.toFixed(0)}ms)`);
+    assert.ok(large / small < 24, `${what}: 8x the input took ${(large / small).toFixed(1)}x the time (${small.toFixed(0)}ms to ${large.toFixed(0)}ms)`);
     assert.ok(large < 10_000, `${what}: ${large.toFixed(0)}ms`);
   };
   linear((n) => 'const s = `' + '${a}x'.repeat(n) + '`;', 64_000, 'template parts (8,000 took 2s when each part re-counted lines)');
