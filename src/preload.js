@@ -38,7 +38,7 @@ import { realpathSync, writeSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { loadPolicy, packageOf, canonical } from './policy.js';
-import { limitAddons } from './lockdown.js';
+import { limitAddons, tameWorkers } from './lockdown.js';
 import { LOCK_FILE, readLock, rootForms, sourceHash } from './codegen-lock.js';
 import {
   ReflectApply,
@@ -393,6 +393,8 @@ delete process.env.LOOTLESS_CODEGEN_FD;
 if (preloaded && process.env.LOOTLESS_POLICY) {
   const policy = loadPolicy(process.env.LOOTLESS_POLICY);
   limitAddons(policy.addons.map((a) => a.package), policy.dir);
+  // allow.worker opens worker threads, not code from strings: from the first line, as lockdown would later
+  if (policy.worker) tameWorkers();
   const packages = new SafeSet(policy.codeGeneration.map((c) => c.package));
   if (packages.size && !policy.codeGenerationEverywhere) {
     if (mode !== 'enforce' && mode !== 'report' && mode !== 'record') throw new Error(`[lootless] LOOTLESS_CODEGEN: unknown mode ${mode}`);

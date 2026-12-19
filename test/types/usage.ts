@@ -513,3 +513,12 @@ createApp({ secrets: { values: ['a-long-webhook-secret', Buffer.from('x')], env:
 createApp({ secrets: false });
 // @ts-expect-error values must be strings or Buffers
 createApp({ secrets: { values: [1] } });
+
+// lootless/templates
+import { createTemplates } from 'lootless/templates';
+const sealedViews = createTemplates({ engine: 'ejs', views: './views', timeoutMs: 500 });
+const sealedHtml: Promise<string> = sealedViews.render('page', { title: 'x' });
+void sealedHtml;
+void sealedViews.renderString('<%= 1 %>');
+// @ts-expect-error: not an engine
+createTemplates({ engine: 'jade' });

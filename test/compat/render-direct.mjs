@@ -20,4 +20,10 @@ const hbs = handlebars.compile(readFileSync(here('./views/handlebars/page.hbs'),
 out.handlebars = { page: hbs(data), guest: hbs(guest) };
 const env = new nunjucks.Environment(new nunjucks.FileSystemLoader(here('./views/nunjucks')));
 out.nunjucks = { page: env.render('page.njk', data), guest: env.render('page.njk', guest) };
+// the same templates given as strings
+const STRINGS = JSON.parse(readFileSync(here('./views/strings.json'), 'utf8'));
+out.ejs.string = ejs.render(STRINGS.ejs, data);
+out.pug.string = pug.render(STRINGS.pug, data);
+out.handlebars.string = handlebars.compile(STRINGS.handlebars)(data);
+out.nunjucks.string = new nunjucks.Environment().renderString(STRINGS.nunjucks, data);
 process.stdout.write(JSON.stringify(out) + '\n');

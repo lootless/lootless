@@ -42,7 +42,7 @@ test('each engine, compiled ahead of time, renders exactly as the engine does, w
     const direct = await json(['render-direct.mjs']);
     const compiled = await json([START, 'render-compiled.cjs', ...ENGINES.map(out)]);
     assert.equal(compiled.codeGenerationRefused, true);
-    for (const e of ENGINES) assert.deepEqual(compiled[e], direct[e], e);
+    for (const e of ENGINES) assert.deepEqual(compiled[e], { page: direct[e].page, guest: direct[e].guest }, e);
     // escaping happened (the data holds markup in text and attributes)
     assert.match(compiled.ejs.page, /&lt;img src=x onerror=alert\(1\)&gt;/);
     // no path of the build machine in the output

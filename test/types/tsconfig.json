@@ -21,7 +21,8 @@
       "lootless/cluster": ["../../types/cluster.d.ts"],
       "lootless/shield": ["../../types/shield.d.ts"],
       "lootless/vault": ["../../types/vault.d.ts"],
-      "lootless/testing": ["../../types/testing.d.ts"]
+      "lootless/testing": ["../../types/testing.d.ts"],
+      "lootless/templates": ["../../types/templates.d.ts"]
     }
   },
   "files": [
@@ -31,6 +32,7 @@
     "../../types/cluster.d.ts",
     "../../types/shield.d.ts",
     "../../types/vault.d.ts",
-    "../../types/testing.d.ts"
+    "../../types/testing.d.ts",
+    "../../types/templates.d.ts"
   ]
 }

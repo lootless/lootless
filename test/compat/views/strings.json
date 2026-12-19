@@ -1,0 +1,6 @@
+{
+  "ejs": "<h1><%= title %></h1><% for (const i of items) { %><li><%= i.name %></li><% } %>",
+  "pug": "h1= title\neach i in items\n  li= i.name",
+  "handlebars": "<h1>{{title}}</h1>{{#each items}}<li>{{name}}</li>{{/each}}",
+  "nunjucks": "<h1>{{ title }}</h1>{% for i in items %}<li>{{ i.name }}</li>{% endfor %}"
+}
