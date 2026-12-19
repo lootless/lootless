@@ -84,8 +84,12 @@ function captureFunction(compile) {
 const js = (v) => JSON.stringify(v);
 
 /** Forms of the views folder inside generated code (pug puts file names there), to make them relative. */
+// pug writes / as \u002F in its string literals (code meant for a <script> element); this module is not HTML, so /
+// is written as is, and the paths in it can be seen. An escaped backslash before u002F (text that spells it) stays.
+const unescapeSlashes = (code) => code.replace(/(?<!\\)((?:\\\\)*)\\u002F/gi, '$1/');
+
 function relativize(source, dir) {
-  let s = source;
+  let s = unescapeSlashes(source);
   for (const form of [js(dir + path.sep).slice(1, -1), dir + path.sep, posix(dir) + '/']) s = s.split(form).join('');
   // a template's file name in a string literal, with / on every OS (the output is the same on Windows and Linux)
   return s.replace(/"((?:[^"\\\n]|\\.)*?\.pug)"/gi, (m, name) => `"${name.replace(/\\\\/g, '/')}"`);

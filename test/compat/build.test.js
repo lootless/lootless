@@ -45,8 +45,12 @@ test('each engine, compiled ahead of time, renders exactly as the engine does, w
     for (const e of ENGINES) assert.deepEqual(compiled[e], { page: direct[e].page, guest: direct[e].guest }, e);
     // escaping happened (the data holds markup in text and attributes)
     assert.match(compiled.ejs.page, /&lt;img src=x onerror=alert\(1\)&gt;/);
-    // no path of the build machine in the output
-    for (const e of ENGINES) assert.doesNotMatch(readFileSync(out(e), 'utf8'), new RegExp(here('.').replace(/[\\^$.*+?()[\]{}|]/g, '\\$&').slice(0, 20)));
+    // no path of the build machine in the output, in any spelling (pug wrote / as \u002F, which hid it on Linux)
+    const machine = path.dirname(here('.'));
+    for (const e of ENGINES) {
+      const text = readFileSync(out(e), 'utf8').replace(/\\u002F/gi, '/').replace(/\\\\/g, '\\');
+      for (const form of [machine, machine.split(path.sep).join('/')]) assert.ok(!text.includes(form), `${e}: ${form} in the output`);
+    }
   } finally {
     for (const e of ENGINES) rmSync(out(e), { force: true });
   }
