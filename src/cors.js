@@ -59,8 +59,12 @@ export function isAllowedOrigin(cors, origin) {
  */
 export function applyCors(cors, req, res) {
   const origin = req.headers.origin;
-  if (!cors || origin === undefined) return false;
-  res.setHeader('Vary', 'Origin');
+  if (!cors) return false;
+  // Always: a response cached for a request without Origin (no CORS headers) must not be served to one with it
+  const vary = res.getHeader('Vary');
+  if (!vary) res.setHeader('Vary', 'Origin');
+  else if (!String(vary).split(',').some((v) => v.trim().toLowerCase() === 'origin')) res.setHeader('Vary', `${vary}, Origin`);
+  if (origin === undefined) return false;
   const allowed = isAllowedOrigin(cors, origin);
   const preflight = req.method === 'OPTIONS' && req.headers['access-control-request-method'] !== undefined;
   if (allowed) {

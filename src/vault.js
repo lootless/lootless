@@ -234,6 +234,8 @@ export function createSealedReader({ keys, verifyKeys, distrust = [], ...rest } 
     const from = w?.from instanceof Date ? w.from.getTime() : w?.from;
     const to = w?.to instanceof Date ? w.to.getTime() : w?.to;
     if (!Number.isFinite(from) || !Number.isFinite(to) || from > to) throw new TypeError('[lootless] sealed reader: each distrust window needs from <= to (Dates or ms)');
+    // seconds instead of milliseconds would make a window in 1970 that distrusts nothing
+    if (from < 1e12) throw new TypeError('[lootless] sealed reader: distrust times are Dates or milliseconds (this one reads as before 2001: seconds?)');
     return { from: Math.floor(from / 1000), to: Math.ceil(to / 1000) };
   });
   return Object.freeze({

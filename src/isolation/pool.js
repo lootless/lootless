@@ -7,21 +7,13 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import path from 'node:path';
 import { HttpError } from '../errors.js';
 import { positiveInt } from '../ratelimit.js';
-import { assertNoSecretsReadable, sandboxStatus } from './util.js';
+import { assertNoSecretsReadable, sandboxStatus, sanitizeLogText, minimalEnv } from './util.js';
 import { remoteLauncher } from './remote.js';
 
 const RUNTIME = fileURLToPath(new URL('./runtime.js', import.meta.url));
 const SRC_DIR = fileURLToPath(new URL('..', import.meta.url));
 const POOL_KEYS = new Set(['module', 'allowRead', 'size', 'maxRequests', 'idleMs', 'timeoutMs', 'maxMessageBytes', 'env', 'memoryLimitMb', 'logBytes', 'log', 'remote', 'unsafeLocal']);
 let sandboxSeq = 0;
-
-/** Only the minimal variables node.exe needs to start on Windows. Nothing that could be a secret. */
-function minimalEnv() {
-  if (process.platform !== 'win32') return {};
-  const env = {};
-  for (const k of ['SystemRoot', 'SYSTEMROOT', 'windir']) if (process.env[k]) env[k] = process.env[k];
-  return env;
-}
 
 export class SandboxPool {
   #opts;
@@ -144,7 +136,7 @@ export class SandboxPool {
     const text = chunk.toString('utf8', 0, Math.min(chunk.length, sb.logLeft));
     sb.logLeft -= chunk.length;
     // strip control characters (ANSI escapes, CR, etc.) to prevent fake log lines or terminal manipulation
-    const clean = text.replace(/[\x00-\x08\x0b-\x1f\x7f\u2028\u2029]/g, '');
+    const clean = sanitizeLogText(text);
     for (const line of clean.split('\n')) if (line) this.#opts.log(`[sandbox#${sb.id}] ${line}`);
     if (sb.logLeft <= 0) this.#opts.log(`[sandbox#${sb.id}] (log limit reached; further output dropped)`);
   }

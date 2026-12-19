@@ -8,6 +8,7 @@
 //   the type comes from magic bytes and must be in the route's allow-list.
 // - Struts/Tomcat upload traversal (client file name used in a path) → files get a server-generated id; the client
 //   name is kept only as sanitized metadata and must never be used as a path.
+import { isUtf8 } from 'node:buffer';
 import { createHash, randomUUID } from 'node:crypto';
 import { HttpError } from './errors.js';
 
@@ -39,8 +40,7 @@ export function sniff(buf) {
   if (buf.length >= 12 && buf.toString('latin1', 0, 4) === 'RIFF' && buf.toString('latin1', 8, 12) === 'WEBP') return 'image/webp';
   if (!buf.includes(0)) {
     try {
-      utf8.decode(buf);
-      return 'text/plain';
+      if (isUtf8(buf)) return 'text/plain'; // validates without building a string (about 10x faster on large files)
     } catch {
       /* not text */
     }
@@ -150,6 +150,8 @@ export function parseMultipart(buf, boundary, { types, maxFiles, maxFileBytes, m
     const content = buf.subarray(bodyStart, end);
     pos = end + next.length;
 
+    // browsers send an empty <input type=file> as filename="" with no content: nothing was chosen
+    if (params.has('filename') && params.get('filename') === '' && content.length === 0) continue;
     if (params.has('filename')) {
       if (files.length >= maxFiles) throw new HttpError(413, 'Too many files');
       if (content.length > maxFileBytes) throw new HttpError(413, 'File too large');

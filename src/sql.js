@@ -14,6 +14,7 @@ const render = (text, q) => text.replace(MARKED, (_, name) => name.split('.').ma
 class Identifier {
   constructor(name, allowed) {
     if (typeof name !== 'string' || !IDENT.test(name)) throw new TypeError('sql.ident: invalid identifier');
+    if (typeof allowed === 'string') throw new TypeError('sql.ident: the allow-list must be an array of names, not a string');
     if (allowed !== undefined && !new Set(allowed).has(name)) throw new TypeError('sql.ident: identifier not in allow-list');
     this.name = name;
     this.marked = `${MARK}${name}\u0000`;

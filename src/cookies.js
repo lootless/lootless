@@ -78,7 +78,12 @@ export class Cookies {
     if (this.#domain) parts.push(`Domain=${this.#domain}`);
     if (this.#secure) parts.push('Secure');
     if (httpOnly) parts.push('HttpOnly');
-    if (maxAge !== undefined) parts.push(`Max-Age=${Math.floor(maxAge)}`);
+    if (maxAge !== undefined) {
+      if (!Number.isFinite(maxAge)) throw new TypeError('cookie maxAge must be a finite number of seconds');
+      // browsers cap cookie lifetimes at 400 days; more is almost always milliseconds passed as seconds
+      if (maxAge > 400 * 24 * 3600) throw new TypeError(`cookie maxAge is in seconds; ${maxAge} is over 400 days (milliseconds?)`);
+      parts.push(`Max-Age=${Math.floor(maxAge)}`);
+    }
 
     const prev = this.#res.getHeader('Set-Cookie');
     this.#res.setHeader('Set-Cookie', [...(prev ? [].concat(prev) : []), parts.join('; ')]);

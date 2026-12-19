@@ -14,6 +14,7 @@
 //   cookie attributes are added when the app does not set them
 // Shield is a filter in front of the app, not isolation: a bug the filter does not recognize still reaches the app.
 // Pair it with the isolation layer for code you control (see README).
+import { pipeline } from 'node:stream';
 import { lockdown } from './lockdown.js';
 import http from 'node:http';
 import { RateLimiter, positiveInt, checkKeys } from './ratelimit.js';
@@ -98,7 +99,7 @@ function checkParams(search, maxParams, where) {
 function checkJson(buf, maxDepth) {
   let value;
   try {
-    value = JSON.parse(buf.toString('utf8'));
+    value = JSON.parse(buf.toString('utf8').replace(/^\uFEFF/, '')); // a BOM is accepted, as by the app and body-parser
   } catch {
     throw new Reject(400, 'Malformed JSON', 'bad_json');
   }
@@ -335,7 +336,8 @@ export class Shield {
       }
       const type = String(req.headers['content-type'] ?? '');
       const hasBody = req.headers['content-length'] !== undefined ? req.headers['content-length'] !== '0' : req.headers['transfer-encoding'] !== undefined;
-      const inspect = this.#o.pollutionGuard && hasBody && (JSON_TYPE.test(type) || FORM_TYPE.test(type));
+      const media = String(type ?? '').split(';')[0].trim();
+      const inspect = this.#o.pollutionGuard && hasBody && (JSON_TYPE.test(media) || FORM_TYPE.test(media));
       // A compressed body cannot be inspected, and apps that inflate request bodies would parse what Shield never saw
       const encoding = String(req.headers['content-encoding'] ?? 'identity').trim().toLowerCase();
       if (this.#o.pollutionGuard && hasBody && encoding !== 'identity') throw new Reject(415, 'Encoded request bodies are not accepted', 'encoded_body_rejected', encoding.slice(0, 40));
@@ -343,7 +345,7 @@ export class Shield {
       if (inspect) {
         body = await this.#readBody(req);
         if (body.length) {
-          if (JSON_TYPE.test(type)) checkJson(body, this.#o.maxDepth);
+          if (JSON_TYPE.test(media)) checkJson(body, this.#o.maxDepth);
           else checkParams(body.toString('utf8'), this.#o.maxParams, 'form');
         }
       }
@@ -390,12 +392,9 @@ export class Shield {
           headers[k] = v;
         }
         res.writeHead(status, this.#securityHeaders(req, headers));
-        ur.pipe(res);
-        ur.on('end', resolve);
-        ur.on('error', () => {
-          res.destroy();
-          resolve();
-        });
+        // pipeline, not pipe: when the client goes away it destroys the upstream response too, so the socket goes back
+        // (pipe left it paused forever; 256 aborted downloads exhausted the agent and stalled Shield)
+        pipeline(ur, res, () => resolve());
       });
       if (body !== undefined) {
         up.end(body);

@@ -297,7 +297,12 @@ export class App {
       body: options.body ? toSchema(options.body) : null,
     };
     const limiter = options.rateLimit ? new RateLimiter(options.rateLimit) : null;
-    this.#routes.push({ method, pattern, matcher, options, schemas, limiter, handler, upload });
+    // Wildcard routes are tried after every other route, whatever the registration order: app.static('/', dir) registered
+    // first used to hide every route after it (404), silently.
+    const entry = { method, pattern, matcher, options, schemas, limiter, handler, upload, wildcard: pattern.split('/').includes('*') };
+    const firstWildcard = entry.wildcard ? -1 : this.#routes.findIndex((r) => r.wildcard);
+    if (firstWildcard === -1) this.#routes.push(entry);
+    else this.#routes.splice(firstWildcard, 0, entry);
     return this;
   }
 
@@ -535,7 +540,7 @@ export class App {
       if (route.schemas.body) {
         const body = rawBody && typeof rawBody === 'object' && !Array.isArray(rawBody) ? { ...rawBody } : rawBody;
         if (body && typeof body === 'object') delete body._csrf;
-        const isForm = Boolean(route.upload) || String(req.headers['content-type'] ?? '').startsWith('application/x-www-form-urlencoded');
+        const isForm = Boolean(route.upload) || String(req.headers['content-type'] ?? '').split(';')[0].trim().toLowerCase() === 'application/x-www-form-urlencoded';
         ctx.body = validate(route.schemas.body, body, { coerce: isForm });
       }
 

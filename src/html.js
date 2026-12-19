@@ -227,8 +227,20 @@ function render(value, mode) {
   if (typeof value === 'object' && Object.getPrototypeOf(value) === Object.prototype) {
     throw new TypeError('html: cannot interpolate a plain object. Convert it explicitly.');
   }
+  // class instances, Maps, Sets, null-prototype objects... would render as "[object Map]"
+  if (typeof value === 'object' && value !== null && /^\[object [^\]]*\]$/.test(stringOf(value))) {
+    throw new TypeError('html: cannot interpolate an object without a string form. Convert it explicitly.');
+  }
   return escapeHtml(value);
 }
+
+const stringOf = (v) => {
+  try {
+    return String(v);
+  } catch {
+    return '[object]';
+  }
+};
 
 export function html(strings, ...values) {
   if (!Array.isArray(strings) || !Array.isArray(strings.raw)) {
@@ -253,7 +265,7 @@ export function unsafeRaw(markup) {
 
 /** Serialize JSON safely, without </script> breakout. */
 export function safeJsonStringify(data) {
-  return JSON.stringify(data)
+  return (JSON.stringify(data) ?? 'null') // undefined (and functions) as null, like a handler returning nothing
     .replace(/</g, '\\u003c')
     .replace(/>/g, '\\u003e')
     .replace(/&/g, '\\u0026')

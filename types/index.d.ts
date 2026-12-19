@@ -231,7 +231,7 @@ export declare class HttpError extends Error {
 // ───────────────────────── cookies ─────────────────────────
 
 export interface CookieOptions {
-  /** Seconds. */
+  /** Seconds (finite, at most 400 days: larger values are refused as probable milliseconds). */
   maxAge?: number;
   /** Default true. */
   httpOnly?: boolean;
@@ -648,7 +648,10 @@ export declare class App<U = unknown> {
   patch: BodyRouteMethod<U>;
   delete: BodyRouteMethod<U>;
 
-  /** Serve files under `dir` at `prefix/*` (public). Hidden files, path escapes, and symlink escapes are refused. */
+  /**
+   * Serve files under `dir` at `prefix/*` (public). Hidden files, path escapes, and symlink escapes are refused.
+   * Like every wildcard route, it is tried after all other routes, whatever the registration order.
+   */
   static(prefix: string, dir: string): this;
 
   /** The request listener (bound), for use with your own `http.createServer()`. */

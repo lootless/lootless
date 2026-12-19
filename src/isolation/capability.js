@@ -90,6 +90,7 @@ export class CapabilityVerifier {
   #mode;
   #prefix;
   #uses = new Map(); // rid → { n, exp }
+  #sweepAt = 10_000;
 
   constructor(getKeys, { mode = 'hmac', clockSkewMs = 1_000, maxUses = 50 } = {}) {
     this.#getKeys = getKeys;
@@ -139,8 +140,12 @@ export class CapabilityVerifier {
     return Object.freeze({ sub: payload.sub, sid: payload.sid, rid: payload.rid, ops: Object.freeze([...payload.ops]) });
   }
 
+  // Live entries cannot be evicted (that would reset a token's use count), so the map is swept in full, but only when it
+  // has doubled since the last sweep: amortized O(1) per verification (sweeping on every call past 10,000 made each
+  // verification about 20x slower).
   #sweep(now) {
-    if (this.#uses.size < 10_000) return;
+    if (this.#uses.size < this.#sweepAt) return;
     for (const [rid, u] of this.#uses) if (u.exp < now) this.#uses.delete(rid);
+    this.#sweepAt = Math.max(10_000, this.#uses.size * 2);
   }
 }

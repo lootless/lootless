@@ -1,3 +1,4 @@
+import { pipeline } from 'node:stream/promises';
 import { createReadStream } from 'node:fs';
 import { realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
@@ -57,11 +58,15 @@ export async function serveStatic(ctx, root, segments) {
   res.setHeader('Content-Length', info.size);
   res.setHeader('Cache-Control', 'public, max-age=3600');
 
-  await new Promise((resolve, reject) => {
-    const stream = createReadStream(real);
-    stream.on('error', reject);
-    res.on('finish', resolve);
-    res.on('close', resolve);
-    stream.pipe(res);
-  });
+  if (ctx.method === 'HEAD') {
+    res.end();
+    return;
+  }
+  // pipeline closes the file when the client goes away (pipe left one descriptor open per aborted download)
+  try {
+    await pipeline(createReadStream(real), res);
+  } catch (e) {
+    if (!res.headersSent) throw e;
+    res.destroy();
+  }
 }

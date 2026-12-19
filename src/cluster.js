@@ -20,7 +20,9 @@ export function serveCluster(start, options = {}) {
     return Promise.resolve(start()).then(() => process.send?.({ t: 'lootless:ready' }));
   }
   const restarts = [];
-  const ready = new Promise((resolve) => {
+  let giveUp;
+  const ready = new Promise((resolve, reject) => {
+    giveUp = reject;
     let n = 0;
     cluster.on('message', (_w, m) => {
       if (m?.t === 'lootless:ready' && ++n === workers) resolve();
@@ -34,6 +36,9 @@ export function serveCluster(start, options = {}) {
     while (restarts.length && now - restarts[0] > 60_000) restarts.shift();
     if (restarts.length > maxRestartsPerMinute) {
       logger.error?.(`[lootless] workers crashing repeatedly (${restarts.length}/min); not restarting`);
+      // exit non-zero once the last worker is gone, so supervisors (systemd, Docker on-failure) restart the service
+      process.exitCode = 1;
+      giveUp(new Error('[lootless] workers crashing repeatedly; not restarting'));
       return;
     }
     logger.warn?.(`[lootless] worker ${w.process.pid} exited (${signal ?? code}); restarting`);

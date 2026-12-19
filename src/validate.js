@@ -43,7 +43,8 @@ export class Schema {
   _run(value, path, ctx) {
     const empty = value === undefined || (ctx.coerce && value === '');
     if (empty) {
-      if (this._optional) return typeof this._default === 'function' ? this._default() : this._default;
+      // a default array or object is copied: one shared instance would carry one request's changes into the next
+      if (this._optional) return typeof this._default === 'function' ? this._default() : this._default !== null && typeof this._default === 'object' ? structuredClone(this._default) : this._default;
       return issue(ctx, path, 'required');
     }
     return this._check(value, path, ctx);
