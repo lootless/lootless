@@ -312,6 +312,11 @@ export class EnginePool {
     return Engine.fromSnapshot(this.#snapshot);
   }
 
+  /** Requests waiting for an engine. */
+  get waiting() {
+    return this.#waiters.length;
+  }
+
   warm() {
     while (this.#count < this.instances) {
       this.#idle.push(this.#make());

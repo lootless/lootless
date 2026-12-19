@@ -28,4 +28,12 @@ const handlers = {
     return 'ok';
   },
   echo: async (ctx) => ctx.body,
+  flood: async () => {
+    for (let i = 0; i < 200; i++) console.log('x'.repeat(900));
+    return 'flooded';
+  },
+  fail: async () => {
+    throw new Error('IMPORTANT failure');
+  },
+  protoOut: async () => JSON.parse('{"__proto__": {"isAdmin": true}, "html": "<p>ok</p>"}'),
 };

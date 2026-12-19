@@ -1,3 +1,4 @@
+import { HttpError } from '../errors.js';
 import { randomUUID } from 'node:crypto';
 import { checkKeys } from '../ratelimit.js';
 
@@ -19,6 +20,15 @@ import { WasmPool } from './wasm.js';
  *   const pool = iso.pool({ module: new URL('./handlers.js', import.meta.url) });
  *   app.get('/notes', { isolate: { pool, handler: 'list', ops: ['notes.list'] } });
  */
+/** A result from a sandbox, without own __proto__ / constructor / prototype keys (Object.assign or a merge would pollute). */
+function withoutPollutionKeys(value, depth = 0) {
+  if (value === null || typeof value !== 'object' || depth > 64) return value;
+  if (Array.isArray(value)) return value.map((v) => withoutPollutionKeys(v, depth + 1));
+  const out = {};
+  for (const [k, v] of Object.entries(value)) if (k !== '__proto__' && k !== 'constructor' && k !== 'prototype') out[k] = withoutPollutionKeys(v, depth + 1);
+  return out;
+}
+
 export function createIsolation(options = {}) {
   checkKeys('createIsolation', options, ISOLATION_KEYS); // a typo in security config is fatal, not ignored
   const { capability = {}, onEvent = () => {}, env = process.env.NODE_ENV ?? 'production', vault = null } = options;
@@ -71,23 +81,43 @@ export function createIsolation(options = {}) {
      * and a call costs about as much as a wasm request. With module, it runs on the cell (or process) tier, for
      * parsers that need Node.
      *
-     *   const md = iso.transformer({ source: new URL('./render.wasm.js', import.meta.url) });
-     *   const html = await md.run('renderMarkdown', comment.text);
+     *   const md = iso.transformer({ source: new URL('./render.wasm.js', import.meta.url), output: 'string' });
+     *   const html = await md.run('renderMarkdown', comment.text);   // untrusted: sanitize before showing
      */
-    transformer({ tier, ...options }) {
+    transformer({ tier, maxInputBytes = 1024 * 1024, output = 'json', handlers, ...options }) {
       tier ??= options.source !== undefined ? 'wasm' : 'cell';
       if (tier !== 'cell' && tier !== 'process' && tier !== 'wasm') throw new TypeError("[lootless] transformer tier must be 'wasm', 'cell', or 'process'");
+      if (!Number.isSafeInteger(maxInputBytes) || maxInputBytes < 1) throw new TypeError('[lootless] transformer.maxInputBytes must be a positive integer');
+      if (output !== 'json' && output !== 'string') throw new TypeError("[lootless] transformer.output must be 'json' or 'string'");
+      if (handlers !== undefined && (!Array.isArray(handlers) || handlers.some((h) => typeof h !== 'string'))) throw new TypeError('[lootless] transformer.handlers must be an array of handler names');
       const p = tier === 'wasm' ? wasm(options) : tier === 'cell' ? cells(options) : pool(options);
+      for (const h of handlers ?? []) p.expectHandler?.(h, 'transformer'); // a typo is reported when the file loads
       return {
         pool: p,
         warm: () => p.warm(),
-        async run(handler, input) {
-          const session = `transform:${randomUUID()}`;
+        /**
+         * The result is whatever the parser produced from someone else's data: treat it as untrusted (escape or
+         * sanitize HTML before showing it). label (e.g. a comment id) tags its log lines.
+         */
+        async run(handler, input, { label } = {}) {
+          // JSON only, and bounded: a huge input made the runner run out of memory, failing other callers' calls too
+          let json;
           try {
-            return await p.run({ user: { id: 'transform' }, session, handler, ops: [], request: { body: input } });
+            json = input === undefined ? 'null' : JSON.stringify(input); // no input: null
+          } catch {
+            json = undefined;
+          }
+          if (json === undefined) throw new TypeError('[lootless] transformer input must be JSON (strings, numbers, booleans, null, arrays, plain objects)');
+          if (Buffer.byteLength(json) > maxInputBytes) throw new HttpError(413, 'Payload too large');
+          const session = `transform:${randomUUID()}`;
+          let result;
+          try {
+            result = await p.run({ user: { id: 'transform' }, session, handler, ops: [], request: { body: JSON.parse(json) }, label });
           } finally {
             p.release(session);
           }
+          if (output === 'string' && typeof result !== 'string') throw new HttpError(500, 'Internal Server Error');
+          return withoutPollutionKeys(result);
         },
       };
     },

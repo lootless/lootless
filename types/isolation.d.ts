@@ -372,13 +372,25 @@ export interface SandboxContext<B = unknown> {
 
 // ───────────────────────── transformer ─────────────────────────
 
-export type TransformerOptions = ({ tier?: 'wasm' } & WasmPoolOptions) | ({ tier?: 'cell' } & CellPoolOptions) | ({ tier: 'process' } & SandboxPoolOptions);
+export interface TransformerExtras {
+  /** Largest input, as JSON, in bytes. Default 1MB (413 above). */
+  maxInputBytes?: number;
+  /** 'string' refuses results that are not strings. Default 'json'. */
+  output?: 'json' | 'string';
+  /** Handler names to check when the file loads (wasm tier). */
+  handlers?: readonly string[];
+}
+
+export type TransformerOptions = TransformerExtras & (({ tier?: 'wasm' } & WasmPoolOptions) | ({ tier?: 'cell' } & CellPoolOptions) | ({ tier: 'process' } & SandboxPoolOptions));
 
 export interface Transformer<P extends WasmPool | CellPool | SandboxPool = WasmPool | CellPool | SandboxPool> {
   pool: P;
   warm(): Promise<void>;
-  /** Run `handler` with `input` as `ctx.body` in a fresh sandbox with no capability. */
-  run(handler: string, input: unknown): Promise<unknown>;
+  /**
+   * Run `handler` with `input` (JSON) as `ctx.body` in a fresh sandbox with no capability. The result is untrusted:
+   * escape or sanitize it before showing it. `label` tags its log lines.
+   */
+  run(handler: string, input?: unknown, options?: { label?: string }): Promise<unknown>;
 }
 
 // ───────────────────────── createIsolation ─────────────────────────
@@ -405,9 +417,9 @@ export interface Isolation {
    * Interpret other users' data with no capability, in a fresh sandbox per call. With `source`, the wasm tier
    * (recommended for parsers that are pure JavaScript); with `module`, the cell tier (or `tier: 'process'`).
    */
-  transformer(options: { tier?: 'wasm' } & WasmPoolOptions): Transformer<WasmPool>;
-  transformer(options: { tier?: 'cell' } & CellPoolOptions): Transformer<CellPool>;
-  transformer(options: { tier: 'process' } & SandboxPoolOptions): Transformer<SandboxPool>;
+  transformer(options: TransformerExtras & { tier?: 'wasm' } & WasmPoolOptions): Transformer<WasmPool>;
+  transformer(options: TransformerExtras & { tier?: 'cell' } & CellPoolOptions): Transformer<CellPool>;
+  transformer(options: TransformerExtras & { tier: 'process' } & SandboxPoolOptions): Transformer<SandboxPool>;
   /** Close every pool created here. */
   close(): Promise<void>;
 }

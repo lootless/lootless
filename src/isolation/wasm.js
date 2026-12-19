@@ -45,6 +45,7 @@ export class WasmPool {
   #closed = false;
   #report;
   #emit;
+  #emitOwn;
   #handlers = null; // Set of handler names, from the first runner that loaded the file
   #failure = null; // log lines of the last load failure reported by a runner
   #expected = new Map(); // handler name → routes that use it
@@ -70,7 +71,10 @@ export class WasmPool {
       timeoutMs: positiveInt('wasm.timeoutMs', options.timeoutMs ?? 5_000),
       recycleAfter: positiveInt('wasm.recycleAfter', options.recycleAfter ?? 1_000),
     };
+    // Two budgets: console output from sandboxes (attacker-controlled volume) cannot use up the one for the framework's
+    // own lines (failures, limits, runner output), which stay visible while a payload floods its console
     this.#emit = logBudget(this.#o.log);
+    this.#emitOwn = logBudget(this.#o.log);
     if (this.#cfg.memoryLimit >= 64 * 2 ** 20) throw new Error('[lootless] wasm.memoryLimitMb must be below the 64MB instance cap');
     engineModule(); // verify the engine hash at startup (the runner verifies it again before use)
     this.#issue = issue;
@@ -96,7 +100,7 @@ export class WasmPool {
     for (const s of [child.stdout, child.stderr]) {
       s.on('data', (c) => {
         // runner output shares the sandbox log budget: a compromised runner could otherwise flood the log
-        this.#emit(sanitizeLogText(c.toString('utf8', 0, 4096)).split('\n').filter(Boolean).map((line) => `[wasm#${index}] ${line}`));
+        this.#emitOwn(sanitizeLogText(c.toString('utf8', 0, 4096)).split('\n').filter(Boolean).map((line) => `[wasm#${index}] ${line}`));
       });
     }
     runner.ready = new Promise((resolve, reject) => {
@@ -172,7 +176,7 @@ export class WasmPool {
     const text = this.#failureText(runner.loadError);
     if (text !== this.#failure) {
       this.#failure = text;
-      this.#emit(text.split('\n'));
+      this.#emitOwn(text.split('\n'));
     }
   }
 
@@ -216,7 +220,7 @@ export class WasmPool {
     }
   }
 
-  async run({ user, session, handler, ops, request }) {
+  async run({ user, session, handler, ops, request, label }) {
     if (this.#closed) throw new HttpError(503, 'Service unavailable');
     const runner = this.#pick();
     // A runner that never reports ready (hung, or a compromised sandbox host) must not hold requests forever
@@ -228,16 +232,18 @@ export class WasmPool {
       }),
     ]).finally(() => clearTimeout(startTimer));
     if (runner.loadError) throw new HttpError(500, 'Internal Server Error'); // logged when the runner loaded the file
-    // The capability stays in this process: runners only see op names.
-    const cap = this.#issue({ sub: user.id, sid: session, ops, aud: 'data-broker', ttlMs: this.#cfg.timeoutMs + 1_000 });
+    // The capability stays in this process: runners only see op names. No ops (a transformer): no token at all, and
+    // broker calls are refused here without reaching the broker.
+    const cap = ops.length ? this.#issue({ sub: user.id, sid: session, ops, aud: 'data-broker', ttlMs: this.#cfg.timeoutMs + 1_000 }) : null;
     const id = ++this.#seq;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         runner.pending.delete(id);
         reject(new HttpError(503, 'Service unavailable'));
       }, this.#cfg.timeoutMs + 1_000);
-      runner.pending.set(id, { resolve, reject, timer, cap, session, handler });
-      if (!this.#send(runner, { t: 'req', id, handler, user: { id: user.id }, request })) {
+      runner.pending.set(id, { resolve, reject, timer, cap, session, handler, label: label === undefined ? null : sanitizeLogText(String(label)).slice(0, 100) });
+      // ttl: the runner drops a request that waited past it in its queue instead of running it for nobody
+      if (!this.#send(runner, { t: 'req', id, handler, user: { id: user.id }, request, ttl: this.#cfg.timeoutMs, deadline: Date.now() + this.#cfg.timeoutMs })) {
         clearTimeout(timer);
         runner.pending.delete(id);
         reject(new HttpError(503, 'Service unavailable'));
@@ -252,6 +258,7 @@ export class WasmPool {
     if (m.t === 'call') {
       let reply;
       try {
+        if (!p.cap) throw Object.assign(new Error('no capability'), { status: 403, reason: 'op_not_granted' });
         if (typeof m.args !== 'string' || m.args.length > this.#o.maxMessageBytes) throw Object.assign(new Error('too large'), { status: 413, reason: 'too_large' });
         const value = await this.#broker.call(p.cap, m.op, JSON.parse(m.args), { expectSid: p.session });
         reply = { t: 'ret', id: m.id, callId: m.callId, ok: true, data: JSON.stringify(value === undefined ? null : value) };
@@ -263,15 +270,17 @@ export class WasmPool {
     } else if (m.t === 'res') {
       runner.pending.delete(m.id);
       clearTimeout(p.timer);
-      const tag = `[lootless] wasm ${String(p.handler).slice(0, 100)}`;
+      const tag = `[lootless] wasm ${String(p.handler).slice(0, 100)}${p.label ? ` (${p.label})` : ''}`;
       const out = consoleLines(m.logs).map((l) => `${tag}: ${l}`);
+      const own = [];
       if (m.ok !== true && typeof m.error === 'string') {
         const [message, ...frames] = this.#report.format(m.error);
-        out.push(`${tag} failed: ${message}`, ...frames);
+        own.push(`${tag} failed: ${message}`, ...frames);
       } else if (m.ok !== true && m.limit) {
-        out.push(`${tag} stopped at a limit (cpuMs, memoryLimitMb): ${sanitizeLogText(String(m.limit).slice(0, 80))}`);
+        own.push(`${tag} stopped at a limit (cpuMs, memoryLimitMb): ${sanitizeLogText(String(m.limit).slice(0, 80))}`);
       }
       if (out.length) this.#emit(out);
+      if (own.length) this.#emitOwn(own);
       if (m.ok === true) p.resolve(m.value ?? null);
       else {
         if (m.limit) this.#onEvent({ type: 'wasm_limit', session: p.session, reason: String(m.limit).slice(0, 80) });

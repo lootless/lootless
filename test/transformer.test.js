@@ -45,3 +45,60 @@ test('tier and options are checked', () => {
   assert.throws(() => iso.transformer({ tier: 'wasm', module: './x.js' }), /unknown wasm pool option "module"/);
   assert.throws(() => iso.transformer({ tier: 'gpu', source: './x.js' }), /tier must be/);
 });
+
+// Regressions from an internal audit (2026-12-19) of wasm transformers.
+test('audit: inputs must be JSON and bounded (a huge input ran the runner out of memory, failing other calls)', async () => {
+  const small = iso.transformer({ source: new URL('./fixtures/transform/render.wasm.js', import.meta.url), runners: 1, maxInputBytes: 1000, log() {} });
+  await assert.rejects(small.run('echo', 'x'.repeat(2000)), { status: 413 });
+  assert.equal(await small.run('echo', 'x'.repeat(500)), 'x'.repeat(500));
+  await assert.rejects(small.run('echo', 10n), /must be JSON/);
+  const cyclic = {};
+  cyclic.self = cyclic;
+  await assert.rejects(small.run('echo', cyclic), /must be JSON/);
+  await assert.rejects(small.run('echo', () => 1), /must be JSON/);
+});
+
+test('audit: results lose own __proto__ keys; output: "string" refuses anything else', async () => {
+  const out = await md.run('protoOut');
+  assert.equal(Object.assign({}, out).isAdmin, undefined);
+  assert.equal(out.html, '<p>ok</p>');
+  const strict = iso.transformer({ source: new URL('./fixtures/transform/render.wasm.js', import.meta.url), runners: 1, output: 'string', log() {} });
+  await assert.rejects(strict.run('protoOut'), { status: 500 });
+  assert.equal(await strict.run('echo', 'text'), 'text');
+});
+
+test('audit: a burst of CPU-bound documents does not keep the runner busy after callers gave up', { timeout: 30_000 }, async () => {
+  const t = iso.transformer({ source: new URL('./fixtures/transform/render.wasm.js', import.meta.url), runners: 1, instances: 2, cpuMs: 50, timeoutMs: 400, log() {} });
+  await t.warm();
+  await Promise.allSettled(Array.from({ length: 60 }, () => t.run('spin', 'bomb')));
+  const t0 = Date.now();
+  assert.equal(await t.run('spin', 'fine'), 'ok');
+  assert.ok(Date.now() - t0 < 300, `${Date.now() - t0}ms for the next call`);
+});
+
+test('audit: console floods cannot hide failure lines; labels tag the lines', async () => {
+  const lines = [];
+  const t = iso.transformer({ source: new URL('./fixtures/transform/render.wasm.js', import.meta.url), runners: 1, log: (l) => lines.push(l) });
+  for (let i = 0; i < 12; i++) await t.run('flood');
+  await assert.rejects(t.run('fail', null, { label: 'comment 42' }));
+  assert.ok(lines.some((l) => l.includes('log limit reached')), 'the console budget ran out');
+  assert.ok(lines.some((l) => l === '[lootless] wasm fail (comment 42) failed: Error: IMPORTANT failure'), lines.slice(-3).join('\n'));
+});
+
+test('audit: no token is issued and denied broker calls make no broker events', async () => {
+  const events = [];
+  const iso2 = createIsolation({ env: 'test', onEvent: (e) => events.push(e) });
+  iso2.broker.define('notes.list', { access: 'read', shared: true }, () => []);
+  try {
+    const t = iso2.transformer({ source: new URL('./fixtures/transform/render.wasm.js', import.meta.url), runners: 1, log() {} });
+    assert.ok((await t.run('callBroker')).refused);
+    assert.deepEqual(events.filter((e) => e.type === 'broker_denied'), []);
+  } finally {
+    await iso2.close();
+  }
+});
+
+test('audit: handler names given up front are checked when the file loads', async () => {
+  const t = iso.transformer({ source: new URL('./fixtures/transform/render.wasm.js', import.meta.url), runners: 1, handlers: ['renderMarkdown', 'renderMarkdwon'], log() {} });
+  await assert.rejects(t.warm(), /no handler "renderMarkdwon"/);
+});

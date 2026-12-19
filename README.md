@@ -237,10 +237,13 @@ Tools that keep that capability small:
 ```js
 app.get('/feed', { isolate: { pool, handler: 'renderFeed', ops: ['comments.list'], fresh: true } });
 
-// render.wasm.js: esbuild of `import { marked } from 'marked'; export const renderMarkdown = (ctx) => marked.parse(ctx.body);`
-const md = iso.transformer({ source: new URL('./render.wasm.js', import.meta.url) });
-const html = await md.run('renderMarkdown', comment.text);   // no capability, no persistence, no Node APIs
+// render.wasm.js: `export const renderMarkdown = (ctx) => marked.parse(ctx.body)`, built with
+// esbuild --bundle --format=iife --global-name=handlers --platform=neutral
+const md = iso.transformer({ source: new URL('./render.wasm.js', import.meta.url), output: 'string', handlers: ['renderMarkdown'] });
+const out = await md.run('renderMarkdown', comment.text, { label: `comment ${comment.id}` });   // no capability, no persistence
 ```
+
+The output is whatever the parser made of someone else's data: an attacker decides it if the parser is compromised, and many parsers pass raw HTML through anyway (marked does). Treat it as untrusted: render markdown with raw HTML turned off, or run the result through an allow-list HTML sanitizer in a second, separate transformer call (one in the same sandbox as the parser falls with it), before `unsafeRaw()`; the default nonce CSP is the backstop for what slips through. Inputs must be JSON and are capped (`maxInputBytes`, 1MB by default); results lose own `__proto__` keys, and `output: 'string'` refuses anything but a string. A document that exhausts the CPU budget fails alone, and requests a runner can no longer answer in time are dropped instead of run, but the same malicious comment rendered on every page view costs that budget each time: render on write and store the result, or cache by content hash. Large binary inputs (images) suit the cell tier better. In production, local runners need `unsafeLocal` or the sandbox host (`remote`), as for every tier.
 
 ### Resources: broker ops without hand-written queries
 
@@ -427,7 +430,7 @@ Limits: Shield is a filter, not isolation. A vulnerability whose request looks n
 ## Running
 
 ```bash
-npm test          # 383 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
+npm test          # 389 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
 npm run test:os   # Docker: attack suite against a network-less sandbox host (network and memory isolation)
 npm run bench     # isolation performance
 npm run bench:per-request   # per-request isolation: wasm vs cell vs process

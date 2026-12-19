@@ -50,8 +50,19 @@ function send(m) {
 
 async function handle(m) {
   if (!engines) return send({ t: 'res', id: m.id, ok: false, status: 500 }); // the file did not load (reported at ready)
+  // A bounded queue, and no work for requests the app has given up on: a burst of CPU-bound documents otherwise
+  // queued up behind each other and kept the runner busy long after every caller had timed out
+  // A runner busy with a CPU-bound request reads its messages late, so time since reading is not enough: the app's
+  // own deadline counts too (with a second of slack for a sandbox host whose clock differs a little)
+  const deadline = Math.min(Date.now() + (Number.isFinite(m.ttl) ? m.ttl : cfg.timeoutMs), Number.isFinite(m.deadline) ? m.deadline + 1_000 : Infinity);
+  // the bound is for memory (each waiting request holds its input); dropping expired requests is what keeps it moving
+  if (engines.waiting >= Math.max(256, cfg.instances * 32)) return send({ t: 'res', id: m.id, ok: false, status: 503, limit: 'queue full' });
   const engine = await engines.acquire();
   if (!engine) return send({ t: 'res', id: m.id, ok: false, status: 503 });
+  if (Date.now() > deadline) {
+    engines.release(engine, true);
+    return send({ t: 'res', id: m.id, ok: false, status: 503, limit: 'expired in queue' });
+  }
   let healthy = true;
   try {
     const input = JSON.stringify({ handler: m.handler, user: m.user, request: m.request, seed: seed() });
