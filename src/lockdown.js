@@ -19,7 +19,7 @@
 // and the vault limit what such a bug can take. For a layer enforced by Node itself, start the process with
 // bin/lootless-start (the permission model and flags).
 import module from 'node:module';
-import { readFileSync } from 'node:fs';
+import { readFileSync, realpathSync } from 'node:fs';
 import { constants as osConstants } from 'node:os';
 import { EventEmitter } from 'node:events';
 import { Readable, Writable, Duplex, Transform, Stream } from 'node:stream';
@@ -165,12 +165,27 @@ function denyLoads(allowModules, mode, log) {
   }
 }
 
+/** A .node file inside a node_modules directory (by its real path: a symlink elsewhere does not count). */
+function installedAddon(filename) {
+  if (typeof filename !== 'string' || !filename.endsWith('.node')) return false;
+  try {
+    // Windows passes long-path forms (\\?\C:\...), which realpath does not take
+    const real = realpathSync(filename.replace(/^\\\\\?\\/, ''));
+    return real.endsWith('.node') && real.split(/[\\/]/).includes('node_modules');
+  } catch {
+    return false;
+  }
+}
+
 function denyNative(mode, log) {
   for (const name of ['binding', '_linkedBinding', 'dlopen', '_debugProcess', '_debugEnd', 'execve']) {
     const original = process[name];
     if (typeof original !== 'function') continue;
     define(process, name, {
       [name](...args) {
+        // An addon installed in node_modules may still load (better-sqlite3 loads its binary on first use, after
+        // startup). Planting one there takes writing to node_modules, which read-only code and lootless-start prevent.
+        if (name === 'dlopen' && installedAddon(args[1])) return original.apply(process, args);
         if (mode === 'enforce') throw new Error(`[lootless] lockdown: process.${name} is disabled`);
         report(log, `process.${name} called`);
         return original.apply(process, args);

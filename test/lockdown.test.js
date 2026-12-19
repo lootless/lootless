@@ -331,3 +331,25 @@ describe('[lockdown] lootless-start audit regressions', () => {
     assert.equal(code, 143);
   });
 });
+
+test('[lockdown] an addon installed in node_modules may load after startup; one elsewhere may not', async () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'lootless-addon-'));
+  const { mkdirSync } = await import('node:fs');
+  mkdirSync(path.join(root, 'node_modules', 'pkg'), { recursive: true });
+  writeFileSync(path.join(root, 'node_modules', 'pkg', 'binding.node'), 'not really a binary');
+  writeFileSync(path.join(root, 'planted.node'), 'not really a binary');
+  try {
+    const out = await runScript(`
+      import { lockdown } from ${SRC('lockdown.js')};
+      lockdown();
+      const r = (f) => { try { f(); return 'loaded'; } catch (e) { return /lockdown/.test(e.message) ? 'refused' : 'attempted'; } };
+      console.log(JSON.stringify({
+        installed: r(() => process.dlopen({ exports: {} }, ${JSON.stringify(path.join(root, 'node_modules', 'pkg', 'binding.node'))})),
+        planted: r(() => process.dlopen({ exports: {} }, ${JSON.stringify(path.join(root, 'planted.node'))})),
+      }));`);
+    // 'attempted': lockdown let it through and the loader rejected the fake binary
+    assert.deepEqual(out, { installed: 'attempted', planted: 'refused' });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
