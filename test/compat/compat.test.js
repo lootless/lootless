@@ -14,6 +14,17 @@ const here = (p) => fileURLToPath(new URL(p, import.meta.url));
 const expected = JSON.parse(readFileSync(here('./compat.expected.json'), 'utf8'));
 const START = here('../../bin/lootless-start.js');
 
+const clearPolicy = () => {
+  rmSync(here('./lootless.policy.json'), { force: true });
+  rmSync(here('./lootless.codegen.lock'), { force: true });
+};
+/** policy.compat.json as the project's policy; with record, a lock holding what the probe generates. */
+async function withPolicy(record) {
+  clearPolicy();
+  copyFileSync(here('./policy.compat.json'), here('./lootless.policy.json'));
+  if (record) await run([START, '--codegen', 'record', 'probe.mjs', 'default']);
+}
+
 function run(args, env = process.env) {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, args, { cwd: here('.'), stdio: ['ignore', 'pipe', 'pipe'], env });
@@ -40,12 +51,13 @@ for (const [layer, args] of Object.entries({
 })) {
   const name = { start: 'lootless-start with the default lockdown', policy: 'lootless-start with a policy naming the packages that generate code' }[layer] ?? `lockdown: ${layer}`;
   test(`libraries under ${name} match the expected matrix`, { timeout: 120_000 }, async () => {
-    // policy.compat.json becomes this project's policy for this run only (the other layers run without one)
-    if (layer === 'policy') copyFileSync(here('./policy.compat.json'), here('./lootless.policy.json'));
+    // policy.compat.json becomes this project's policy for this run only (the other layers run without one), and
+    // what the probe generates is recorded first, as an app's tests would record it, then enforced
+    if (layer === 'policy') await withPolicy(true);
     try {
       assert.deepEqual(await run(args), expected[layer]);
     } finally {
-      rmSync(here('./lootless.policy.json'), { force: true });
+      clearPolicy();
     }
   });
 }
@@ -54,10 +66,20 @@ test('with a policy, only lodash _.template still needs code generation everywhe
   assert.deepEqual(Object.entries(expected.policy).filter(([, v]) => v !== 'ok'), [['lodash: template', 'refused']]);
 });
 
-test('a template injection in an allowed engine (ejs) reaches neither process, nor the module loader, nor the main Function', { timeout: 60_000 }, async () => {
-  copyFileSync(here('./policy.compat.json'), here('./lootless.policy.json'));
+test('a template injection in an allowed engine (ejs) is a source never recorded: refused before it becomes code', { timeout: 120_000 }, async () => {
+  await withPolicy(true);
   try {
-    assert.deepEqual(await run([START, 'ssti.mjs']), {
+    const out = await run([START, 'ssti.mjs']);
+    assert.deepEqual(Object.entries(out).filter(([, v]) => v !== 'refused'), []);
+  } finally {
+    clearPolicy();
+  }
+});
+
+test('injected code that reaches the realm (--codegen report) still finds neither process, nor the module loader, nor the main Function', { timeout: 60_000 }, async () => {
+  await withPolicy(false);
+  try {
+    assert.deepEqual(await run([START, '--codegen', 'report', 'ssti.mjs']), {
       globalProcess: 'undefined',
       requireInRealm: 'undefined',
       viaThis: 'refused',
@@ -69,7 +91,7 @@ test('a template injection in an allowed engine (ejs) reaches neither process, n
       stackTrace: 'no receivers',
     });
   } finally {
-    rmSync(here('./lootless.policy.json'), { force: true });
+    clearPolicy();
   }
 });
 

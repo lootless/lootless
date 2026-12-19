@@ -18,18 +18,25 @@
 //   --allow-code-generation    eval / new Function (libraries that compile templates or validators)
 //   --allow-proto              the __proto__ accessor (old libraries)
 //
+// With a policy that names packages in allow.codeGeneration, they compile only code recorded in lootless.codegen.lock
+// (src/codegen-lock.js); one more option:
+//   --codegen record           run the app (or its tests) and add what it generates to lootless.codegen.lock
+//   --codegen report           allow code that is not recorded, and say so on stderr (a first deploy)
+//   --codegen enforce          the default: refuse it
+//
 // The permission model does not cover the network, and Node does not claim it as a boundary against code already
 // running in the process; it removes the usual next steps after a bug: a shell, a web shell on disk, reading files
 // outside the project. The V8 flag stops eval and Function; lockdown() (app.listen) refuses Module._compile on strings
 // and code from writable directories, which it learns from LOOTLESS_WRITABLE, and makes new vm contexts refuse eval and
 // Function too (Node allows them in every new context, whatever the flag). vm itself is not refused: lootless-check finds it.
 import { spawn } from 'node:child_process';
-import { existsSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { constants as osConstants } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { projectRoot, isTop } from '../src/project.js';
 import { findPolicy, loadPolicy } from '../src/policy.js';
+import { LOCK_FILE, readLock, lockText } from '../src/codegen-lock.js';
 
 // node-gyp-build and detect-libc read these to choose a prebuilt binary, and fail when they cannot (permission errors
 // are not 'missing')
@@ -39,13 +46,14 @@ const fail = (message) => {
   process.stderr.write(`[lootless-start] ${message}\n`);
   process.exit(2);
 };
-const usage = () => fail('usage: lootless-start [--root dir] [--allow-write dir] [--allow-read path] [--allow-child-process] [--allow-worker] [--allow-addons] [--allow-code-generation] [--allow-proto] app.js [args...]');
+const usage = () => fail('usage: lootless-start [--codegen record|report|enforce] [--root dir] [--allow-write dir] [--allow-read path] [--allow-child-process] [--allow-worker] [--allow-addons] [--allow-code-generation] [--allow-proto] app.js [args...]');
 
 const argv = process.argv.slice(2);
 const writes = [];
 const reads = [];
 const on = new Set();
 let rootOption = null;
+let codegen = null;
 let i = 0;
 for (; i < argv.length; i++) {
   const a = argv[i];
@@ -55,6 +63,9 @@ for (; i < argv.length; i++) {
     if (!existsSync(v)) fail(`${a}: ${v} does not exist`);
     if (a === '--root') rootOption = realpathSync(v);
     else (a === '--allow-write' ? writes : reads).push(realpathSync(v));
+  } else if (a === '--codegen') {
+    codegen = argv[++i];
+    if (!['record', 'report', 'enforce'].includes(codegen)) fail('--codegen: record, report, or enforce');
   } else if (FLAGS.has(a)) on.add(a);
   else if (a.startsWith('--')) usage();
   else break;
@@ -83,6 +94,18 @@ if (policyFile) {
   if (policy.worker) on.add('--allow-worker');
   if (policy.proto) on.add('--allow-proto');
   if (policy.codeGenerationEverywhere) on.add('--allow-code-generation');
+}
+const realm = policy && policy.codeGeneration.length > 0 && !policy.codeGenerationEverywhere;
+if (codegen && !realm) fail('--codegen: the policy names no packages in allow.codeGeneration');
+let lock = null;
+if (realm) {
+  try {
+    lock = readLock(policy.dir);
+  } catch (e) {
+    fail(e.message);
+  }
+  if (!lock && (codegen ?? 'enforce') === 'enforce') process.stderr.write(`[lootless-start] no ${LOCK_FILE}: the packages in allow.codeGeneration will be refused every source; record what the app generates with --codegen record\n`);
+  if (codegen === 'record' || codegen === 'report') process.stderr.write(`[lootless-start] --codegen ${codegen}: code not in ${LOCK_FILE} is allowed (development only)\n`);
 }
 
 const root = rootOption ?? projectRoot(main);
@@ -125,6 +148,11 @@ if (policy) env.LOOTLESS_POLICY = policy.file;
 else delete env.LOOTLESS_POLICY;
 if (policy) env.LOOTLESS_PRELOAD = '1';
 else delete env.LOOTLESS_PRELOAD;
+delete env.LOOTLESS_CODEGEN;
+delete env.LOOTLESS_CODEGEN_FD;
+if (realm) env.LOOTLESS_CODEGEN = codegen ?? 'enforce';
+// recorded hashes come back on a pipe, and this process writes the lock: the app gets no write access to it
+if (codegen === 'record') env.LOOTLESS_CODEGEN_FD = '3';
 if (env.NODE_OPTIONS) {
   const kept = env.NODE_OPTIONS.split(/\s+/).filter((o) => o && !/^--(permission|experimental-permission|allow-)/.test(o));
   if (kept.length !== env.NODE_OPTIONS.split(/\s+/).filter(Boolean).length) process.stderr.write('[lootless-start] ignoring permission options in NODE_OPTIONS\n');
@@ -132,7 +160,36 @@ if (env.NODE_OPTIONS) {
   else delete env.NODE_OPTIONS;
 }
 
-const child = spawn(process.execPath, [...flags, main, ...argv.slice(i + 1)], { stdio: 'inherit', env });
+const child = spawn(process.execPath, [...flags, main, ...argv.slice(i + 1)], { stdio: codegen === 'record' ? ['inherit', 'inherit', 'inherit', 'pipe'] : 'inherit', env });
+const recorded = new Map();
+let recordedDone = Promise.resolve();
+if (codegen === 'record') {
+  let pending = '';
+  recordedDone = new Promise((resolve) => {
+    child.stdio[3].setEncoding('utf8');
+    child.stdio[3].on('data', (chunk) => {
+      pending += chunk;
+      const lines = pending.split('\n');
+      pending = lines.pop();
+      for (const line of lines) {
+        const [h, pkg] = line.split('\t');
+        if (/^[0-9a-f]{64}$/.test(h) && pkg) recorded.set(h, pkg);
+      }
+    });
+    child.stdio[3].on('close', resolve);
+  });
+}
+/** --codegen record: add what the app generated to the lock (kept sorted, so a review sees added lines). */
+function writeRecorded() {
+  const sources = new Map(lock ?? []);
+  let added = 0;
+  for (const [h, pkg] of recorded) {
+    if (!sources.has(h)) added++;
+    sources.set(h, sources.get(h) ?? pkg);
+  }
+  if (added) writeFileSync(path.join(policy.dir, LOCK_FILE), lockText(sources));
+  process.stderr.write(`[lootless-start] --codegen record: ${added} new source${added === 1 ? '' : 's'} in ${LOCK_FILE} (${sources.size} in all)\n`);
+}
 // Forward termination signals to the app. Ctrl+C in a terminal already reaches it through the process group, so
 // SIGINT is forwarded only when there is no terminal (a second SIGINT could cut its graceful shutdown short).
 const forwarded = ['SIGTERM', 'SIGHUP', ...(process.stdin.isTTY ? [] : ['SIGINT'])];
@@ -147,7 +204,12 @@ for (const sig of forwarded) {
   }
 }
 if (process.stdin.isTTY) process.on('SIGINT', () => {}); // the app handles Ctrl+C; wait for it to exit
-child.on('exit', (code, signal) => {
+child.on('exit', async (code, signal) => {
+  if (codegen === 'record') {
+    // a process the app started may hold the pipe open after the app exits: wait for the rest briefly, not for it
+    await Promise.race([recordedDone, new Promise((resolve) => setTimeout(resolve, 2000).unref())]);
+    writeRecorded();
+  }
   if (signal) {
     // exit like the app did (128 + signal number), so supervisors see the signal and not a clean exit
     for (const [sig, h] of handlers) process.off(sig, h);

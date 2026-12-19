@@ -1,79 +1,134 @@
 // What lootless-start runs before the app when it has a lootless.policy.json (--import): native addons only from the
-// packages in allow.addons, from the first line, and code generation for the packages in allow.codeGeneration only.
+// packages in allow.addons, from the first line, and code generation for the packages in allow.codeGeneration only,
+// and of known code only.
 //
 // Code generation: V8's --disallow-code-generation-from-strings stays on for the whole process. This module makes one
 // realm (a vm context) whose Function may turn strings into code and, as each module of a named package loads, gives
 // that module a Function of that realm in place of the global one. Every other module keeps the global Function, which
 // V8 refuses.
 //
-// What runs in the realm sees the realm's globals, not Node's: no process, no require, no Buffer, and no import():
-// code compiled there has no module loader: V8 resolves import() against the script that called the compiling
-// function, so Function, eval, and the constructors of async and generator functions in the realm are wrappers
-// compiled with a loader that refuses, whoever calls them. A template injection in an allowed engine reaches
-// only objects passed in from the main context, whose Function V8 refuses. Error.prepareStackTrace, which V8 calls
-// for errors of every realm, gets call sites without getThis() and getFunction(), so it cannot hand over a frame's
-// receiver (the main global, in sloppy code). It is not a sandbox: code there can call what it is given, and from a
-// sloppy function of the app it can walk .caller to that function and its arguments.
+// Known code only: the realm compiles a string only when its hash is in lootless.codegen.lock (src/codegen-lock.js),
+// which lootless-start --codegen record writes from what the app generates. A template engine, a schema compiler, or a
+// router generates the same source for the same input; a template injection is a source never seen, and is refused
+// before it becomes code. That is the guarantee. What follows limits what code in the realm can do; it holds only in
+// part against code an attacker got there (under --codegen record or report, or a source recorded from an attack).
 //
-// How a module gets it: its source is rewritten as it loads. A CommonJS module is wrapped (on its first and after its
-// last line, so line numbers do not move) as `(function (Function) { ... }).call(this, take("<token>"))`; an ES module
-// gets `const Function = take("<token>")` on its first line. Tokens are random, issued per module, used once, and
-// only by the file they were issued for: take() checks its caller. Only the identifier Function is replaced: a package
-// that takes it from globalThis (lodash's _.template) or uses eval directly still meets V8's refusal; an ES module
-// that declares its own Function does not load.
+// What runs in the realm sees the realm's globals, not Node's: no process, no require, no Buffer, and no import():
+// Function, eval, and the constructors of async and generator functions in the realm are wrappers compiled with a
+// loader that refuses, whoever calls them. Its global bindings cannot be replaced (V8 reads Error.prepareStackTrace
+// through the realm's Error) and its prototypes cannot be extended. Error.prepareStackTrace, which V8 calls for
+// errors of every realm, gets call sites without getThis() and getFunction(). It is not a sandbox: objects the app
+// passes in (a template's data and helpers) lead to the main realm's built-ins, and code there could change them.
+// This module and the policy code use built-ins captured at startup (src/primordials.js), so their own checks do not
+// change with them; the app's code and other libraries would. Untrusted templates belong in a separate isolate (the
+// wasm transformer).
+//
+// How a module gets the realm's Function: its source is rewritten as it loads. A CommonJS module is wrapped (on its
+// first and after its last line, so line numbers do not move) as `(function (Function) { ... }).call(this,
+// take("<token>"))`; an ES module gets `const Function = take("<token>")` on its first line. Tokens are random, issued
+// per module, used once, and only by the file they were issued for: take() checks its caller. Only the identifier
+// Function is replaced: a package that takes it from globalThis (lodash's _.template) or uses eval directly still meets
+// V8's refusal; an ES module that declares its own Function does not load.
 //
 // Objects made by generated code belong to the realm: better-sqlite3's rows are plain objects whose prototype is the
 // realm's Object.prototype (row instanceof Object is false; JSON, spread, and property access are unchanged).
 import module from 'node:module';
 import vm from 'node:vm';
+import { realpathSync, writeSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { loadPolicy, packageOf, canonical } from './policy.js';
 import { limitAddons } from './lockdown.js';
+import { LOCK_FILE, readLock, rootForms, sourceHash } from './codegen-lock.js';
+import {
+  ReflectApply,
+  ObjectDefineProperty,
+  ObjectFreeze,
+  ObjectGetPrototypeOf,
+  ObjectGetOwnPropertyNames,
+  JSONStringify,
+  SymbolFor,
+  ErrorCaptureStackTrace,
+  MainError,
+  StringPrototypeCharCodeAt,
+  StringPrototypeEndsWith,
+  StringPrototypeIncludes,
+  StringPrototypeIndexOf,
+  StringPrototypeSlice,
+  StringPrototypeStartsWith,
+  RegExpPrototypeExec,
+  MapPrototypeGet,
+  MapPrototypeSet,
+  MapPrototypeHas,
+  MapPrototypeDelete,
+  SetPrototypeHas,
+  SetPrototypeAdd,
+  WeakMapPrototypeGet,
+  WeakMapPrototypeSet,
+  WeakMapPrototypeHas,
+  BufferPrototypeToString,
+  TextDecoderPrototypeDecode,
+  SafeMap,
+  SafeSet,
+  SafeWeakMap,
+  SafeTextDecoder,
+  arrayOf,
+} from './primordials.js';
 
 const SELF = import.meta.url;
-const tokens = new Map(); // token → the file it was issued for, until used
+const SELF_PATH = fileURLToPath(SELF);
+const tokens = new SafeMap(); // token → the file it was issued for, until used
+const rewritten = new SafeMap(); // file → the source the loader got for it (lockdown's Module._compile check accepts it)
+const decoder = new SafeTextDecoder();
 let realmFunction = null;
-let rawCallSites = false; // take() reads its caller's file
+let rawCallSites = false; // take() and the recorder read callers' files
+const rawSites = (_, sites) => sites;
 
 const refuseImport = () => {
-  throw Object.assign(new Error('[lootless] import() is not available to generated code'), { code: 'ERR_LOOTLESS_IMPORT_REFUSED' });
+  throw ObjectDefineProperty(new MainError('[lootless] import() is not available to generated code'), 'code', { value: 'ERR_LOOTLESS_IMPORT_REFUSED' });
 };
 
-/** The file calling the function that calls this (take's caller), from V8's call sites. */
-function callerFile(fn) {
+/** The call sites above fn (all of them when fn is undefined), at most `limit`, raw (past the guard). */
+function callSitesAbove(fn, limit) {
   const holder = {};
+  const before = MainError.stackTraceLimit;
   rawCallSites = true;
   try {
-    Error.captureStackTrace(holder, fn);
-    const site = holder.stack?.[0];
-    const name = site?.getFileName?.() ?? null;
-    return name?.startsWith('file:') ? fileURLToPath(name) : name;
+    // a stackTraceLimit of 0 set by other code would leave no frames: take() would refuse every module
+    MainError.stackTraceLimit = limit;
+    ErrorCaptureStackTrace(holder, fn);
+    return holder.stack;
   } finally {
     rawCallSites = false;
+    MainError.stackTraceLimit = before;
   }
 }
 
+const fileOf = (site) => {
+  const name = site ? site.getFileName() : null;
+  return typeof name === 'string' && StringPrototypeStartsWith(name, 'file:') ? fileURLToPath(name) : name;
+};
+
 /** A Function of the code-generation realm, for the module whose rewritten source holds this token; once. */
 export function take(token) {
-  const file = typeof token === 'string' ? tokens.get(token) : undefined;
-  const caller = (() => {
-    try {
-      return canonical(callerFile(take));
-    } catch {
-      return null;
-    }
-  })();
+  const file = typeof token === 'string' ? MapPrototypeGet(tokens, token) : undefined;
+  let caller = null;
+  try {
+    const sites = callSitesAbove(take, 1);
+    caller = canonical(fileOf(sites[0]));
+  } catch {
+    caller = null;
+  }
   if (!file || caller !== file) throw new EvalError('[lootless] code generation: not a module of a package in allow.codeGeneration');
-  tokens.delete(token);
+  MapPrototypeDelete(tokens, token);
   return realmFunction;
 }
 
 /** Where a statement can go on the first line: after a hashbang and, for CommonJS, after the directive prologue. */
 function insertAt(src, commonjs) {
-  let at = src.charCodeAt(0) === 0xfeff ? 1 : 0;
-  if (src.startsWith('#!', at)) {
-    const nl = src.indexOf('\n', at);
+  let at = StringPrototypeCharCodeAt(src, 0) === 0xfeff ? 1 : 0;
+  if (StringPrototypeStartsWith(src, '#!', at)) {
+    const nl = StringPrototypeIndexOf(src, '\n', at);
     at = nl === -1 ? src.length : nl + 1;
   }
   if (commonjs) {
@@ -82,11 +137,15 @@ function insertAt(src, commonjs) {
     re.lastIndex = at;
     let m;
     let end = at;
-    while ((m = re.exec(src))) {
+    let strict = false;
+    while ((m = RegExpPrototypeExec(re, src))) {
       end = re.lastIndex;
-      if (m[1]) break;
+      if (m[1]) {
+        strict = true;
+        break;
+      }
     }
-    if (/(['"])use strict\1/.test(src.slice(at, end))) at = end;
+    if (strict) at = end;
   }
   return at;
 }
@@ -105,120 +164,249 @@ function looksCommonJS(src) {
 /**
  * Error.prepareStackTrace, as V8 calls it for errors of any realm, without the frames' receivers and functions: a
  * sloppy frame's receiver is the main global. Libraries that read call sites (depd, source-map-support, callsites)
- * keep file names, lines, and function names.
+ * keep file names, lines, and function names. Built from captured functions only: it runs for every error.
  */
 function guardStackTraces() {
-  const METHODS = Object.getOwnPropertyNames(Object.getPrototypeOf(callSitesOf()[0] ?? {})).filter((n) => n !== 'constructor' && n !== 'getThis' && n !== 'getFunction');
-  const wrappers = new WeakMap(); // wrapper → the function it wraps
-  let user;
-  const safeSite = (site) => {
-    const out = { getThis: () => undefined, getFunction: () => undefined };
-    for (const m of METHODS) if (typeof site[m] === 'function') out[m] = site[m].bind(site);
-    out.toString = () => site.toString();
-    return out;
-  };
+  const sample = callSitesOf()[0];
+  const proto = sample ? ObjectGetPrototypeOf(sample) : null;
+  const names = proto ? ObjectGetOwnPropertyNames(proto) : [];
+  const siteOf = new SafeWeakMap(); // our call site → V8's
+  // a class, not a plain object: libraries copy a call site's methods from its prototype (source-map-support), and a
+  // plain object's prototype is Object.prototype, whose __proto__ throws under --disable-proto=throw
+  class CallSite {}
+  const methods = CallSite.prototype;
+  const method = (name, fn) => ObjectDefineProperty(methods, name, { value: fn, writable: true, configurable: true });
+  for (let i = 0; i < names.length; i++) {
+    const name = names[i];
+    const original = proto[name];
+    if (name === 'constructor' || name === 'getThis' || name === 'getFunction' || typeof original !== 'function') continue;
+    method(name, {
+      [name]() {
+        return ReflectApply(original, WeakMapPrototypeGet(siteOf, this), []);
+      },
+    }[name]);
+  }
+  method('getThis', function getThis() {});
+  method('getFunction', function getFunction() {});
+  const wrappers = new SafeWeakMap(); // wrapper → the function it wraps
   const wrap = (fn) => {
     const w = function prepareStackTrace(error, sites) {
-      return fn(error, sites.map(safeSite));
+      const safe = arrayOf(sites.length, (i) => {
+        const s = new CallSite();
+        WeakMapPrototypeSet(siteOf, s, sites[i]);
+        return s;
+      });
+      return ReflectApply(fn, this, [error, safe]);
     };
-    wrappers.set(w, fn);
+    WeakMapPrototypeSet(wrappers, w, fn);
     return w;
   };
   let current;
-  Object.defineProperty(Error, 'prepareStackTrace', {
+  ObjectDefineProperty(MainError, 'prepareStackTrace', {
     configurable: false,
     enumerable: false,
     get() {
-      if (rawCallSites) return (_, sites) => sites;
-      return current;
+      return rawCallSites ? rawSites : current;
     },
     set(v) {
       // a library restoring the value it read gets back exactly what it had
-      user = wrappers.get(v) ?? v;
-      current = wrappers.has(v) || typeof v !== 'function' ? v : wrap(v);
+      current = typeof v !== 'function' || WeakMapPrototypeHas(wrappers, v) ? v : wrap(v);
     },
   });
 }
 
 function callSitesOf() {
   const holder = {};
-  const before = Error.prepareStackTrace;
-  Error.prepareStackTrace = (_, sites) => sites;
+  const before = MainError.prepareStackTrace;
+  MainError.prepareStackTrace = rawSites;
   try {
-    Error.captureStackTrace(holder);
+    ErrorCaptureStackTrace(holder);
     return holder.stack;
   } finally {
-    Error.prepareStackTrace = before;
+    MainError.prepareStackTrace = before;
   }
 }
 
-function installRealm(packages, root) {
-  const realm = vm.createContext({}, { codeGeneration: { strings: true, wasm: false }, importModuleDynamically: refuseImport });
+/**
+ * What the realm asks before it compiles a string: '' to go ahead, or why not. Never throws and returns only strings:
+ * a main-realm object or error handed to the realm would lead to the main realm's built-ins.
+ */
+function makeCheck({ mode, known, forms, packages, root, record }) {
+  const seen = new SafeSet();
+  const packageOfCaller = () => {
+    try {
+      const sites = callSitesAbove(undefined, 40);
+      for (let i = 0; i < sites.length; i++) {
+        const f = fileOf(sites[i]);
+        if (typeof f !== 'string' || !StringPrototypeIncludes(f, 'node_modules')) continue;
+        const pkg = packageOf(canonical(f), root);
+        if (pkg && SetPrototypeHas(packages, pkg)) return pkg;
+      }
+    } catch {}
+    return 'unknown';
+  };
+  return function check(kind, source) {
+    try {
+      const h = sourceHash(kind, source, forms);
+      if (MapPrototypeHas(known, h)) return '';
+      if (mode === 'enforce') {
+        return `[lootless] code generation: this source is not in ${LOCK_FILE} (sha256 ${StringPrototypeSlice(h, 0, 12)}). If the app generated it (a new template, schema, or route), record it with lootless-start --codegen record and review the change to ${LOCK_FILE}`;
+      }
+      if (!SetPrototypeHas(seen, h)) {
+        SetPrototypeAdd(seen, h);
+        const pkg = packageOfCaller();
+        if (mode === 'record') record(`${h}\t${pkg}\n`);
+        else writeSync(2, `[lootless] code generation (report): a source from ${pkg} is not in ${LOCK_FILE} (sha256 ${StringPrototypeSlice(h, 0, 12)}); enforced, it would be refused\n`);
+      }
+      return '';
+    } catch {
+      return '[lootless] code generation: refused';
+    }
+  };
+}
+
+function installRealm(packages, root, check) {
+  // DONT_CONTEXTIFY: an ordinary global object, not one backed by a main-realm object (whose prototype chain led to
+  // the main Object)
+  const realm = vm.createContext(vm.constants.DONT_CONTEXTIFY, { codeGeneration: { strings: true, wasm: false }, importModuleDynamically: refuseImport });
   // lootless-ignore vm: fixed source, run once at startup in the realm this module makes
-  const wrapper = new vm.Script(
-    `(() => {
+  const setup = new vm.Script(
+    `(function setup(check) {
+      'use strict';
       const R = Reflect;
-      const fixed = (o, k, value) => Object.defineProperty(o, k, { value, writable: false, configurable: false, enumerable: false });
+      const construct = R.construct, apply = R.apply, define = R.defineProperty, ownKeys = R.ownKeys, describe = R.getOwnPropertyDescriptor;
+      const preventExtensions = Object.preventExtensions;
+      const Refusal = EvalError;
+      const fixed = (o, k, value) => define(o, k, { value, writable: false, configurable: false, enumerable: false });
+      // each argument becomes a string once, here: what is checked is what compiles
+      const strings = (args) => {
+        const list = [];
+        let joined = '';
+        for (let i = 0; i < args.length; i++) {
+          const s = '' + args[i];
+          define(list, i, { value: s, writable: true, enumerable: true, configurable: true });
+          joined += (i ? '\\u0000' : '') + s;
+        }
+        return { list, joined };
+      };
       // Function, AsyncFunction, GeneratorFunction, AsyncGeneratorFunction: each reachable as the constructor of a
       // function of its kind, and called from anywhere (a template engine calls new AsyncFunction(...) itself)
       const natives = [Function, (async function () {}).constructor, (function* () {}).constructor, (async function* () {}).constructor];
-      const wrapped = natives.map((F) => {
-        const W = function (...args) { return new.target ? R.construct(F, args, new.target === W ? F : new.target) : R.apply(F, undefined, args); };
+      const kinds = ['Function', 'AsyncFunction', 'GeneratorFunction', 'AsyncGeneratorFunction'];
+      const wrapped = [];
+      for (let k = 0; k < natives.length; k++) {
+        const F = natives[k], kind = kinds[k];
+        const W = function (...args) {
+          const s = strings(args);
+          const refused = check(kind, s.joined);
+          if (refused !== '') throw new Refusal(refused);
+          return new.target ? construct(F, s.list, new.target === W ? F : new.target) : apply(F, undefined, s.list);
+        };
         fixed(W, 'name', F.name);
         fixed(W, 'prototype', F.prototype);
         fixed(F.prototype, 'constructor', W);
-        return W;
-      });
-      fixed(globalThis, 'Function', wrapped[0]);
+        define(wrapped, k, { value: W, writable: false, enumerable: true, configurable: false });
+      }
       // eval too (indirect from here: generated code's direct eval sees globals, not its own locals)
       const E = globalThis.eval;
-      fixed(globalThis, 'eval', function eval(src) { return E(src); });
-      for (const C of [Object, Function, Array, String, Number, Boolean, Symbol, BigInt, Date, RegExp, Error, Promise, Map, Set, WeakMap, WeakSet]) Object.preventExtensions(C.prototype);
-      for (const W of wrapped) Object.preventExtensions(W.prototype);
+      const evalWrapper = function (src) {
+        if (typeof src !== 'string') return src;
+        const refused = check('eval', src);
+        if (refused !== '') throw new Refusal(refused);
+        return E(src);
+      };
+      fixed(evalWrapper, 'name', 'eval');
+      fixed(globalThis, 'Function', wrapped[0]);
+      fixed(globalThis, 'eval', evalWrapper);
+      const protos = [Object, Function, Array, String, Number, Boolean, Symbol, BigInt, Date, RegExp, Error, Promise, Map, Set, WeakMap, WeakSet];
+      for (let i = 0; i < protos.length; i++) preventExtensions(protos[i].prototype);
+      for (let i = 0; i < wrapped.length; i++) preventExtensions(wrapped[i].prototype);
       fixed(Error, 'prepareStackTrace', undefined);
+      // every global binding stays what it is: V8 reads Error.prepareStackTrace through the realm's Error, and code
+      // compiled later reads JSON, Object, Array from here
+      const keys = ownKeys(globalThis);
+      for (let i = 0; i < keys.length; i++) {
+        const d = describe(globalThis, keys[i]);
+        if (!d.configurable) continue;
+        if ('value' in d) define(globalThis, keys[i], { value: d.value, writable: false, enumerable: d.enumerable, configurable: false });
+        else define(globalThis, keys[i], { get: d.get, set: d.set, enumerable: d.enumerable, configurable: false });
+      }
       return wrapped[0];
-    })()`,
+    })`,
     { importModuleDynamically: refuseImport },
   );
-  realmFunction = wrapper.runInContext(realm);
+  realmFunction = setup.runInContext(realm)(check);
   guardStackTraces();
   module.registerHooks({
     load(url, context, next) {
       const r = next(url, context);
-      if (r.source == null || !url.startsWith('file:')) return r;
-      let file = fileURLToPath(url);
-      if (!file.includes('node_modules')) return r;
+      if (r.source == null || typeof url !== 'string' || !StringPrototypeStartsWith(url, 'file:')) return r;
+      const loaded = fileURLToPath(url);
+      if (!StringPrototypeIncludes(loaded, 'node_modules')) return r;
+      let file;
       try {
-        file = canonical(file); // the form packageOf compares with the policy's (Windows short names)
+        file = canonical(loaded); // the form packageOf compares with the policy's (Windows short names)
       } catch {
         return r;
       }
       const pkg = packageOf(file, root);
-      if (!pkg || !packages.has(pkg)) return r;
-      const src = typeof r.source === 'string' ? r.source : Buffer.from(r.source).toString('utf8');
+      if (!pkg || !SetPrototypeHas(packages, pkg)) return r;
+      const src = typeof r.source === 'string' ? r.source : TextDecoderPrototypeDecode(decoder, r.source);
       const format = r.format ?? context.format;
-      const commonjs = format === 'commonjs' || ((format == null || format === 'commonjs-typescript') && !url.endsWith('.mjs') && (url.endsWith('.cjs') || looksCommonJS(src)));
+      const commonjs =
+        format === 'commonjs' ||
+        ((format == null || format === 'commonjs-typescript') && !StringPrototypeEndsWith(url, '.mjs') && (StringPrototypeEndsWith(url, '.cjs') || looksCommonJS(src)));
       if (!commonjs && format !== 'module' && format != null) return r;
-      const token = randomBytes(24).toString('base64url');
-      tokens.set(token, file);
+      const token = BufferPrototypeToString(randomBytes(24), 'base64url');
+      MapPrototypeSet(tokens, token, file);
       const at = insertAt(src, commonjs);
+      const head = StringPrototypeSlice(src, 0, at);
+      const rest = StringPrototypeSlice(src, at);
       if (commonjs) {
-        const take = `require(${JSON.stringify(fileURLToPath(SELF))}).take(${JSON.stringify(token)})`;
+        const takeCall = `require(${JSONStringify(SELF_PATH)}).take(${JSONStringify(token)})`;
         // the leading ; ends a directive written without one ("use strict" followed by a line break)
-        return { ...r, source: `${src.slice(0, at)};(function (Function) {${src.slice(at)}\n}).call(this, ${take});` };
+        const source = `${head};(function (Function) {${rest}\n}).call(this, ${takeCall});`;
+        MapPrototypeSet(rewritten, loaded, source);
+        return { ...r, source };
       }
-      return { ...r, format: format ?? 'module', source: `${src.slice(0, at)}import { take as __lootlessTake } from ${JSON.stringify(SELF)}; const Function = __lootlessTake(${JSON.stringify(token)});${src.slice(at)}` };
+      return { ...r, format: format ?? 'module', source: `${head}import { take as __lootlessTake } from ${JSONStringify(SELF)}; const Function = __lootlessTake(${JSONStringify(token)});${rest}` };
     },
+  });
+  // lockdown refuses Module.prototype._compile on anything but the file's own content; a CommonJS module of an allowed
+  // package required after lockdown (lazily, by a route) compiles the source above
+  ObjectDefineProperty(globalThis, SymbolFor('lootless.rewritten'), {
+    value: ObjectFreeze({ has: (file, content) => typeof file === 'string' && MapPrototypeGet(rewritten, file) === content }),
+    writable: false,
+    enumerable: false,
+    configurable: false,
   });
 }
 
 // Installed only when lootless-start preloads this module (it sets the marker, which is removed here): imported later,
 // by the app or by an import() of input, it installs nothing
 const preloaded = process.env.LOOTLESS_PRELOAD === '1';
+const mode = process.env.LOOTLESS_CODEGEN || 'enforce';
+const recordFd = Number(process.env.LOOTLESS_CODEGEN_FD);
 delete process.env.LOOTLESS_PRELOAD;
+delete process.env.LOOTLESS_CODEGEN;
+delete process.env.LOOTLESS_CODEGEN_FD;
 if (preloaded && process.env.LOOTLESS_POLICY) {
   const policy = loadPolicy(process.env.LOOTLESS_POLICY);
   limitAddons(policy.addons.map((a) => a.package), policy.dir);
-  const packages = new Set(policy.codeGeneration.map((c) => c.package));
-  if (packages.size && !policy.codeGenerationEverywhere) installRealm(packages, policy.dir);
+  const packages = new SafeSet(policy.codeGeneration.map((c) => c.package));
+  if (packages.size && !policy.codeGenerationEverywhere) {
+    if (mode !== 'enforce' && mode !== 'report' && mode !== 'record') throw new Error(`[lootless] LOOTLESS_CODEGEN: unknown mode ${mode}`);
+    const known = readLock(policy.dir) ?? new SafeMap();
+    // the root as the app may spell it (a Windows short name), as well as canonical
+    let asGiven = policy.dir;
+    try {
+      asGiven = realpathSync(policy.dir);
+    } catch {}
+    const record = (line) => {
+      try {
+        writeSync(recordFd, line);
+      } catch {}
+    };
+    installRealm(packages, policy.dir, makeCheck({ mode, known, forms: rootForms([policy.dir, asGiven]), packages, root: policy.dir, record }));
+  }
 }

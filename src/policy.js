@@ -28,6 +28,8 @@
 import { readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { projectRoot, isTop } from './project.js';
+import { StringPrototypeSplit, StringPrototypeStartsWith } from './primordials.js';
+import { LOCK_FILE } from './codegen-lock.js';
 
 export const POLICY_FILE = 'lootless.policy.json';
 const PACKAGE_NAME = /^(@[a-z0-9][\w.-]*\/)?[a-z0-9][\w.-]*$/;
@@ -91,9 +93,10 @@ export function findPolicy(from) {
  * A node_modules folder anywhere else (a package's vendor/node_modules/bcrypt) does not make a package of that name.
  */
 export function packageOf(file, root) {
+  // primordials: this runs in the module load hook, inside whatever code is loading a module
   const rel = path.relative(root, file);
-  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return null;
-  const parts = rel.split(path.sep);
+  if (!rel || StringPrototypeStartsWith(rel, '..') || path.isAbsolute(rel)) return null;
+  const parts = StringPrototypeSplit(rel, path.sep);
   let name = null;
   let i = 0;
   while (i < parts.length - 1 && parts[i] === 'node_modules') {
@@ -102,7 +105,7 @@ export function packageOf(file, root) {
       i += 3;
       continue;
     }
-    if (parts[i + 1]?.startsWith('@')) {
+    if (typeof parts[i + 1] === 'string' && StringPrototypeStartsWith(parts[i + 1], '@')) {
       if (i + 3 > parts.length - 1) return null;
       name = `${parts[i + 1]}/${parts[i + 2]}`;
       i += 3;
@@ -204,7 +207,7 @@ export function loadPolicy(file, { entry } = {}) {
 
   // code the app can write is code an attacker can plant: no write path may hold the project's code
   const root = canonical(projectRoot(path.join(dir, '_')));
-  const code = [root, path.join(root, 'package.json'), path.join(root, 'node_modules'), dir, policy.file];
+  const code = [root, path.join(root, 'package.json'), path.join(root, 'node_modules'), dir, policy.file, path.join(dir, LOCK_FILE)];
   if (entry) code.push(canonical(entry));
   // a package folder in it (a workspace package, vendored code): its own folder or one up to PACKAGE_DEPTH below,
   // looking at up to PACKAGE_SCAN folders (a data folder can be large; packages sit near the top)

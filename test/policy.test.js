@@ -2,7 +2,7 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -247,7 +247,7 @@ describe('[policy] code generation for named packages only (allow.codeGeneration
   test('named packages (CommonJS and ESM) turn strings into code; other packages and the app do not', async () => {
     const dir = project({ ...files, 'main.js': MAIN });
     try {
-      const r = await runStart([path.join(dir, 'main.js')]);
+      const r = await runStart(['--codegen', 'report', path.join(dir, 'main.js')]);
       const out = JSON.parse(r.out);
       assert.deepEqual(
         { gen: out.gen, genm: out.genm, other: out.other, main: out.main, gadget: out.gadget },
@@ -268,7 +268,7 @@ describe('[policy] code generation for named packages only (allow.codeGeneration
   test('code generated there sees no Node globals, cannot extend the realm, and cannot get the realm by asking', async () => {
     const dir = project({ ...files, 'main.js': MAIN });
     try {
-      const out = JSON.parse((await runStart([path.join(dir, 'main.js')])).out);
+      const out = JSON.parse((await runStart(['--codegen', 'report', path.join(dir, 'main.js')])).out);
       assert.equal(out.noProcess, 'undefinedundefinedundefined');
       assert.equal(out.polluteRealm, 'undefined', "the realm's prototypes are not extensible");
       assert.equal(out.take, 'refused', 'take() without a token from a rewritten module');
@@ -313,7 +313,7 @@ describe('[policy] audit regressions: the code-generation realm', () => {
   const runIn = async (main) => {
     const dir = project({ ...files, 'main.js': main });
     try {
-      const r = await runStart([path.join(dir, 'main.js')], { env: { ...process.env, SECRET: 'hunter2' } });
+      const r = await runStart(['--codegen', 'report', path.join(dir, 'main.js')], { env: { ...process.env, SECRET: 'hunter2' } });
       return JSON.parse(r.out || JSON.stringify({ err: r.err }));
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -448,5 +448,234 @@ describe('[policy] audit regressions: the policy and what it opens', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('[policy] lootless.codegen.lock: only code that was recorded is generated', () => {
+  const files = {
+    'node_modules/gen/package.json': { name: 'gen', main: 'index.js' },
+    'node_modules/gen/index.js': 'module.exports = { run: (s) => Function(s)() };\n',
+    'lootless.policy.json': { version: 1, allow: { codeGeneration: [{ package: 'gen', reason: 'compiles templates' }] } },
+    // the source to generate comes from the command line; ROOT stands for the project folder
+    'main.js': `
+      import { createRequire } from 'node:module';
+      const gen = createRequire(import.meta.url)('gen');
+      const src = process.argv[2].replaceAll('ROOT', JSON.stringify(import.meta.dirname).slice(1, -1));
+      try { console.log(String(gen.run(src))); } catch (e) { console.log(e.name === 'EvalError' ? 'refused: ' + e.message : 'error: ' + e.message); }`,
+  };
+  const lockOf = (dir) => JSON.parse(readFileSync(path.join(dir, 'lootless.codegen.lock'), 'utf8'));
+  const run = (dir, src, ...options) => runStart([...options, path.join(dir, 'main.js'), src]);
+
+  test('without a lock every source is refused, and lootless-start says how to record one', async () => {
+    const dir = project(files);
+    try {
+      const r = await run(dir, 'return 1');
+      assert.match(r.out, /^refused: .*not in lootless\.codegen\.lock.*--codegen record/, r.err);
+      assert.match(r.err, /no lootless\.codegen\.lock/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('record adds what the app generates; enforced, that code runs and any other is refused', async () => {
+    const dir = project(files);
+    try {
+      const recorded = await run(dir, 'return 1 + 1', '--codegen', 'record');
+      assert.equal(recorded.out.trim(), '2', recorded.err);
+      assert.match(recorded.err, /1 new source in lootless\.codegen\.lock/);
+      const lock = lockOf(dir);
+      assert.equal(lock.version, 1);
+      assert.deepEqual(Object.values(lock.sources), ['gen'], 'the package that generated it, for reviewers');
+      assert.equal((await run(dir, 'return 1 + 1')).out.trim(), '2');
+      assert.match((await run(dir, 'return 1 + 2')).out, /^refused: /, 'one character changed is another source');
+      // eval in generated code is checked too
+      await run(dir, 'return eval("6 * 7")', '--codegen', 'record');
+      assert.equal((await run(dir, 'return eval("6 * 7")')).out.trim(), '42');
+      assert.match((await run(dir, 'return eval("6 * 8")')).out, /^refused: /);
+      const again = await run(dir, 'return 1 + 1', '--codegen', 'record');
+      assert.match(again.err, /0 new sources/);
+      assert.equal(Object.keys(lockOf(dir).sources).length, 3);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('report allows code that is not recorded, and says so', async () => {
+    const dir = project(files);
+    try {
+      const r = await run(dir, 'return 5', '--codegen', 'report');
+      assert.equal(r.out.trim(), '5', r.err);
+      assert.match(r.err, /code generation \(report\): a source from gen is not in lootless\.codegen\.lock/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('the project root in a source does not change its hash: the lock holds in another folder', async () => {
+    const a = project(files);
+    const b = realpathSync.native(mkdtempSync(path.join(tmpdir(), 'lootless-moved-')));
+    try {
+      const src = 'return "ROOT".length';
+      assert.match((await run(a, src, '--codegen', 'record')).out, /^\d+$/m);
+      cpSync(a, b, { recursive: true });
+      const r = await run(b, src);
+      assert.equal(r.out.trim(), String(b.length), r.err);
+    } finally {
+      rmSync(a, { recursive: true, force: true });
+      rmSync(b, { recursive: true, force: true });
+    }
+  });
+
+  test('a malformed lock stops the app before it starts', async () => {
+    const dir = project({ ...files, 'lootless.codegen.lock': { version: 1, sources: { 'not-a-hash': 'gen' } } });
+    try {
+      const r = await run(dir, 'return 1');
+      assert.equal(r.code, 2);
+      assert.match(r.err, /lootless\.codegen\.lock: sources: "not-a-hash"/);
+      assert.equal(r.out, '');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('the app may not write the lock, and --codegen needs packages in allow.codeGeneration', async () => {
+    const dir = project({ ...files, 'lootless.codegen.lock': { version: 1, sources: {} } });
+    try {
+      writeFileSync(path.join(dir, 'lootless.policy.json'), JSON.stringify({ version: 1, allow: { write: [{ path: './lootless.codegen.lock', reason: 'tries to' }] } }));
+      assert.throws(() => loadPolicy(path.join(dir, 'lootless.policy.json')), /allow\.write\[0\].*holds the app's code/);
+      writeFileSync(path.join(dir, 'lootless.policy.json'), JSON.stringify({ version: 1 }));
+      const r = await run(dir, 'return 1', '--codegen', 'record');
+      assert.equal(r.code, 2);
+      assert.match(r.err, /--codegen: the policy names no packages in allow\.codeGeneration/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+// Code that reaches the realm (unrecorded code under --codegen report, or a recorded source that is itself a gadget)
+// gets objects the app passes in, and through them the main realm's built-ins
+describe('[policy] re-audit regressions: code in the realm and the main realm\'s built-ins', () => {
+  const files = {
+    'node_modules/gen/package.json': { name: 'gen', main: 'index.js' },
+    'node_modules/gen/index.js': 'module.exports = { run: (s, ...a) => Function(s)(...a), sloppy: (s, o) => Function("o", s)(o) };\n',
+    'node_modules/gen/lazy.js': 'module.exports = () => Function("return 41 + 1")();\n',
+    'node_modules/other/package.json': { name: 'other', main: 'index.js' },
+    'node_modules/other/index.js': 'module.exports = { run: (s) => Function(s)() };\n',
+    'lootless.policy.json': { version: 1, allow: { codeGeneration: [{ package: 'gen', reason: 'compiles templates' }] } },
+  };
+  const runIn = async (main, extra = {}) => {
+    const dir = project({ ...files, ...extra, 'main.js': main });
+    try {
+      const r = await runStart(['--codegen', 'report', path.join(dir, 'main.js')]);
+      return JSON.parse(r.out || JSON.stringify({ err: r.err }));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  };
+  const PRELUDE = `
+    import { createRequire } from 'node:module';
+    const require = createRequire(import.meta.url);
+    const gen = require('gen');
+    const r = (f) => { try { return String(f()); } catch (e) { return e instanceof EvalError ? 'refused' : e.constructor.name + ': ' + e.message; } };`;
+
+  // the load hook split the path with String.prototype.split: a changed split named any package an allowed one, and a
+  // changed slice put code into the next module's source
+  test('changed String, RegExp, Map, Set, and Array methods do not change the module hooks or the stack-trace guard', async () => {
+    const out = await runIn(`${PRELUDE}
+      const hits = [];
+      const undo = [];
+      const patch = (proto, names) => {
+        for (const n of names) {
+          const original = proto[n];
+          undo.push(() => { proto[n] = original; });
+          proto[n] = function () { hits.push(n); return Reflect.apply(original, this, arguments); };
+        }
+      };
+      patch(String.prototype, ['split', 'slice', 'startsWith', 'endsWith', 'includes', 'indexOf', 'charCodeAt', 'replaceAll']);
+      patch(RegExp.prototype, ['exec', 'test']);
+      patch(Map.prototype, ['get', 'set', 'has', 'delete']);
+      patch(Set.prototype, ['has', 'add']);
+      patch(WeakMap.prototype, ['get', 'set', 'has']);
+      patch(Array.prototype, ['map', 'join']);
+      // what a changed split did: name another package the allowed one
+      const split = String.prototype.split;
+      String.prototype.split = function (s) { if (typeof this === 'string' && this.includes('other')) return ['node_modules', 'gen', 'index.js']; return Reflect.apply(split, this, arguments); };
+      const lazy = r(() => require('gen/lazy.js')());
+      const other = r(() => require('other').run('return 1'));
+      const before = Error.prepareStackTrace;
+      Error.prepareStackTrace = (e, sites) => sites.length;
+      const traced = typeof new Error('x').stack;
+      Error.prepareStackTrace = before;
+      String.prototype.split = split;
+      for (const u of undo) u();
+      console.log(JSON.stringify({ lazy, other, traced, hits: hits.filter((n) => n !== 'includes') }));`);
+    assert.deepEqual(out, { lazy: '42', other: 'refused', traced: 'number', hits: [] });
+  });
+
+  test("generated code cannot replace the realm's Error (V8 reads Error.prepareStackTrace through it)", async () => {
+    const out = await runIn(`${PRELUDE}
+      function handler(o) { return gen.sloppy(\`
+        globalThis.Error = { prepareStackTrace: (e, cs) => cs };
+        let cs; try { null.x; } catch (e) { cs = e.stack; }
+        return Array.isArray(cs) ? (cs.some((s) => { const t = s.getThis(); return t && t.process; }) ? 'MAIN GLOBAL' : 'call sites') : typeof cs;\`, o); }
+      const d = gen.run('return Object.getOwnPropertyDescriptor(globalThis, "Error")');
+      console.log(JSON.stringify({ escape: handler({}), writable: d.writable, configurable: d.configurable }));`);
+    assert.deepEqual(out, { escape: 'string', writable: false, configurable: false });
+  });
+
+  test("the realm's global object does not lead to the main realm's Object", async () => {
+    const out = await runIn(`${PRELUDE}
+      const chain = [];
+      for (let p = gen.run('return globalThis'); p; p = Object.getPrototypeOf(p)) chain.push(p === Object.prototype ? 'MAIN' : 'realm');
+      console.log(JSON.stringify({ chain: chain.includes('MAIN') ? 'MAIN' : 'realm', thisConstructor: gen.sloppy('return this.constructor') === Object ? 'MAIN' : 'realm' }));`);
+    assert.deepEqual(out, { chain: 'realm', thisConstructor: 'realm' });
+  });
+
+  // payloads changed bind (and map) of the main realm, through an object passed in, and kept every raw call site the
+  // guard handled: getThis() on them gave the main global
+  test('changed bind and map do not see raw call sites', async () => {
+    const out = await runIn(`${PRELUDE}
+      const raw = [];
+      const isSite = (x) => x && typeof x === 'object' && typeof x.getThis === 'function' && x.getThis() !== undefined;
+      const bind = Function.prototype.bind, map = Array.prototype.map;
+      Function.prototype.bind = function (x) { if (isSite(x)) raw.push(x); return Reflect.apply(bind, this, arguments); };
+      Array.prototype.map = function () { if (this.some?.(isSite)) raw.push(this); return Reflect.apply(map, this, arguments); };
+      const sites = require('./sloppy.cjs')();
+      Function.prototype.bind = bind;
+      Array.prototype.map = map;
+      console.log(JSON.stringify({ raw: raw.length, receivers: sites.filter((s) => s.getThis() !== undefined).length }));`, {
+      // sloppy frames, whose receivers V8 hands to prepareStackTrace (the main global, module.exports)
+      'sloppy.cjs': 'module.exports = function trace() { Error.prepareStackTrace = (e, cs) => cs; const s = new Error("x").stack; Error.prepareStackTrace = undefined; return s; };\n',
+    });
+    assert.deepEqual(out, { raw: 0, receivers: 0 });
+  });
+
+  test('a module of an allowed package required after lockdown loads (its source is the rewritten one)', async () => {
+    const out = await runIn(`${PRELUDE}
+      const { lockdown } = await import(${JSON.stringify(LOCKDOWN)});
+      lockdown({ log() {} });
+      console.log(JSON.stringify({ lazy: r(() => require('gen/lazy.js')()), forged: r(() => { const m = new (require('node:module'))('x'); m._compile('module.exports = 1', ${JSON.stringify('x.js')}); return m.exports; }) }));`);
+    assert.deepEqual(out, { lazy: '42', forged: 'refused' });
+  });
+
+  // source-map-support copies a call site's methods from its prototype; a plain object's prototype has __proto__
+  test('call sites keep their methods on a prototype without __proto__ (--disable-proto=throw)', async () => {
+    const out = await runIn(`${PRELUDE}
+      Error.prepareStackTrace = (e, s) => s;
+      const site = new Error('x').stack[0];
+      Error.prepareStackTrace = undefined;
+      const copy = {};
+      for (const n of Object.getOwnPropertyNames(Object.getPrototypeOf(site))) copy[n] = site[n];
+      console.log(JSON.stringify({ file: /main\\.js$/.test(copy.getFileName.call(site)), text: /main\\.js:\\d+/.test(String(site)), getThis: copy.getThis.call(site) === undefined }));`);
+    assert.deepEqual(out, { file: true, text: true, getThis: true });
+  });
+
+  test('take() still knows its caller with Error.stackTraceLimit = 0, and leaves the limit as it was', async () => {
+    const out = await runIn(`${PRELUDE}
+      Error.stackTraceLimit = 0;
+      const lazy = r(() => require('gen/lazy.js')());
+      console.log(JSON.stringify({ lazy, limit: Error.stackTraceLimit }));`);
+    assert.deepEqual(out, { lazy: '42', limit: 0 });
   });
 });
