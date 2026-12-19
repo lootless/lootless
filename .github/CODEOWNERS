@@ -1,0 +1,14 @@
+# Changes to these paths need the security owner's review once the project has more than one maintainer (the main
+# branch ruleset then requires code-owner review). They are what a malicious or mistaken change would aim at: the
+# protection layers, the isolation boundary, key handling, the build of the wasm engine, and the CI and release path.
+*                         @sevesiz
+/src/lockdown.js          @sevesiz
+/src/egress.js            @sevesiz
+/src/secrets.js           @sevesiz
+/src/vault*.js            @sevesiz
+/src/isolation/           @sevesiz
+/bin/                     @sevesiz
+/wasm/                    @sevesiz
+/deploy/                  @sevesiz
+/.github/                 @sevesiz
+/package.json             @sevesiz
