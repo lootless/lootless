@@ -115,7 +115,7 @@ npx lootless-start --allow-write ./data app.js     # --allow-code-generation, --
 
 The project is the outermost folder above the app with a `package.json` and `node_modules` or a lockfile (a workspace root), never the home folder or a filesystem root; it is printed at startup, and `--root` sets it. A directory the app may write, it may read. Permission options in `NODE_OPTIONS` are ignored.
 
-**`app.listen()`** locks the process down too, with what no ordinary library does at run time and V8's flag does not cover: nothing can be added to JavaScript's or Node's built-in prototypes (`Object.prototype`, `Array.prototype`, `Buffer`, `EventEmitter`, streams, `URL`, `Headers`, `Intl`, ...), so a polluting merge fails instead of planting a gadget; code is not loaded from `data:` or `http:` URLs, from a file URL with a query or hash (which re-runs a module), or from a directory `lootless-start` lets the app write; and `Module.prototype._compile` does not compile strings. `vm` is not refused, since some libraries use it at run time: `lootless-check` finds it in your code. Overriding an inherited method on your own objects still works; replacing an existing member such as `toString` through pollution is not refused, and only breaks things. `lockdown: false` turns it off.
+**`app.listen()`** locks the process down too, with what no ordinary library does at run time and V8's flag does not cover: nothing can be added to JavaScript's or Node's built-in prototypes (`Object.prototype`, `Array.prototype`, `Buffer`, `EventEmitter`, streams, `URL`, `Headers`, `Intl`, ...), so a polluting merge fails instead of planting a gadget; code is not loaded from `data:` or `http:` URLs, from a file URL with a query or hash (which re-runs a module), or from a directory `lootless-start` lets the app write; and `Module.prototype._compile` does not compile strings. `vm` is not refused, since some libraries use it at run time (`lootless-check` finds it in your code), but where eval and `Function` are refused (under `lootless-start`, or strict), a context made with `vm` refuses them too: Node otherwise allows them in every new context, whatever V8's flag says. Overriding an inherited method on your own objects still works; replacing an existing member such as `toString` through pollution is not refused, and only breaks things. `lockdown: false` turns it off.
 
 [`test/lockdown.test.js`](test/lockdown.test.js) attacks a deliberately vulnerable app (`new Function` on input, `eval`, a constructor chain, a naive deep merge, `import()` of input, `process.binding`): without protection every payload runs; under `lootless-start` with the default lockdown none does.
 
@@ -465,7 +465,7 @@ Limits: Shield is a filter, not isolation. A vulnerability whose request looks n
 ## Running
 
 ```bash
-npm test          # 430 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
+npm test          # 433 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
 npm run test:os   # Docker: attack suite against a network-less sandbox host (network and memory isolation)
 npm run bench     # isolation performance
 npm run bench:per-request   # per-request isolation: wasm vs cell vs process

@@ -362,6 +362,47 @@ describe('[lockdown] lootless-start audit regressions', () => {
     }
   });
 
+  // Node gives every vm context codeGeneration { strings: true }: under V8's flag, a new context's Function still ran,
+  // and could be called from the main context
+  const VM_PROBE = (lockdownCall) => `
+    import vm from 'node:vm';
+    import { createContext as namedCreate } from 'node:vm';
+    import { lockdown } from ${JSON.stringify(new URL('../src/lockdown.js', import.meta.url).href)};
+    ${lockdownCall}
+    const r = (f) => { try { return String(f()); } catch (e) { return e.constructor.name === 'EvalError' ? 'refused' : e.constructor.name + ': ' + e.message; } };
+    console.log(JSON.stringify({
+      contextFunction: r(() => vm.runInContext('new Function("return 1")()', vm.createContext({}))),
+      contextEval: r(() => vm.runInContext('eval("2")', vm.createContext({}))),
+      leakedFunction: r(() => vm.runInContext('Function', vm.createContext({}))('return 3')()),
+      askedFor: r(() => vm.createContext({}, { codeGeneration: { strings: true } })),
+      runInNewContext: r(() => vm.runInNewContext('new Function("return 4")()')),
+      runInNewContextFilename: r(() => vm.runInNewContext('new Function("return 5")()', {}, 'x.js')),
+      scriptInNewContext: r(() => new vm.Script('new Function("return 6")()').runInNewContext()),
+      namedImport: r(() => vm.runInContext('new Function("return 7")()', namedCreate({}))),
+      vmItself: r(() => vm.runInNewContext('8')),
+      wasmLeftAsAsked: r(() => typeof vm.createContext({}, { codeGeneration: { wasm: false } })),
+    }));`;
+  const VM_REFUSED = { contextFunction: 'refused', contextEval: 'refused', leakedFunction: 'refused', askedFor: 'refused', runInNewContext: 'refused', runInNewContextFilename: 'refused', scriptInNewContext: 'refused', namedImport: 'refused', vmItself: '8', wasmLeftAsAsked: 'object' };
+
+  test('under lootless-start, a vm context does not turn strings into code again', async () => {
+    const ws = mkdtempSync(path.join(tmpdir(), 'lootless-vm-'));
+    try {
+      writeFileSync(path.join(ws, 'package.json'), '{"type":"module"}');
+      writeFileSync(path.join(ws, 'main.js'), VM_PROBE('lockdown({ log() {} });'));
+      const r = await runStart([path.join(ws, 'main.js')]);
+      assert.deepEqual(JSON.parse(r.out), VM_REFUSED, r.err);
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  test("strict refuses it too; the default without V8's flag leaves vm contexts alone (eval works everywhere there)", async () => {
+    assert.deepEqual(await runScript(VM_PROBE('lockdown({ strict: true, log() {} });')), VM_REFUSED);
+    const plain = await runScript(VM_PROBE('lockdown({ log() {} });'));
+    assert.equal(plain.contextFunction, '1');
+    assert.equal(plain.askedFor, '[object Object]');
+  });
+
   // found by the compatibility matrix (test/compat): node-gyp-build checks /etc/alpine-release to pick a prebuilt
   // binary, and a permission error is not 'missing', so bcrypt failed to load under --allow-addons on Linux
   test('with --allow-addons, native loaders can read the files that tell glibc from musl', { skip: process.platform !== 'linux' && 'Linux files' }, async () => {

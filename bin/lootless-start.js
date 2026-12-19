@@ -20,7 +20,8 @@
 // The permission model does not cover the network, and Node does not claim it as a boundary against code already
 // running in the process; it removes the usual next steps after a bug: a shell, a web shell on disk, reading files
 // outside the project. The V8 flag stops eval and Function; lockdown() (app.listen) refuses Module._compile on strings
-// and code from writable directories, which it learns from LOOTLESS_WRITABLE. vm is not refused: lootless-check finds it.
+// and code from writable directories, which it learns from LOOTLESS_WRITABLE, and makes new vm contexts refuse eval and
+// Function too (Node allows them in every new context, whatever the flag). vm itself is not refused: lootless-check finds it.
 import { spawn } from 'node:child_process';
 import { existsSync, realpathSync, statSync } from 'node:fs';
 import { constants as osConstants } from 'node:os';
