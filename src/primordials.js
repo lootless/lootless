@@ -4,6 +4,10 @@
 //
 // uncurry(String.prototype.slice)(s, 1) is s.slice(1) with the method taken now; a method looked up on the object
 // at call time (s.slice) or spread arguments (f(...args), which runs the array iterator) would not be.
+import { hash as cryptoHash, randomBytes as cryptoRandomBytes } from 'node:crypto';
+import fs from 'node:fs';
+import { fileURLToPath as urlFileURLToPath } from 'node:url';
+
 const { apply: ReflectApply, defineProperty: ReflectDefineProperty, getOwnPropertyDescriptor: ReflectGetOwnPropertyDescriptor, ownKeys: ReflectOwnKeys } = Reflect;
 const uncurry = Function.prototype.bind.bind(Function.prototype.call);
 
@@ -17,6 +21,17 @@ export const JSONParse = JSON.parse;
 export const SymbolFor = Symbol.for;
 export const ErrorCaptureStackTrace = Error.captureStackTrace;
 export const MainError = Error;
+export const ReflectDeleteProperty = Reflect.deleteProperty;
+
+// Node's own functions, as they were when Lootless loaded: a module's exports can be replaced at run time (and
+// module.syncBuiltinESMExports() pushes the replacement into named imports), so what the checks call is taken now
+export const CryptoHash = cryptoHash;
+export const CryptoRandomBytes = cryptoRandomBytes;
+export const FsRealpathSync = fs.realpathSync;
+export const FsRealpathSyncNative = fs.realpathSync.native;
+export const FsReadFileSync = fs.readFileSync;
+export const FsWriteSync = fs.writeSync;
+export const FileURLToPath = urlFileURLToPath;
 
 export const StringPrototypeCharCodeAt = uncurry(String.prototype.charCodeAt);
 export const StringPrototypeEndsWith = uncurry(String.prototype.endsWith);

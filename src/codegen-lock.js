@@ -14,32 +14,46 @@
 // like a change to code. The project root in a source (ejs puts the template's file name in it) is replaced before
 // hashing, so the file is the same on every machine with the same path separator: record on the OS you deploy to.
 import { readFileSync } from 'node:fs';
-import { hash } from 'node:crypto';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { JSONParse, JSONStringify, ReflectOwnKeys, StringPrototypeReplaceAll } from './primordials.js';
+import { CryptoHash, JSONParse, JSONStringify, ReflectOwnKeys, StringPrototypeIncludes, StringPrototypeReplaceAll } from './primordials.js';
 
 export const LOCK_FILE = 'lootless.codegen.lock';
 const HASH = /^[0-9a-f]{64}$/;
+// what a project root becomes in a hashed source; it holds NUL, which a recorded source would not
+const ROOT = '\u0000ROOT\u0000';
 
-/** The forms the project root takes inside generated source: as is, escaped in a string literal, with /, as a URL. */
+/**
+ * The forms a path inside the project root takes in generated source: the root followed by a separator, as is,
+ * escaped in a string literal, with /, and as a URL. Only with the separator: a short root (/app) would otherwise
+ * also match unrelated text.
+ */
 export function rootForms(roots) {
   const forms = new Set();
   for (const r of roots) {
-    forms.add(r);
-    forms.add(JSONStringify(r).slice(1, -1));
-    forms.add(r.replace(/\\/g, '/'));
-    forms.add(pathToFileURL(r).href);
+    const posix = r.replace(/\\/g, '/');
+    for (const sep of ['/', '\\']) forms.add(r + sep);
+    forms.add(`${JSONStringify(r).slice(1, -1)}\\\\`);
+    forms.add(`${posix}/`);
+    forms.add(`${pathToFileURL(r).href}/`);
   }
   // longest first: one form can contain another
-  return [...forms].filter(Boolean).sort((a, b) => b.length - a.length);
+  return [...forms].filter((f) => f.length > 1).sort((a, b) => b.length - a.length);
 }
 
-/** The hash of what one call would compile: the kind of function and its strings, project root replaced. */
-export function sourceHash(kind, source, forms) {
-  let s = source;
-  for (let i = 0; i < forms.length; i++) s = StringPrototypeReplaceAll(s, forms[i], '<ROOT>');
-  return hash('sha256', `${kind}\u0000${s}`, 'hex');
+/**
+ * The hash of what one call would compile: the kind of function and its strings (a JSON array from the realm, so
+ * where one argument ends is never in doubt), each with the project root replaced.
+ */
+export function sourceHash(kind, argsJson, forms) {
+  const args = JSONParse(argsJson);
+  for (let i = 0; i < args.length; i++) {
+    let a = args[i];
+    // a source that already holds the marker is hashed as it is, so it cannot pose as another
+    if (!StringPrototypeIncludes(a, ROOT)) for (let j = 0; j < forms.length; j++) a = StringPrototypeReplaceAll(a, forms[j], ROOT);
+    args[i] = a;
+  }
+  return CryptoHash('sha256', `${kind}\u0000${JSONStringify(args)}`, 'hex');
 }
 
 /** The lock's sources (hash → package), or null when there is no lock file. Throws on a malformed one. */
