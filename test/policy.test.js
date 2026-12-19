@@ -210,6 +210,13 @@ describe('[policy] code generation for named packages only (allow.codeGeneration
     'node_modules/genm/index.js': 'export const run = (s) => Function(s)();\n',
     'node_modules/other/package.json': { name: 'other', main: 'index.js' },
     'node_modules/other/index.js': 'module.exports = { run: (s) => Function(s)() };\n',
+    // modules that declare their own Function, a directive without a semicolon, and ESM syntax in a .js without "type"
+    'node_modules/gen/own.js': 'var Function = 1;\nfunction g() {}\nmodule.exports = typeof Function;\n',
+    'node_modules/gen/nosemi.js': '"use strict"\nmodule.exports = (function () { return this === undefined; })();\n',
+    'node_modules/gen/esm.js': 'export default Function("return 9")();\n',
+    // a package that vendors a folder named like an allowed one is not that package
+    'node_modules/innocent/package.json': { name: 'innocent', main: 'vendor/node_modules/gen/index.js' },
+    'node_modules/innocent/vendor/node_modules/gen/index.js': 'module.exports = { run: (s) => Function(s)() };\n',
     'lootless.policy.json': { version: 1, allow: { codeGeneration: [{ package: 'gen', reason: 'compiles templates' }, { package: 'genm', reason: 'compiles templates' }] } },
   };
   const MAIN = `
@@ -219,7 +226,7 @@ describe('[policy] code generation for named packages only (allow.codeGeneration
     const gen = require('gen');
     const genm = await import('genm');
     const other = require('other');
-    const hooks = await import(${JSON.stringify(new URL('../src/codegen-hooks.js', import.meta.url).href)});
+    const hooks = await import(${JSON.stringify(new URL('../src/preload.js', import.meta.url).href)});
     console.log(JSON.stringify({
       gen: r(() => gen.run('return 1 + 1')),
       genm: r(() => genm.run('return 2 + 1')),
@@ -228,6 +235,10 @@ describe('[policy] code generation for named packages only (allow.codeGeneration
       gadget: r(() => ({}).constructor.constructor('return process')()),
       noProcess: r(() => gen.run('return typeof process + typeof require + typeof Buffer')),
       polluteRealm: r(() => gen.run('Object.prototype.polluted = 1; return ({}).polluted')),
+      ownFunction: r(() => require('gen/own.js')),
+      noSemicolonStrict: r(() => require('gen/nosemi.js')),
+      esmSyntax: String((await import('gen/esm.js')).default),
+      vendored: r(() => require('innocent').run('return 1')),
       take: r(() => hooks.take('guess')),
       stillStrict: String(gen.strict),
       line: /index\\.js:4:/.test(gen.line()) ? 'kept' : gen.line(),
@@ -243,6 +254,10 @@ describe('[policy] code generation for named packages only (allow.codeGeneration
         { gen: '2', genm: '3', other: 'refused', main: 'refused', gadget: 'refused' },
         r.err,
       );
+      // audit: modules declaring Function, a directive without a semicolon, ESM syntax in a .js without "type"
+      assert.deepEqual({ ownFunction: out.ownFunction, noSemicolonStrict: out.noSemicolonStrict, esmSyntax: out.esmSyntax }, { ownFunction: 'number', noSemicolonStrict: 'true', esmSyntax: '9' });
+      // audit: a folder named like an allowed package inside another package is not that package
+      assert.equal(out.vendored, 'refused');
       assert.equal(out.stillStrict, 'true', "'use strict' stays the module's first statement");
       assert.equal(out.line, 'kept', 'line numbers do not move');
     } finally {
@@ -266,7 +281,7 @@ describe('[policy] code generation for named packages only (allow.codeGeneration
     const dir = project(files);
     try {
       const script = `
-        const hooks = await import(${JSON.stringify(new URL('../src/codegen-hooks.js', import.meta.url).href)});
+        const hooks = await import(${JSON.stringify(new URL('../src/preload.js', import.meta.url).href)});
         const { createRequire } = await import('node:module');
         const gen = createRequire(${JSON.stringify(path.join(dir, 'x.js'))})('gen');
         let r; try { r = gen.run('return 1'); } catch (e) { r = e.constructor.name; }
@@ -283,6 +298,153 @@ describe('[policy] code generation for named packages only (allow.codeGeneration
     try {
       const r = await runStart([path.join(dir, 'main.js')]);
       assert.equal(r.out.trim(), '6', r.err);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('[policy] audit regressions: the code-generation realm', () => {
+  const files = {
+    'node_modules/gen/package.json': { name: 'gen', main: 'index.js' },
+    'node_modules/gen/index.js': 'module.exports = { run: (s, ...a) => Function(s)(...a), sloppy: (s, o) => Function("o", s)(o) };\n',
+    'lootless.policy.json': { version: 1, allow: { codeGeneration: [{ package: 'gen', reason: 'compiles templates' }] } },
+  };
+  const runIn = async (main) => {
+    const dir = project({ ...files, 'main.js': main });
+    try {
+      const r = await runStart([path.join(dir, 'main.js')], { env: { ...process.env, SECRET: 'hunter2' } });
+      return JSON.parse(r.out || JSON.stringify({ err: r.err }));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  };
+
+  // V8 resolved import() in code made by the realm's Function against the calling script: the main loader
+  test('generated code cannot import(), however it compiles its code', async () => {
+    const out = await runIn(`
+      import { createRequire } from 'node:module';
+      const gen = createRequire(import.meta.url)('gen');
+      const tries = {
+        direct: 'return import("node:process")',
+        evalIn: 'return eval("import(\\"node:process\\")")',
+        nested: 'return Function("return import(\\"node:process\\")")()',
+        constructorChain: 'return (() => {}).constructor("return import(\\"node:process\\")")()',
+        asyncFunction: 'return (async () => {}).constructor("return await import(\\"node:process\\")")()',
+        indirectEval: 'return (0, eval)("import(\\"node:vm\\")")',
+      };
+      const out = {};
+      for (const [n, src] of Object.entries(tries)) {
+        try { const m = await gen.run(src); out[n] = 'IMPORTED ' + typeof (m.default ?? m).env; } catch (e) { out[n] = 'refused'; }
+      }
+      // a realm constructor called by main-realm code (ejs compiles async templates with new AsyncFunction(...))
+      for (const kind of ['async () => {}', 'function* () {}', 'async function* () {}', 'function () {}']) {
+        try {
+          const C = gen.run('return (' + kind + ').constructor');
+          const f = new C('return import("node:process")');
+          const v = f();
+          const m = await (v && typeof v.next === 'function' ? v.next().then((x) => x.value ?? x) : v);
+          out['fromMain ' + kind] = 'IMPORTED ' + typeof (m.default ?? m).env;
+        } catch (e) { out['fromMain ' + kind] = 'refused'; }
+      }
+      console.log(JSON.stringify(out));`);
+    assert.deepEqual(out, { direct: 'refused', evalIn: 'refused', nested: 'refused', constructorChain: 'refused', asyncFunction: 'refused', indirectEval: 'refused', 'fromMain async () => {}': 'refused', 'fromMain function* () {}': 'refused', 'fromMain async function* () {}': 'refused', 'fromMain function () {}': 'refused' });
+  });
+
+  // V8 calls the main Error.prepareStackTrace for errors of every realm; a sloppy frame's receiver is the main global
+  test("Error.prepareStackTrace cannot read a frame's receiver; libraries reading call sites keep working", async () => {
+    const out = await runIn(`
+      import { createRequire } from 'node:module';
+      const gen = createRequire(import.meta.url)('gen');
+      function handler(o) { return gen.sloppy(\`
+        let M; try { o.constructor.constructor('1'); } catch (e) { M = Object.getPrototypeOf(e.constructor); }
+        M.prepareStackTrace = (e, cs) => cs;
+        let cs; try { null.x; } catch (e) { cs = e.stack; }
+        if (!Array.isArray(cs)) return 'no call sites';
+        return cs.some((c) => { const t = c.getThis(); return t && t.process; }) || cs.some((c) => c.getFunction()) ? 'MAIN GLOBAL' : 'no receivers';\`, o); }
+      // a library's use (callsites, depd): file names and lines, and restoring what it read
+      const before = Error.prepareStackTrace;
+      Error.prepareStackTrace = (_, sites) => sites;
+      const sites = new Error().stack;
+      Error.prepareStackTrace = before;
+      const library = { file: /main\\.js$/.test(sites[0].getFileName()), line: sites[0].getLineNumber() > 0, restored: Error.prepareStackTrace === before, plain: typeof new Error('x').stack };
+      console.log(JSON.stringify({ escape: handler({}), ...library }));`);
+    assert.deepEqual(out, { escape: 'no receivers', file: true, line: true, restored: true, plain: 'string' });
+  });
+});
+
+describe('[policy] audit regressions: the policy and what it opens', () => {
+  test('write paths may not hold the entry file or a package; the policy is read from the project root only', () => {
+    const dir = project({ 'src/server.js': '', 'packages/api/package.json': '{}', data: null, 'src/lootless.policy.json': { version: 1, allow: { childProcess: { reason: 'planted by a write' } } } });
+    const file = path.join(dir, 'lootless.policy.json');
+    try {
+      for (const p of ['./src', './packages/api', './packages']) {
+        writeFileSync(file, JSON.stringify({ version: 1, allow: { write: [{ path: p, reason: 'testing' }] } }));
+        assert.throws(() => loadPolicy(file, { entry: path.join(dir, 'src', 'server.js') }), /holds the app's code|has a package\.json/, p);
+      }
+      writeFileSync(file, JSON.stringify({ version: 1 }));
+      assert.equal(findPolicy(path.join(dir, 'src', 'server.js')), file, 'not src/lootless.policy.json');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('write paths are compared by canonical name (case on Windows)', { skip: process.platform !== 'win32' && 'case-insensitive paths' }, () => {
+    const dir = project({ 'node_modules/x': null });
+    const file = path.join(dir, 'lootless.policy.json');
+    try {
+      writeFileSync(file, JSON.stringify({ version: 1, allow: { write: [{ path: './NODE_MODULES', reason: 'testing' }] } }));
+      assert.throws(() => loadPolicy(file), /holds the app's code/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('lockdown refuses code from a writable directory spelled in another case (Windows)', { skip: process.platform !== 'win32' && 'case-insensitive paths' }, () => {
+    const dir = project({ 'data/up.mjs': 'export default "planted";' });
+    try {
+      const script = `
+        import { lockdown } from ${JSON.stringify(LOCKDOWN)};
+        lockdown({ log() {} });
+        const out = [];
+        for (const p of ['data', 'DATA', 'Data']) {
+          try { await import(new URL('file:///' + ${JSON.stringify(dir.replace(/\\/g, '/'))} + '/' + p + '/up.mjs').href); out.push('ran'); } catch (e) { out.push(/writable/.test(e.message) ? 'refused' : e.message); }
+        }
+        console.log(JSON.stringify(out));`;
+      const r = spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8', env: { ...process.env, LOOTLESS_WRITABLE: path.join(dir, 'data') } });
+      assert.deepEqual(JSON.parse(r.stdout), ['refused', 'refused', 'refused'], r.stderr);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('native addons are limited from the first line, not only after lockdown', async () => {
+    const dir = project({ 'node_modules/other/x.node': 'not a binary', 'main.cjs': `try { require('./node_modules/other/x.node'); console.log('tried'); } catch (e) { console.log(/allow\\.addons/.test(e.message) ? 'refused' : 'tried'); }`, 'lootless.policy.json': { version: 1, allow: { addons: [{ package: 'good', reason: 'hashing' }] } } });
+    try {
+      const r = await runStart([path.join(dir, 'main.cjs')]);
+      assert.equal(r.out.trim(), 'refused', r.err);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('with a policy, --root is refused too (the policy fixes the project)', async () => {
+    const dir = project({ 'main.js': 'console.log("ran")', 'lootless.policy.json': { version: 1 } });
+    try {
+      const r = await runStart(['--root', path.dirname(dir), path.join(dir, 'main.js')]);
+      assert.equal(r.code, 2);
+      assert.match(r.err, /--root: .*declare what it needs there/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('check.ignore globs are bounded (a glob is matched against every path)', () => {
+    const dir = project();
+    const file = path.join(dir, 'lootless.policy.json');
+    try {
+      writeFileSync(file, JSON.stringify({ version: 1, check: { ignore: [{ rule: 'eval', path: '*a*a*a*a*a*a*a*a*a*b', reason: 'testing' }] } }));
+      assert.throws(() => loadPolicy(file), /at most 200 characters and 8 \*/);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

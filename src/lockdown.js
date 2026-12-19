@@ -36,7 +36,7 @@ import https from 'node:https';
 import net from 'node:net';
 import tls from 'node:tls';
 import vm from 'node:vm';
-import { loadPolicy } from './policy.js';
+import { loadPolicy, packageOf, canonical, inside } from './policy.js';
 
 const NODE_CLASSES = [http.Agent, http.ClientRequest, http.IncomingMessage, http.OutgoingMessage, http.ServerResponse, http.Server, https.Agent, https.Server, net.Socket, net.Server, tls.TLSSocket, tls.Server];
 
@@ -204,7 +204,15 @@ function denyLoads(allowModules, mode, log, strict) {
     throw Object.assign(new Error(`[lootless] lockdown: ${what} is refused`), { code: 'ERR_LOOTLESS_LOCKDOWN' });
   };
   // Directories the app may write (lootless-start passes them): a module there could have been planted by a file-write bug
-  const writable = String(process.env.LOOTLESS_WRITABLE ?? '').split(path.delimiter).filter(Boolean).map((d) => path.resolve(d));
+  // compared by canonical names: on Windows ./DATA and ./data, or a short name, are the same folder
+  const canon = (p) => {
+    try {
+      return canonical(p);
+    } catch {
+      return path.resolve(p);
+    }
+  };
+  const writable = String(process.env.LOOTLESS_WRITABLE ?? '').split(path.delimiter).filter(Boolean).map(canon);
   module.registerHooks({
     resolve(specifier, context, next) {
       const bare = deniedName(specifier);
@@ -218,8 +226,8 @@ function denyLoads(allowModules, mode, log, strict) {
         // a query or hash loads a file again as a new module: the app entry re-run, a module evaluated twice
         if (u.search || u.hash) refuse('loading a file URL with a query or hash after startup');
         if (writable.length) {
-          const file = path.resolve(fileURLToPath(u));
-          if (writable.some((d) => file === d || file.startsWith(d + path.sep))) always(`loading code from a writable directory (${file})`);
+          const file = canon(fileURLToPath(u));
+          if (writable.some((d) => inside(file, d))) always(`loading code from a writable directory (${file})`);
         }
       }
       return resolved;
@@ -248,27 +256,32 @@ function denyLoads(allowModules, mode, log, strict) {
 }
 
 /** A .node file inside a node_modules directory (by its real path: a symlink elsewhere does not count). */
-// the packages a policy names in allow.addons (null: no policy, any installed addon)
+// the packages a policy names in allow.addons and its project root (null: no policy, any installed addon)
 let addonPackages = null;
+let addonRoot = null;
 
 function installedAddon(filename) {
   if (typeof filename !== 'string' || !filename.endsWith('.node')) return false;
   try {
     // Windows passes long-path forms (\\?\C:\...), which realpath does not take
     const real = realpathSync(filename.replace(/^\\\\\?\\/, ''));
-    const parts = real.split(/[\\/]/);
-    const at = parts.lastIndexOf('node_modules');
-    if (!real.endsWith('.node') || at === -1) return false;
+    if (!real.endsWith('.node') || !real.split(/[\\/]/).includes('node_modules')) return false;
     if (!addonPackages) return true;
-    const name = parts[at + 1]?.startsWith('@') ? `${parts[at + 1]}/${parts[at + 2]}` : parts[at + 1];
-    return addonPackages.has(name);
+    // an installed package by its place under the project root, not any folder named node_modules
+    return addonPackages.has(packageOf(canonical(real), addonRoot));
   } catch {
     return false;
   }
 }
 
-/** With a policy, native addons load only from the packages it names (allow.addons). */
-function limitAddons(mode, log) {
+/**
+ * With a policy, native addons load only from the packages it names (allow.addons). Applied from the first line by
+ * src/preload.js (lootless-start), else by lockdown(); once.
+ */
+export function limitAddons(packages, root, mode = 'enforce', log = null) {
+  if (addonPackages) return;
+  addonPackages = new Set(packages);
+  addonRoot = root;
   const original = process.dlopen;
   define(process, 'dlopen', function dlopen(...args) {
     if (installedAddon(args[1])) return original.apply(process, args);
@@ -364,10 +377,7 @@ export function lockdown({ mode = 'enforce', strict = false, allowCodeGeneration
   // time, and the V8 flag of lootless-start does not stop them
   denyLoads(new Set(wanted.allowModules), mode, log, strict);
   tameCompile(mode, log);
-  if (policy) {
-    addonPackages = new Set(policy.addons.map((a) => a.package));
-    limitAddons(mode, log);
-  }
+  if (policy) limitAddons(policy.addons.map((a) => a.package), policy.dir, mode, log);
   if (codeGenerationRefused() || (strict && !wanted.allowCodeGeneration)) tameVmContexts(mode, log);
   if (strict) {
     if (!wanted.allowCodeGeneration) tameCodeGeneration(mode, log);

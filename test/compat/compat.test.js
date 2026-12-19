@@ -54,7 +54,7 @@ test('with a policy, only lodash _.template still needs code generation everywhe
   assert.deepEqual(Object.entries(expected.policy).filter(([, v]) => v !== 'ok'), [['lodash: template', 'refused']]);
 });
 
-test('a template injection in an allowed engine (ejs) reaches neither process nor the main Function', { timeout: 60_000 }, async () => {
+test('a template injection in an allowed engine (ejs) reaches neither process, nor the module loader, nor the main Function', { timeout: 60_000 }, async () => {
   copyFileSync(here('./policy.compat.json'), here('./lootless.policy.json'));
   try {
     assert.deepEqual(await run([START, 'ssti.mjs']), {
@@ -64,6 +64,9 @@ test('a template injection in an allowed engine (ejs) reaches neither process no
       viaEscape: 'refused',
       viaInclude: 'refused',
       realmFunction: 'undefined',
+      importProcess: 'refused',
+      importVm: 'refused',
+      stackTrace: 'no receivers',
     });
   } finally {
     rmSync(here('./lootless.policy.json'), { force: true });

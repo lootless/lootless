@@ -21,15 +21,28 @@
 //     }
 //   }
 //
-// Paths are relative to the policy file. A write path may not hold code (the project root, package.json,
-// node_modules, or a folder above them): code the app can write is code an attacker can plant.
-import { readFileSync, realpathSync, statSync } from 'node:fs';
+// The policy is read from the project root only (a copy planted in a folder below it is ignored). Paths are relative
+// to it and compared by their canonical names (case and Windows short names resolved). A write path may not hold
+// code: the project root, package.json, node_modules, the entry file or a folder above it, or a package (a folder
+// with a package.json or node_modules in it); code the app can write is code an attacker can plant.
+import { readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { projectRoot, isTop } from './project.js';
 
 export const POLICY_FILE = 'lootless.policy.json';
 const PACKAGE_NAME = /^(@[a-z0-9][\w.-]*\/)?[a-z0-9][\w.-]*$/;
 const MIN_REASON = 4;
+const MAX_GLOB = 200;
+const MAX_GLOB_STARS = 8;
+
+/** The canonical path: symlinks, case, and Windows short names (PROGRA~1) resolved. */
+export const canonical = (p) => realpathSync.native(p);
+
+/** Whether p is d or inside it (case-insensitive where the platform's paths are, on Windows). */
+export const inside = (p, d) => {
+  const rel = path.relative(d, p);
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+};
 
 const exists = (p) => {
   try {
@@ -49,7 +62,7 @@ class PolicyError extends Error {
 
 /**
  * The policy file for the project of `from` (an entry file or a directory), or null: lootless.policy.json in the
- * project root (see projectRoot), or in a folder between `from` and it.
+ * project root (see projectRoot), and only there: one below it could have been written by the app.
  */
 export function findPolicy(from) {
   let start;
@@ -67,15 +80,45 @@ export function findPolicy(from) {
   })();
   const file = isDir ? path.join(start, '_') : start;
   const root = projectRoot(file);
-  for (let dir = path.dirname(file); ; dir = path.dirname(dir)) {
-    const candidate = path.join(dir, POLICY_FILE);
-    if (exists(candidate)) return candidate;
-    if (dir === root || isTop(dir) || path.dirname(dir) === dir || path.relative(root, dir).startsWith('..')) return null;
-  }
+  if (isTop(root)) return null;
+  const candidate = path.join(root, POLICY_FILE);
+  return exists(candidate) ? candidate : null;
 }
 
-/** Parse and check a policy file. Throws PolicyError naming the field on anything unknown, missing, or unsafe. */
-export function loadPolicy(file) {
+/**
+ * The installed package a file belongs to, or null: the path below the project root must be node_modules/<name>
+ * (or node_modules/@scope/<name>), repeated for nested installs, with pnpm's node_modules/.pnpm/<id>/node_modules/<name>.
+ * A node_modules folder anywhere else (a package's vendor/node_modules/bcrypt) does not make a package of that name.
+ */
+export function packageOf(file, root) {
+  const rel = path.relative(root, file);
+  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return null;
+  const parts = rel.split(path.sep);
+  let name = null;
+  let i = 0;
+  while (i < parts.length - 1 && parts[i] === 'node_modules') {
+    if (parts[i + 1] === '.pnpm') {
+      if (parts[i + 3] !== 'node_modules') return null;
+      i += 3;
+      continue;
+    }
+    if (parts[i + 1]?.startsWith('@')) {
+      if (i + 3 > parts.length - 1) return null;
+      name = `${parts[i + 1]}/${parts[i + 2]}`;
+      i += 3;
+    } else {
+      name = parts[i + 1];
+      i += 2;
+    }
+  }
+  return i < parts.length && name ? name : null;
+}
+
+/**
+ * Parse and check a policy file. Throws PolicyError naming the field on anything unknown, missing, or unsafe. With
+ * the app's entry file, write paths that hold it are refused too.
+ */
+export function loadPolicy(file, { entry } = {}) {
   const name = path.basename(file);
   const fail = (where, message) => {
     throw new PolicyError(name, where, message);
@@ -86,7 +129,7 @@ export function loadPolicy(file) {
   } catch (e) {
     fail('', `not valid JSON (${e.message})`);
   }
-  const dir = path.dirname(realpathSync(file));
+  const dir = path.dirname(canonical(file));
   const object = (v, where) => {
     if (v === null || typeof v !== 'object' || Array.isArray(v)) fail(where, 'must be an object');
     return v;
@@ -116,7 +159,7 @@ export function loadPolicy(file) {
       if (typeof e.path !== 'string' || !e.path) fail(w, 'needs a "path"');
       const resolved = path.resolve(dir, e.path);
       if (!exists(resolved)) fail(w, `${e.path} does not exist`);
-      return { path: realpathSync(resolved), reason: reason(e, w) };
+      return { path: canonical(resolved), reason: reason(e, w) };
     });
 
   object(raw, '');
@@ -128,7 +171,7 @@ export function loadPolicy(file) {
   only(check, 'check', ['ignore']);
 
   const policy = {
-    file: realpathSync(file),
+    file: canonical(file),
     dir,
     write: pathEntries(allow.write, 'allow.write'),
     read: pathEntries(allow.read, 'allow.read'),
@@ -144,7 +187,7 @@ export function loadPolicy(file) {
       if (typeof e.package !== 'string' || !PACKAGE_NAME.test(e.package)) fail(w, 'needs a "package" name, such as "ejs" or "@scope/name"');
       return { package: e.package, reason: reason(e, w) };
     }),
-    // the whole process: what --allow-code-generation did; prefer naming packages (src/codegen-hooks.js)
+    // the whole process: what --allow-code-generation did; prefer naming packages (src/preload.js)
     codeGenerationEverywhere: switchEntry(allow.codeGenerationEverywhere, 'allow.codeGenerationEverywhere'),
     childProcess: switchEntry(allow.childProcess, 'allow.childProcess'),
     worker: switchEntry(allow.worker, 'allow.worker'),
@@ -154,16 +197,36 @@ export function loadPolicy(file) {
       only(e, w, ['rule', 'path', 'reason']);
       if (typeof e.rule !== 'string' || !/^[a-z-]+$/.test(e.rule)) fail(w, 'needs a "rule" (a lootless-check rule name)');
       if (typeof e.path !== 'string' || !e.path || path.isAbsolute(e.path) || e.path.split(/[\\/]/).includes('..')) fail(w, 'needs a "path": a glob relative to the policy file, such as "src/legacy/**"');
+      if (e.path.length > MAX_GLOB || (e.path.match(/\*/g)?.length ?? 0) > MAX_GLOB_STARS) fail(w, `a glob of at most ${MAX_GLOB} characters and ${MAX_GLOB_STARS} *`);
       return { rule: e.rule, path: e.path.replace(/\\/g, '/').replace(/^\.\//, ''), reason: reason(e, w) };
     }),
   };
 
   // code the app can write is code an attacker can plant: no write path may hold the project's code
-  const root = projectRoot(path.join(dir, '_'));
+  const root = canonical(projectRoot(path.join(dir, '_')));
   const code = [root, path.join(root, 'package.json'), path.join(root, 'node_modules'), dir, policy.file];
-  const inside = (p, d) => p === d || (!path.relative(d, p).startsWith('..') && !path.isAbsolute(path.relative(d, p)));
+  if (entry) code.push(canonical(entry));
+  // a package folder in it (a workspace package, vendored code): its own folder or one up to PACKAGE_DEPTH below,
+  // looking at up to PACKAGE_SCAN folders (a data folder can be large; packages sit near the top)
+  const PACKAGE_DEPTH = 4;
+  const PACKAGE_SCAN = 5000;
+  const isPackage = (top) => {
+    const queue = [[top, 0]];
+    for (let seen = 0; queue.length && seen < PACKAGE_SCAN; seen++) {
+      const [d, depth] = queue.shift();
+      let entries;
+      try {
+        entries = readdirSync(d, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      if (entries.some((e) => e.name === 'package.json' || e.name === 'node_modules')) return path.relative(top, d) || '.';
+      if (depth < PACKAGE_DEPTH) for (const e of entries) if (e.isDirectory()) queue.push([path.join(d, e.name), depth + 1]);
+    }
+    return null;
+  };
   policy.write.forEach((w, i) => {
-    const holds = code.find((c) => inside(c, w.path)) ?? (inside(w.path, path.join(root, 'node_modules')) ? path.join(root, 'node_modules') : undefined);
+    const holds = code.find((c) => inside(c, w.path)) ?? (inside(w.path, path.join(root, 'node_modules')) ? path.join(root, 'node_modules') : undefined) ?? ((p) => (p ? `a package: ${path.join(w.path, p)} has a package.json or node_modules` : undefined))(isPackage(w.path));
     if (holds) fail(`allow.write[${i}]`, `${w.path} holds the app's code (${holds}): give the app a folder of its own, such as ./data`);
   });
   return policy;

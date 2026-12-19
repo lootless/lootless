@@ -53,8 +53,9 @@ for (; i < argv.length; i++) {
     const v = argv[++i];
     if (!v) usage();
     if (!existsSync(v)) fail(`${a}: ${v} does not exist`);
-    if (a === '--root') rootOption = realpathSync(v);
-    else (a === '--allow-write' ? writes : reads).push(realpathSync(v));
+    // canonical names (case, Windows short names): lockdown compares module paths with the writable directories
+    if (a === '--root') rootOption = realpathSync.native(v);
+    else (a === '--allow-write' ? writes : reads).push(realpathSync.native(v));
   } else if (FLAGS.has(a)) on.add(a);
   else if (a.startsWith('--')) usage();
   else break;
@@ -67,10 +68,10 @@ const main = realpathSync(entry);
 const policyFile = findPolicy(main);
 let policy = null;
 if (policyFile) {
-  const opened = [...on, ...(writes.length ? ['--allow-write'] : []), ...(reads.length ? ['--allow-read'] : [])];
+  const opened = [...on, ...(writes.length ? ['--allow-write'] : []), ...(reads.length ? ['--allow-read'] : []), ...(rootOption ? ['--root'] : [])];
   if (opened.length) fail(`${opened.join(', ')}: ${policyFile} is this app's policy; declare what it needs there (allow.*), with a reason`);
   try {
-    policy = loadPolicy(policyFile);
+    policy = loadPolicy(policyFile, { entry: main });
   } catch (e) {
     fail(e.message);
   }
@@ -103,18 +104,17 @@ if (on.has('--allow-worker')) flags.push('--allow-worker');
 if (on.has('--allow-addons')) flags.push('--allow-addons');
 if (!on.has('--allow-code-generation')) flags.push('--disallow-code-generation-from-strings');
 if (!on.has('--allow-proto')) flags.push('--disable-proto=throw');
-// packages named in allow.codeGeneration get a realm where strings may become code; the rest of the process keeps V8's
-// refusal (src/codegen-hooks.js)
-const codegenPackages = policy && !policy.codeGenerationEverywhere ? policy.codeGeneration.length : 0;
-if (codegenPackages) flags.push(`--import=${new URL('../src/codegen-hooks.js', import.meta.url).href}`);
+// With a policy, src/preload.js runs before the app: native addons only from allow.addons from the first line, and the
+// packages named in allow.codeGeneration get a realm where strings may become code (the rest keeps V8's refusal)
+if (policy) flags.push(`--import=${new URL('../src/preload.js', import.meta.url).href}`);
 
 // NODE_OPTIONS reaches the child too: permission options there would widen what the flags above grant
 const env = { ...process.env, LOOTLESS_WRITABLE: writes.join(path.delimiter) };
 // lockdown() reads the policy too (native addons only from the packages it names)
 if (policy) env.LOOTLESS_POLICY = policy.file;
 else delete env.LOOTLESS_POLICY;
-if (codegenPackages) env.LOOTLESS_CODEGEN_PRELOAD = '1';
-else delete env.LOOTLESS_CODEGEN_PRELOAD;
+if (policy) env.LOOTLESS_PRELOAD = '1';
+else delete env.LOOTLESS_PRELOAD;
 if (env.NODE_OPTIONS) {
   const kept = env.NODE_OPTIONS.split(/\s+/).filter((o) => o && !/^--(permission|experimental-permission|allow-)/.test(o));
   if (kept.length !== env.NODE_OPTIONS.split(/\s+/).filter(Boolean).length) process.stderr.write('[lootless-start] ignoring permission options in NODE_OPTIONS\n');
