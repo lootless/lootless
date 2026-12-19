@@ -30,7 +30,10 @@ function serialize(data) {
   });
 }
 
-export function createTemplates({ engine, views = null, root, timeoutMs = 1000, memoryMb = 64, maxStrings = 32, options = {} } = {}) {
+// A realm holds a copy of its engine (pug's is about 3MB): a realm for every 8MB of the worker's memory, so that the
+// realms kept never fill it. Renders wait one at a time; past maxQueue waiting, a render fails at once instead of
+// holding memory for a queue that grows as fast as requests come in.
+export function createTemplates({ engine, views = null, root, timeoutMs = 1000, memoryMb = 64, maxStrings = Math.max(1, Math.floor(memoryMb / 8)), maxQueue = 256, options = {} } = {}) {
   if (!Object.hasOwn(EXT, engine)) throw new TypeError(`[lootless] createTemplates: engine must be one of ${Object.keys(EXT).join(', ')}`);
   const viewsDir = views ? path.resolve(views) : null;
   const projectDir = root ? path.resolve(root) : projectRoot(path.join(viewsDir ?? process.cwd(), '_'));
@@ -112,6 +115,7 @@ export function createTemplates({ engine, views = null, root, timeoutMs = 1000, 
       } catch (e) {
         return reject(new TypeError(`[lootless] template ${label}: the data is not JSON-like (${e.message})`));
       }
+      if (queue.length >= maxQueue) return reject(new Error(`[lootless] template ${label}: ${maxQueue} renders are already waiting (maxQueue)`));
       const id = nextId++;
       queue.push({ id, label, resolve, reject, message: { id, kind, target, json, options: optionsJson } });
       pump();

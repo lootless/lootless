@@ -81,3 +81,24 @@ test('templates an attacker wrote (ejs, pug) reach neither Node nor the app, and
     clear();
   }
 });
+
+test('audit (2026-12-20): no way out of the realm through the worker, and one render cannot spoil the next', { timeout: 120_000 }, async () => {
+  policy();
+  try {
+    const r = await json([START, 'sealed-audit.mjs']);
+    delete r.pugPoison; // what it renders is the data's business: that the next render is unchanged is what counts
+    assert.deepEqual(r, {
+      escapeEjs: 'refused,unchanged,true',
+      microtaskLoop: 'ERROR [lootless] template (string): the worker failed (over 64MB)',
+      afterMicrotaskLoop: '2',
+      queueMicrotask: 'function',
+      hostPaths: 'Error: x',
+      queue: '0,1,2,full',
+      pugVictimSame: 'true',
+      nunjucksConstructorKey: 'c-1',
+      duckWorker: 'ERROR [lootless] lockdown: a worker from an object that is not a URL or a path is refused',
+    });
+  } finally {
+    clear();
+  }
+});

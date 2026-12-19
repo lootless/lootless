@@ -170,6 +170,16 @@ export function tameWorkers(mode = 'enforce', log = null) {
       return path.resolve(p);
     }
   });
+  // a URL's own href, read through URL.prototype's getter (a subclass or a look-alike object can say anything)
+  const hrefOf = Object.getOwnPropertyDescriptor(URL.prototype, 'href').get;
+  // what the worker will load, as a string or a fresh URL: checked, then handed to Worker as checked. Anything else
+  // (an object with href and protocol, which Worker also takes as a URL) is refused.
+  const target = (filename) => {
+    if (typeof filename === 'string') return filename;
+    if (filename instanceof URL) return new URL(Reflect.apply(hrefOf, filename, []));
+    refuse('a worker from an object that is not a URL or a path');
+    return filename;
+  };
   const check = (filename, options) => {
     if (options?.eval) return refuse('a worker from a string (eval: true)');
     let url = null;
@@ -189,8 +199,9 @@ export function tameWorkers(mode = 'enforce', log = null) {
   };
   class Worker extends Original {
     constructor(filename, options) {
-      check(filename, options);
-      super(filename, options);
+      const what = target(filename);
+      check(what, options);
+      super(what, options);
     }
   }
   define(Worker, TAMED, true);

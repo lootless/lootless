@@ -13,8 +13,10 @@ export interface TemplatesOptions {
   timeoutMs?: number;
   /** The worker's heap limit, in MB. Default 64. */
   memoryMb?: number;
-  /** Realms kept for templates given as strings (one per distinct template). Default 32. */
+  /** Realms kept for templates given as strings (one per distinct template). Default: one per 8MB of memoryMb (8). */
   maxStrings?: number;
+  /** Renders that may wait for the worker; past it a render fails at once. Default 256. */
+  maxQueue?: number;
   /** The engine's options (JSON). */
   options?: Record<string, unknown>;
 }
