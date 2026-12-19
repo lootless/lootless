@@ -38,6 +38,7 @@ import { isMainThread } from 'node:worker_threads';
 import { loadPolicy, packageOf, canonical } from './policy.js';
 import { limitAddons, tameWorkers } from './lockdown.js';
 import { LOCK_FILE, readLock, rootForms, sourceHash } from './codegen-lock.js';
+import { withHint, SEE, FIX_LINE } from './hints.js';
 import {
   ReflectApply,
   ReflectDefineProperty,
@@ -91,8 +92,10 @@ let realmFunction = null;
 let rawCallSites = false; // take() and the recorder read callers' files
 const rawSites = (_, sites) => sites;
 
+const IMPORT_REFUSED = withHint('[lootless] import() is not available to generated code', 'generated code cannot load modules: pass what it needs in as data (a template\'s data or helpers)', SEE.codegen);
+const IMPORT_IN_SOURCE = withHint('[lootless] code generation: import() is not available to generated code', 'generated code cannot load modules: pass what it needs in as data (a template\'s data or helpers)', SEE.codegen);
 const refuseImport = () => {
-  throw ObjectDefineProperty(new MainError('[lootless] import() is not available to generated code'), 'code', { value: 'ERR_LOOTLESS_IMPORT_REFUSED' });
+  throw ObjectDefineProperty(new MainError(IMPORT_REFUSED), 'code', { value: 'ERR_LOOTLESS_IMPORT_REFUSED' });
 };
 
 /** The call sites above fn (all of them when fn is undefined), at most `limit`, raw (past the guard). */
@@ -265,15 +268,19 @@ function makeCheck({ mode, known, forms, packages, root, record }) {
       const h = sourceHash(kind, source, forms);
       if (MapPrototypeHas(known, h)) return '';
       const args = JSONParse(source);
-      for (let i = 0; i < args.length; i++) if (RegExpExec(IMPORT, args[i])) return '[lootless] code generation: import() is not available to generated code';
+      for (let i = 0; i < args.length; i++) if (RegExpExec(IMPORT, args[i])) return IMPORT_IN_SOURCE;
       if (mode === 'enforce') {
-        return `[lootless] code generation: this source is not in ${LOCK_FILE} (sha256 ${StringPrototypeSlice(h, 0, 12)}). If the app generated it (a new template, schema, or route), record it with lootless-start --codegen record and review the change to ${LOCK_FILE}`;
+        return withHint(
+          `[lootless] code generation: this source is not in ${LOCK_FILE} (sha256 ${StringPrototypeSlice(h, 0, 12)})`,
+          `if the app generated it (a new template, schema, or route): npx lootless-start --codegen record app.js, then review the change to ${LOCK_FILE}${FIX_LINE}if it was built from input (a template a user wrote), it is an injection: do not record it; run such input in iso.transformer()`,
+          SEE.codegen,
+        );
       }
       if (!SetPrototypeHas(seen, h)) {
         SetPrototypeAdd(seen, h);
         const pkg = packageOfCaller();
         if (mode === 'record') record(`${h}\t${pkg}\n`);
-        else FsWriteSync(2, `[lootless] code generation (report): a source from ${pkg} is not in ${LOCK_FILE} (sha256 ${StringPrototypeSlice(h, 0, 12)}); enforced, it would be refused\n`);
+        else FsWriteSync(2, `${withHint(`[lootless] code generation (report): a source from ${pkg} is not in ${LOCK_FILE} (sha256 ${StringPrototypeSlice(h, 0, 12)}); enforced, it would be refused`, `record what the app generates: npx lootless-start --codegen record app.js`, SEE.codegen)}\n`);
       }
       return '';
     } catch {

@@ -9,7 +9,8 @@ const tryIt = async (f) => {
   try {
     return String(await f());
   } catch (e) {
-    return 'ERROR ' + String(e?.message ?? e).split('\n').pop();
+    // the last line of the message, before the fix and see lines a refusal ends with (src/hints.js)
+    return 'ERROR ' + String(e?.message ?? e).split('\n').filter((l) => !/^( {2}(fix|see): | {7}\S)/.test(l)).pop();
   }
 };
 

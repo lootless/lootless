@@ -18,6 +18,7 @@
 //     exact address;
 //   - with allow: everything not listed is refused (host names, *.domains, IPs, CIDR ranges, each with an optional port);
 //   - Unix sockets and named pipes are not network egress and are not checked.
+import { withHint, SEE, FIX_LINE } from './hints.js';
 import net from 'node:net';
 import dns from 'node:dns';
 
@@ -148,11 +149,17 @@ export function guardEgress({ allow, allowMetadata = false, mode = 'enforce', lo
   const refuse = (socket, info) => {
     safely(onRefused, info);
     const what = `${info.host}${info.address && info.address !== info.host ? ` (${info.address})` : ''}:${info.port}`;
+    // the host comes from whatever the app tried to reach, possibly a request: the fix says to add it only if the app should
+    const target = `${info.host}:${info.port}`;
+    const fix =
+      info.reason === 'not on egress.allow'
+        ? `if the app should reach it: egress: { allow: [..., '${target}'] } in createApp${FIX_LINE}if it came from a request (a URL to fetch, a webhook), this refusal is the SSRF defense working`
+        : `if the app needs this address (cloud instance credentials): name it exactly in egress.allow ('${target}'), or egress: { allowMetadata: true }${FIX_LINE}these addresses hand out cloud credentials: the usual target of SSRF`;
     if (mode === 'report') {
-      safely(log, `[lootless] egress (report mode): a connection to ${what} would be refused in production: ${info.reason}`);
+      safely(log, withHint(`[lootless] egress (report mode): a connection to ${what} would be refused in production: ${info.reason}`, fix, SEE.egress));
       return null;
     }
-    return Object.assign(new Error(`[lootless] egress: connection to ${what} refused (${info.reason})`), { code: 'ERR_LOOTLESS_EGRESS' });
+    return Object.assign(new Error(withHint(`[lootless] egress: connection to ${what} refused (${info.reason})`, fix, SEE.egress)), { code: 'ERR_LOOTLESS_EGRESS' });
   };
 
   const connect = net.Socket.prototype.connect;
