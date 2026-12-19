@@ -11,3 +11,6 @@ research_notes/
 
 # Internal design notes and research (not published)
 internal/
+
+# written by test/compat for one run
+test/compat/lootless.policy.json

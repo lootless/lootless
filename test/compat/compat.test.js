@@ -4,7 +4,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { copyFileSync, readFileSync, rmSync } from 'node:fs';
 import http from 'node:http';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
@@ -36,11 +36,39 @@ for (const [layer, args] of Object.entries({
   default: ['probe.mjs', 'default'],
   strict: ['probe.mjs', 'strict'],
   start: [START, '--allow-addons', 'probe.mjs', 'default'],
+  policy: [START, 'probe.mjs', 'default'],
 })) {
-  test(`libraries under ${layer === 'start' ? 'lootless-start with the default lockdown' : `lockdown: ${layer}`} match the expected matrix`, { timeout: 120_000 }, async () => {
-    assert.deepEqual(await run(args), expected[layer]);
+  const name = { start: 'lootless-start with the default lockdown', policy: 'lootless-start with a policy naming the packages that generate code' }[layer] ?? `lockdown: ${layer}`;
+  test(`libraries under ${name} match the expected matrix`, { timeout: 120_000 }, async () => {
+    // policy.compat.json becomes this project's policy for this run only (the other layers run without one)
+    if (layer === 'policy') copyFileSync(here('./policy.compat.json'), here('./lootless.policy.json'));
+    try {
+      assert.deepEqual(await run(args), expected[layer]);
+    } finally {
+      rmSync(here('./lootless.policy.json'), { force: true });
+    }
   });
 }
+
+test('with a policy, only lodash _.template still needs code generation everywhere (it takes Function from globalThis)', () => {
+  assert.deepEqual(Object.entries(expected.policy).filter(([, v]) => v !== 'ok'), [['lodash: template', 'refused']]);
+});
+
+test('a template injection in an allowed engine (ejs) reaches neither process nor the main Function', { timeout: 60_000 }, async () => {
+  copyFileSync(here('./policy.compat.json'), here('./lootless.policy.json'));
+  try {
+    assert.deepEqual(await run([START, 'ssti.mjs']), {
+      globalProcess: 'undefined',
+      requireInRealm: 'undefined',
+      viaThis: 'refused',
+      viaEscape: 'refused',
+      viaInclude: 'refused',
+      realmFunction: 'undefined',
+    });
+  } finally {
+    rmSync(here('./lootless.policy.json'), { force: true });
+  }
+});
 
 test('the default lockdown conflicts with none of the libraries', () => {
   assert.ok(Object.values(expected.default).every((v) => v === 'ok'), JSON.stringify(expected.default));

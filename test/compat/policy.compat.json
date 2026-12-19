@@ -1,0 +1,61 @@
+{
+  "version": 1,
+  "allow": {
+    "addons": [
+      {
+        "package": "better-sqlite3",
+        "reason": "SQLite binding"
+      },
+      {
+        "package": "bcrypt",
+        "reason": "password hashing"
+      }
+    ],
+    "codeGeneration": [
+      {
+        "package": "better-sqlite3",
+        "reason": "builds row objects with Function"
+      },
+      {
+        "package": "ejs",
+        "reason": "compiles templates"
+      },
+      {
+        "package": "handlebars",
+        "reason": "compiles templates"
+      },
+      {
+        "package": "pug",
+        "reason": "compiles templates"
+      },
+      {
+        "package": "pug-runtime",
+        "reason": "wraps compiled templates"
+      },
+      {
+        "package": "promise",
+        "reason": "pug's dependency: denodeify builds wrappers with Function"
+      },
+      {
+        "package": "nunjucks",
+        "reason": "compiles templates"
+      },
+      {
+        "package": "ajv",
+        "reason": "compiles schemas"
+      },
+      {
+        "package": "fast-json-stringify",
+        "reason": "fastify's serializers"
+      },
+      {
+        "package": "fastify",
+        "reason": "route handlers and schemas"
+      },
+      {
+        "package": "find-my-way",
+        "reason": "fastify's router builds parameter objects with Function"
+      }
+    ]
+  }
+}

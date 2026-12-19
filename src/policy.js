@@ -11,6 +11,7 @@
 //       "write":        [{ "path": "./data", "reason": "uploads and the SQLite file" }],
 //       "read":         [{ "path": "/etc/app/ca.pem", "reason": "the database's CA" }],
 //       "addons":       [{ "package": "bcrypt", "reason": "password hashing" }],
+//       "codeGeneration": [{ "package": "ejs", "reason": "templates compiled at run time" }],
 //       "childProcess": { "reason": "image conversion with an external tool" },
 //       "worker":       { "reason": "CPU-heavy reports off the event loop" },
 //       "proto":        { "reason": "an old library reads __proto__" }
@@ -122,7 +123,7 @@ export function loadPolicy(file) {
   only(raw, '', ['$schema', 'version', 'allow', 'check']);
   if (raw.version !== 1) fail('version', 'must be 1');
   const allow = object(raw.allow ?? {}, 'allow');
-  only(allow, 'allow', ['write', 'read', 'addons', 'childProcess', 'worker', 'proto']);
+  only(allow, 'allow', ['write', 'read', 'addons', 'codeGeneration', 'codeGenerationEverywhere', 'childProcess', 'worker', 'proto']);
   const check = object(raw.check ?? {}, 'check');
   only(check, 'check', ['ignore']);
 
@@ -137,6 +138,14 @@ export function loadPolicy(file) {
       if (typeof e.package !== 'string' || !PACKAGE_NAME.test(e.package)) fail(w, 'needs a "package" name, such as "bcrypt" or "@scope/name"');
       return { package: e.package, reason: reason(e, w) };
     }),
+    codeGeneration: list(allow.codeGeneration, 'allow.codeGeneration').map((e, i) => {
+      const w = `allow.codeGeneration[${i}]`;
+      only(e, w, ['package', 'reason']);
+      if (typeof e.package !== 'string' || !PACKAGE_NAME.test(e.package)) fail(w, 'needs a "package" name, such as "ejs" or "@scope/name"');
+      return { package: e.package, reason: reason(e, w) };
+    }),
+    // the whole process: what --allow-code-generation did; prefer naming packages (src/codegen-hooks.js)
+    codeGenerationEverywhere: switchEntry(allow.codeGenerationEverywhere, 'allow.codeGenerationEverywhere'),
     childProcess: switchEntry(allow.childProcess, 'allow.childProcess'),
     worker: switchEntry(allow.worker, 'allow.worker'),
     proto: switchEntry(allow.proto, 'allow.proto'),

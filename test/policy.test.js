@@ -200,3 +200,91 @@ test('[policy] lootless-check skips findings under check.ignore, for that rule o
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+describe('[policy] code generation for named packages only (allow.codeGeneration)', () => {
+  // gen (CommonJS, strict, with a hashbang) and genm (ESM) may generate code; other may not
+  const files = {
+    'node_modules/gen/package.json': { name: 'gen', main: 'index.js' },
+    'node_modules/gen/index.js': "#!/usr/bin/env node\n'use strict';\nconst strict = (function () { return this === undefined; })();\nmodule.exports = { run: (s) => Function(s)(), strict, line: () => new Error('x').stack.split('\\n')[1] };\n",
+    'node_modules/genm/package.json': { name: 'genm', type: 'module', exports: './index.js' },
+    'node_modules/genm/index.js': 'export const run = (s) => Function(s)();\n',
+    'node_modules/other/package.json': { name: 'other', main: 'index.js' },
+    'node_modules/other/index.js': 'module.exports = { run: (s) => Function(s)() };\n',
+    'lootless.policy.json': { version: 1, allow: { codeGeneration: [{ package: 'gen', reason: 'compiles templates' }, { package: 'genm', reason: 'compiles templates' }] } },
+  };
+  const MAIN = `
+    import { createRequire } from 'node:module';
+    const require = createRequire(import.meta.url);
+    const r = (f) => { try { return String(f()); } catch (e) { return e instanceof EvalError ? 'refused' : e.constructor.name + ': ' + e.message; } };
+    const gen = require('gen');
+    const genm = await import('genm');
+    const other = require('other');
+    const hooks = await import(${JSON.stringify(new URL('../src/codegen-hooks.js', import.meta.url).href)});
+    console.log(JSON.stringify({
+      gen: r(() => gen.run('return 1 + 1')),
+      genm: r(() => genm.run('return 2 + 1')),
+      other: r(() => other.run('return 4')),
+      main: r(() => new Function('return 5')()),
+      gadget: r(() => ({}).constructor.constructor('return process')()),
+      noProcess: r(() => gen.run('return typeof process + typeof require + typeof Buffer')),
+      polluteRealm: r(() => gen.run('Object.prototype.polluted = 1; return ({}).polluted')),
+      take: r(() => hooks.take('guess')),
+      stillStrict: String(gen.strict),
+      line: /index\\.js:4:/.test(gen.line()) ? 'kept' : gen.line(),
+    }));`;
+
+  test('named packages (CommonJS and ESM) turn strings into code; other packages and the app do not', async () => {
+    const dir = project({ ...files, 'main.js': MAIN });
+    try {
+      const r = await runStart([path.join(dir, 'main.js')]);
+      const out = JSON.parse(r.out);
+      assert.deepEqual(
+        { gen: out.gen, genm: out.genm, other: out.other, main: out.main, gadget: out.gadget },
+        { gen: '2', genm: '3', other: 'refused', main: 'refused', gadget: 'refused' },
+        r.err,
+      );
+      assert.equal(out.stillStrict, 'true', "'use strict' stays the module's first statement");
+      assert.equal(out.line, 'kept', 'line numbers do not move');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('code generated there sees no Node globals, cannot extend the realm, and cannot get the realm by asking', async () => {
+    const dir = project({ ...files, 'main.js': MAIN });
+    try {
+      const out = JSON.parse((await runStart([path.join(dir, 'main.js')])).out);
+      assert.equal(out.noProcess, 'undefinedundefinedundefined');
+      assert.equal(out.polluteRealm, 'undefined', "the realm's prototypes are not extensible");
+      assert.equal(out.take, 'refused', 'take() without a token from a rewritten module');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('imported without lootless-start preloading it, the module installs nothing', () => {
+    const dir = project(files);
+    try {
+      const script = `
+        const hooks = await import(${JSON.stringify(new URL('../src/codegen-hooks.js', import.meta.url).href)});
+        const { createRequire } = await import('node:module');
+        const gen = createRequire(${JSON.stringify(path.join(dir, 'x.js'))})('gen');
+        let r; try { r = gen.run('return 1'); } catch (e) { r = e.constructor.name; }
+        console.log(r);`;
+      const r = spawnSync(process.execPath, ['--disallow-code-generation-from-strings', '--input-type=module', '-e', script], { encoding: 'utf8', env: { ...process.env, LOOTLESS_POLICY: path.join(dir, 'lootless.policy.json') } });
+      assert.equal(r.stdout.trim(), 'EvalError', r.stderr);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('codeGenerationEverywhere is the whole-process exception, named as such', async () => {
+    const dir = project({ 'main.js': 'console.log(new Function("return 6")())', 'lootless.policy.json': { version: 1, allow: { codeGenerationEverywhere: { reason: 'lodash _.template at run time' } } } });
+    try {
+      const r = await runStart([path.join(dir, 'main.js')]);
+      assert.equal(r.out.trim(), '6', r.err);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
