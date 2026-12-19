@@ -310,3 +310,96 @@ describe('[wasm] audit regressions: a compromised runner', () => {
     }
   });
 });
+
+// Every request starts from a snapshot taken after the file loaded: the file's size is not paid per request, and the
+// snapshot must not turn into a channel between requests (state, leftovers in memory, or a shared random sequence).
+describe('[wasm] snapshots', () => {
+  const dirs = [];
+  after(() => Promise.all(dirs.map((d) => rm(d, { recursive: true, force: true }))));
+  async function poolFor(source, options = {}) {
+    const dir = await mkdtemp(path.join(tmpdir(), 'lootless-snap-'));
+    dirs.push(dir);
+    await writeFile(path.join(dir, 'h.js'), source);
+    const iso = createIsolation({ env: 'test' });
+    pools.push(iso);
+    const lines = [];
+    const pool = iso.wasm({ source: path.join(dir, 'h.js'), runners: 1, instances: 2, log: (l) => lines.push(l), ...options });
+    await pool.warm();
+    const run = (handler, body = {}, id = 'u1') => pool.run({ user: { id }, session: id, handler, ops: [], request: { body } });
+    return { lines, run };
+  }
+
+  test('top-level code runs once per runner; every request starts from its result', async () => {
+    const { lines, run } = await poolFor('console.log("loaded");\nlet count = 0;\nconst handlers = { bump: async () => ++count };\n');
+    for (let i = 0; i < 5; i++) assert.equal(await run('bump'), 1);
+    assert.deepEqual(lines.filter((l) => l.includes('loaded')), [`[lootless] wasm ${path.relative(process.cwd(), dirs.at(-1))}${path.sep}h.js (loading): loaded`]);
+  });
+
+  test('nothing a request changes survives it: globals, prototypes, built-ins, the handlers object', async () => {
+    const { run } = await poolFor(`const handlers = {
+  poison: async () => {
+    globalThis.stolen = 'secret-of-u1';
+    Object.prototype.polluted = 'yes';
+    Array.prototype.map = () => 'hijacked';
+    JSON.stringify = () => '"hijacked"';
+    handlers.check = async () => 'replaced';
+    return 'done';
+  },
+  check: async () => ({ stolen: globalThis.stolen ?? null, polluted: ({}).polluted ?? null, map: [1].map((x) => x + 1), json: JSON.stringify({ a: 1 }) }),
+};
+`);
+    await run('poison', {}, 'u1'); // its own response is garbled too: it replaced JSON.stringify
+    for (let i = 0; i < 4; i++) assert.deepEqual(await run('check', {}, 'u2'), { stolen: null, polluted: null, map: [2], json: '{"a":1}' });
+  });
+
+  test('Math.random gives a different sequence to every request', async () => {
+    const { run } = await poolFor('const seen = Math.random();\nconst handlers = { r: async () => [seen, Math.random(), Math.random()] };\n');
+    const results = await Promise.all(Array.from({ length: 20 }, () => run('r')));
+    const firsts = new Set(results.map((r) => r[1]));
+    assert.equal(firsts.size, 20, 'every request drew a different first value');
+    for (const r of results) {
+      assert.equal(r[0], results[0][0], 'a value computed while loading is shared (documented)');
+      assert.ok(r[1] >= 0 && r[1] < 1 && r[1] !== r[2]);
+    }
+  });
+
+  test('a request that grows memory gets its engine replaced; the next request is unaffected', async () => {
+    const { run } = await poolFor('const handlers = { big: async () => { const a = []; for (let i = 0; i < 40; i++) a.push("x".repeat(100000) + i); return a.length; }, small: async () => "ok" };\n', { instances: 1 });
+    for (let i = 0; i < 3; i++) {
+      assert.equal(await run('big'), 40);
+      assert.equal(await run('small'), 'ok');
+    }
+  });
+
+  test('a large file costs little per request once loaded', async () => {
+    const filler = Array.from({ length: 3000 }, (_, i) => `function f${i}(x) { return x * ${i} + ${i}; }`).join('\n');
+    const { run } = await poolFor(`${filler}\nlet warm = 0;\nfor (let i = 0; i < 3000; i++) warm += globalThis['f' + i](1);\nconst handlers = { a: async () => warm };\n`, { cpuMs: 2000 });
+    await run('a');
+    const t0 = performance.now();
+    for (let i = 0; i < 20; i++) await run('a');
+    const per = (performance.now() - t0) / 20;
+    assert.ok(per < 15, `${per.toFixed(1)}ms per request`);
+  });
+});
+
+describe('[wasm] snapshots: engine level', () => {
+  test('an idle engine holds nothing of the request it ran', async () => {
+    const { Engine, EnginePool, execute, load } = await import('../src/isolation/wasm-engine.js');
+    const cfg = { memoryLimit: 16 * 2 ** 20, cpuMs: 1000, timeoutMs: 5000 };
+    const loaded = load(new Engine(), 'const handlers = { keep: async (ctx) => { const s = ctx.body.secret.repeat(50); return s.length; } };', cfg, [1, 2, 3, 4]);
+    assert.ok(loaded.snapshot, loaded.e);
+    const pool = new EnginePool({ instances: 1, recycleAfter: 1000, snapshot: loaded.snapshot });
+    const engine = await pool.acquire();
+    const secret = 'TOP-SECRET-7f3a9c';
+    const input = JSON.stringify({ handler: 'keep', user: { id: 'u' }, request: { body: { secret } }, seed: [5, 6, 7, 8] });
+    const out = await execute(engine, loaded.snapshot, input, cfg, async () => ({ ok: false, data: 'no' }));
+    assert.equal(out.value, secret.length * 50);
+    const bytes = Buffer.from(engine.memory.buffer);
+    assert.ok(bytes.includes(secret), 'the request ran in this engine');
+    pool.release(engine, true);
+    const idle = await pool.acquire();
+    assert.equal(idle, engine, 'same engine, put back to the snapshot');
+    assert.ok(!Buffer.from(idle.memory.buffer).includes(secret), 'no trace of the request left in memory');
+    assert.ok(Buffer.from(idle.memory.buffer).equals(Buffer.from(loaded.snapshot)));
+  });
+});

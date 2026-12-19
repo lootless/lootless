@@ -50,7 +50,7 @@ export function createIsolation(options = {}) {
     /** Cell tier: per-user V8 isolate inside a shard process. About 4x lighter and faster, but the boundary is one level weaker. */
     cells,
     /**
-     * Wasm tier: a fresh QuickJS runtime per request inside a 64MB-capped WebAssembly instance. Dangerous APIs are
+     * Wasm tier: every request starts from a snapshot of the loaded file, in a 64MB-capped WebAssembly instance. Dangerous APIs are
      * absent by construction and the capability never enters the sandbox. Handlers are plain JavaScript (no imports).
      *   const w = iso.wasm({ source: new URL('./handlers.wasm.js', import.meta.url) });
      */

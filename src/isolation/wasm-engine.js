@@ -28,10 +28,14 @@ const L = '__lootless_prelude_9f2c';
 
 /**
  * Runs before the handler file, on its first line (so line numbers in stack traces stay those of the file; the host
- * subtracts head(source).length from columns on line 1). Defines console, which collects output for the host to log,
- * and helpers for the wrappers below. Everything here is inside the sandbox: the host treats what it reports as untrusted.
+ * subtracts head(source).length from columns on line 1). Defines:
+ *   - console, which collects output for the host to log;
+ *   - Math.random, reseeded from the host for every request: requests start from one snapshot (below), so QuickJS's
+ *     own generator would give every request the same sequence;
+ *   - helpers for the program below.
+ * Everything here is inside the sandbox: the host treats what it reports as untrusted.
  */
-export const PRELUDE = `const ${L}=(()=>{const logs=[];let left=8192;const fmt=(a)=>{if(typeof a==="string")return a;if(a instanceof Error)return String(a);try{const j=JSON.stringify(a);return j===undefined?String(a):j}catch{return String(a)}};const out=(level)=>(...a)=>{if(left<=0||logs.length>=100)return;const s=String(level+a.map(fmt).join(" ")).slice(0,Math.min(1000,left));left-=s.length;logs.push(s)};const describe=(e)=>e instanceof Error?String(e)+"\\n"+String(e.stack||""):"Uncaught "+fmt(e);const pick=(h)=>h&&typeof h==="object"&&h.default&&typeof h.default==="object"&&!Object.keys(h).some((k)=>typeof h[k]==="function")?h.default:h;globalThis.console=Object.freeze({log:out(""),info:out(""),debug:out(""),warn:out("warn: "),error:out("error: ")});return Object.freeze({logs,describe,pick})})();`;
+export const PRELUDE = `const ${L}=(()=>{const logs=[];let left=8192;const fmt=(a)=>{if(typeof a==="string")return a;if(a instanceof Error)return String(a);try{const j=JSON.stringify(a);return j===undefined?String(a):j}catch{return String(a)}};const out=(level)=>(...a)=>{if(left<=0||logs.length>=100)return;const s=String(level+a.map(fmt).join(" ")).slice(0,Math.min(1000,left));left-=s.length;logs.push(s)};const describe=(e)=>e instanceof Error?String(e)+"\\n"+String(e.stack||""):"Uncaught "+fmt(e);const pick=(h)=>h&&typeof h==="object"&&h.default&&typeof h.default==="object"&&!Object.keys(h).some((k)=>typeof h[k]==="function")?h.default:h;let s0=1,s1=0,s2=0,s3=0;const rotl=(x,k)=>(x<<k)|(x>>>(32-k));const next=()=>{const r=Math.imul(rotl(Math.imul(s1,5),7),9)>>>0;const t=s1<<9;s2^=s0;s3^=s1;s1^=s2;s0^=s3;s2^=t;s3=rotl(s3,11);return r};Object.defineProperty(Math,"random",{value:function random(){return((next()>>>5)*67108864+(next()>>>6))/9007199254740992},writable:true,configurable:true,enumerable:false});const begin=(seed)=>{if(Array.isArray(seed)&&seed.length===4){s0=seed[0]|0;s1=seed[1]|0;s2=seed[2]|0;s3=seed[3]|0;if(!(s0|s1|s2|s3))s0=1}logs.length=0;left=8192};try{begin(JSON.parse(__input).seed)}catch{}globalThis.console=Object.freeze({log:out(""),info:out(""),debug:out(""),warn:out("warn: "),error:out("error: ")});return Object.freeze({logs,describe,pick,begin})})();`;
 
 // A file that starts with a "use strict" directive keeps it: the prelude would otherwise push it out of the prologue.
 const STRICT = /^\s*(['"])use strict\1/;
@@ -40,9 +44,13 @@ export function head(source) {
   return (STRICT.test(source) ? '"use strict";' : '') + PRELUDE;
 }
 
-// Failures the wrappers report themselves start with this marker and carry JSON: { e: error text, l: console lines }.
+// Failures the program reports itself start with this marker and carry JSON: { e: error text, l: console lines }.
 // Anything else in a failure is QuickJS's own message (a resource limit, or an error thrown while loading the file).
 export const REPORT = '\u0001';
+
+// The broker call the program waits on after loading the file: the runner snapshots the instance there, and answers
+// the call once per request, with the request.
+export const READY = '__lootless_ready';
 
 // QuickJS's own messages for resource limits, matched whole: a handler's error message that merely contains these words
 // (for example echoing request data) stays a 500 with its log, instead of becoming a 503 without one.
@@ -50,17 +58,30 @@ const LIMIT = /^(?:InternalError|RangeError): (?:interrupted|out of memory|stack
 export const isLimit = (firstLine) => LIMIT.test(firstLine);
 
 /**
- * The handler file is plain JavaScript that defines `const handlers = { name: async (ctx) => ... }`, or a bundle that
- * assigns its exports to `handlers` (esbuild --format=iife --global-name=handlers). Output: JSON { v: value, l: logs }.
+ * The program a runner loads: the handler file, which defines `const handlers = { name: async (ctx) => ... }` or is a
+ * bundle that assigns its exports to `handlers` (esbuild --format=iife --global-name=handlers), then code that lists
+ * the handlers, waits for a request (READY), and runs it. Output: JSON { v: value, l: logs }.
+ *
+ * Top-level code of the file therefore runs once per runner, not per request: every request starts from the state the
+ * file left after loading (a snapshot), and nothing a request does survives it.
  */
-export function wrap(source) {
+export function program(source) {
   return `${head(source)}${source}
 ;(async () => {
-  const req = JSON.parse(__input);
-  const all = ${L}.pick(typeof handlers === 'undefined' ? undefined : handlers);
-  const fn = all && Object.hasOwn(all, req.handler) ? all[req.handler] : undefined;
-  if (typeof fn !== 'function') throw '${REPORT}' + JSON.stringify({ e: 'Error: no handler "' + req.handler + '" in the file', l: ${L}.logs });
+  let all;
+  let names;
+  try {
+    all = ${L}.pick(typeof handlers === 'undefined' ? undefined : handlers);
+    names = all && typeof all === 'object' ? Object.getOwnPropertyNames(all).filter((k) => typeof all[k] === 'function').slice(0, 1000) : null;
+  } catch (e) {
+    throw '${REPORT}' + JSON.stringify({ e: ${L}.describe(e), l: ${L}.logs });
+  }
+  if (!names) throw '${REPORT}' + JSON.stringify({ e: 'no_handlers', l: ${L}.logs });
   const call = __call;
+  const req = JSON.parse(await call('${READY}', JSON.stringify({ h: names, l: ${L}.logs })));
+  ${L}.begin(req.seed);
+  const fn = Object.hasOwn(all, req.handler) ? all[req.handler] : undefined;
+  if (typeof fn !== 'function') throw '${REPORT}' + JSON.stringify({ e: 'Error: no handler "' + req.handler + '" in the file', l: ${L}.logs });
   const broker = Object.freeze({
     call: (op, args) => call(String(op), JSON.stringify(args ?? {})).then(JSON.parse, (reason) => { throw new Error(String(reason)); }),
   });
@@ -74,20 +95,8 @@ export function wrap(source) {
 })()`;
 }
 
-// Loading check, in the same form as a request (so what loads here loads for requests): the handler names, or an error.
-const LIST = `
-;(async () => {
-  try {
-    const all = ${L}.pick(typeof handlers === 'undefined' ? undefined : handlers);
-    if (!all || typeof all !== 'object') return JSON.stringify({ e: 'no_handlers', l: ${L}.logs });
-    return JSON.stringify({ h: Object.getOwnPropertyNames(all).filter((k) => typeof all[k] === 'function').slice(0, 1000), l: ${L}.logs });
-  } catch (e) {
-    return JSON.stringify({ e: ${L}.describe(e), l: ${L}.logs });
-  }
-})()`;
-
-// The same file by indirect eval, only for a location: QuickJS reports none for a syntax error in the outer script.
-// Locations then read <input>:line:col.
+// The same file by indirect eval, only to locate a load error: QuickJS reports no location for a syntax error in the
+// outer script. Locations then read <input>:line:col.
 const LOCATE = `${PRELUDE}
 ;(async () => {
   try {
@@ -99,30 +108,48 @@ const LOCATE = `${PRELUDE}
 })()`;
 
 /**
- * Load the file once without a request (in a runner, at startup): { h: handler names } or { e: error text, limit?, at? }.
- * at: 'input' when the error comes from the eval form (its frames read <input>; the eval wrapper's own read <handler>).
+ * Load the file in an engine (in a runner, at startup). Returns { h: handler names, l: logs, snapshot } on success, or
+ * { e: error text, l?, limit?, at? }; at: 'input' when the error was located by the eval form (frames read <input>).
+ * After a failure the engine must not be used.
  */
-export function inspect(engine, source, { memoryLimit, cpuMs }) {
-  const once = (script, input) => {
-    engine.uses++;
-    const state = engine.start(script, input, memoryLimit, cpuMs * 1000);
-    const out = engine.output();
-    if (state === LJ.OK) {
-      try {
-        return JSON.parse(out);
-      } catch {
-        return { e: 'unreadable result' };
-      }
+export function load(engine, source, { memoryLimit, cpuMs }, seed) {
+  engine.uses++;
+  const state = engine.start(program(source), JSON.stringify({ seed }), memoryLimit, cpuMs * 1000);
+  if (state === LJ.PENDING) {
+    const calls = engine.calls;
+    if (calls.length !== 1 || calls[0].id !== 0 || calls[0].op !== READY) return { e: 'the file calls the broker while loading; call it from handlers' };
+    let r;
+    try {
+      r = JSON.parse(calls[0].args);
+    } catch {
+      return { e: 'unreadable result' };
     }
-    if (state === LJ.PENDING) return { e: 'the file calls the broker while loading; call it from handlers' };
-    const first = out.split('\n')[0];
-    return isLimit(first) ? { e: `${first} (while loading the file: within cpuMs and memoryLimitMb?)`, limit: true } : { e: out };
-  };
-  const loaded = once(head(source) + source + LIST, '{}');
-  if (loaded.e === undefined || loaded.limit || loaded.e === 'no_handlers') return loaded;
-  const located = once(LOCATE, source);
-  // If the eval form loads, the error is specific to the real form: report that one, without a location
-  return located.e !== undefined && !located.limit ? { e: located.e, l: located.l ?? loaded.l, at: 'input' } : loaded;
+    engine.calls = [];
+    return { h: r?.h, l: r?.l, snapshot: engine.snapshot() };
+  }
+  if (state !== LJ.ERROR) return { e: 'the file did not load' };
+  const out = engine.output();
+  if (out.startsWith(REPORT)) {
+    try {
+      const r = JSON.parse(out.slice(1));
+      return { e: String(r?.e ?? 'error'), l: r?.l };
+    } catch {
+      return { e: 'unreadable error report' };
+    }
+  }
+  const first = out.split('\n')[0];
+  if (isLimit(first)) return { e: `${first} (while loading the file: within cpuMs and memoryLimitMb?)`, limit: true };
+  // A syntax error or an error thrown at the top level: QuickJS gave no location; the eval form has one
+  engine.uses++;
+  if (engine.start(LOCATE, source, memoryLimit, cpuMs * 1000) === LJ.OK) {
+    try {
+      const r = JSON.parse(engine.output());
+      if (r?.e !== undefined) return { e: String(r.e), l: r.l, at: 'input' };
+    } catch {
+      /* fall through */
+    }
+  }
+  return { e: out };
 }
 
 export class Engine {
@@ -226,24 +253,60 @@ export class Engine {
     this.instance.exports.lj_end();
     this.calls = [];
   }
+
+  /**
+   * Snapshot of the whole instance after loading the file. Linear memory is the instance's only mutable state that
+   * matters: the function table is fixed, and the stack pointer global is back at its base between calls.
+   */
+  snapshot() {
+    return new Uint8Array(this.memory.buffer).slice();
+  }
+
+  /** Put the instance back to the snapshot. False if its memory grew past it (wasm memory cannot shrink: replace it). */
+  restore(snap) {
+    if (this.memory.buffer.byteLength !== snap.length) return false;
+    new Uint8Array(this.memory.buffer).set(snap);
+    this.calls = [];
+    this.clean = true;
+    return true;
+  }
+
+  /** A new instance in the snapshot's state. */
+  static fromSnapshot(snap) {
+    const e = new Engine();
+    const grow = (snap.length - e.memory.buffer.byteLength) / 65536;
+    if (grow > 0) e.memory.grow(grow);
+    if (!e.restore(snap)) throw new Error('[lootless] wasm snapshot does not fit a new instance');
+    return e;
+  }
 }
 
 
-/** Engines for one process. In-flight requests never share an engine; worn or unhealthy engines are replaced. */
+/**
+ * Engines for one process, each in the snapshot's state when idle. In-flight requests never share an engine. An engine
+ * is put back to the snapshot as soon as its request ends (so an idle engine holds nothing of an earlier request, and
+ * the copy is not on the next request's path); worn or unhealthy engines, and engines whose memory grew, are replaced.
+ */
 export class EnginePool {
   #idle = [];
   #waiters = [];
   #count = 0;
   #closed = false;
+  #snapshot;
 
-  constructor({ instances, recycleAfter }) {
+  constructor({ instances, recycleAfter, snapshot }) {
     this.instances = instances;
     this.recycleAfter = recycleAfter;
+    this.#snapshot = snapshot;
+  }
+
+  #make() {
+    return Engine.fromSnapshot(this.#snapshot);
   }
 
   warm() {
     while (this.#count < this.instances) {
-      this.#idle.push(new Engine());
+      this.#idle.push(this.#make());
       this.#count++;
     }
   }
@@ -254,15 +317,14 @@ export class EnginePool {
     if (e) return Promise.resolve(e);
     if (this.#count < this.instances) {
       this.#count++;
-      return Promise.resolve(new Engine());
+      return Promise.resolve(this.#make());
     }
     return new Promise((resolve) => this.#waiters.push(resolve));
   }
 
   release(engine, healthy) {
     let e = engine;
-    // Replace engines that were used many times, ended badly, or whose memory grew (wasm memory never shrinks).
-    if (!healthy || e.uses >= this.recycleAfter || e.memory.buffer.byteLength > 32 * 2 ** 20) e = new Engine();
+    if (!healthy || e.uses >= this.recycleAfter || !e.restore(this.#snapshot)) e = this.#make();
     const w = this.#waiters.shift();
     if (w) w(e);
     else this.#idle.push(e);
@@ -277,13 +339,17 @@ export class EnginePool {
 
 
 /**
- * Run one request to completion in an engine.
+ * Run one request to completion in an engine that is in the snapshot's state: the program is waiting on READY (call 0),
+ * and answering it with the request starts the handler.
  * brokerCall(op, argsJson) → Promise<{ ok: boolean, data: string }> performs a broker call outside the sandbox
  * (directly on the app side, or by asking the app over IPC from a runner). Never receives the capability.
  * Returns the handler's JSON value or throws HttpError (503 for resource limits, 500 otherwise).
  */
-export async function execute(engine, source, input, { memoryLimit, cpuMs, timeoutMs }, brokerCall) {
+export async function execute(engine, snapshot, input, { cpuMs, timeoutMs }, brokerCall) {
   engine.uses++;
+  // Engines come back from release() restored; restore again only if one did not (a copy of the snapshot's size)
+  if (!engine.clean && !engine.restore(snapshot)) throw new HttpError(503, 'Service unavailable');
+  engine.clean = false;
   const deadline = Date.now() + timeoutMs;
   // One CPU budget per request, spent across every run of the engine (found by an internal audit, 2026-12-18: re-arming
   // the full budget on each broker-call resume let a request burn about 50x its budget).
@@ -298,7 +364,7 @@ export async function execute(engine, source, input, { memoryLimit, cpuMs, timeo
       leftUs -= u1.user + u1.system - u0.user - u0.system;
     }
   };
-  let state = spend((us) => engine.start(source, input, memoryLimit, us));
+  let state = spend((us) => engine.resolve(0, true, input, us));
   while (state === LJ.PENDING) {
     const calls = engine.calls.splice(0);
     if (calls.length === 0) throw new HttpError(500, 'pending without broker calls');

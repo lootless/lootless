@@ -4,8 +4,8 @@ Isolation is chosen per route. Routes without `isolate` run in the main process 
 
 ## Short version
 
-1. **Start with the wasm tier** (`iso.wasm()`). Its cost does not grow with the number of users, every request gets a fresh sandbox, and there is nothing inside to escape to.
-2. **Use the cell tier** (`iso.cells()`) for handlers that need Node APIs, npm packages that need them, or large libraries: the wasm tier runs pure-JS packages once bundled ([README](../README.md#isolation-experimental-limit-what-a-breach-can-reach)), but evaluates the whole bundle on every request (marked, 60KB: about 14ms).
+1. **Start with the wasm tier** (`iso.wasm()`). Its cost does not grow with the number of users, every request starts from a clean snapshot, and there is nothing inside to escape to.
+2. **Use the cell tier** (`iso.cells()`) for handlers that need Node APIs or npm packages that need them. Pure-JS packages run in the wasm tier once bundled ([README](../README.md#isolation-experimental-limit-what-a-breach-can-reach)); they cost startup time and memory there, not time per request.
 3. **Use the process tier** (`iso.pool()`) for a few high-assurance routes (payments, account settings) with modest traffic.
 4. **Use a transformer** (`iso.transformer()`) to parse or render data written by other users (markdown, rich text, images): no capability, fresh sandbox per call.
 
@@ -15,7 +15,7 @@ Measured on a Windows 11 development PC (Node 24); treat them as orders of magni
 
 | | wasm | cell | process |
 |---|---|---|---|
-| Memory | fixed: about 65MB per runner (2 runners by default), whatever the number of users; also measured after 480 requests that each filled 12MB. Upper bound per runner: `instances` × `memoryLimitMb` plus about 50MB | about 10MB per user with a live cell | about 38MB per user with a live process |
+| Memory | fixed, whatever the number of users: about 78MB per runner (2 runners by default) for a small file, measured after 480 requests that each filled 12MB; about 113MB with a 536KB bundle (each instance holds a copy of the loaded file's snapshot). Upper bound per runner: `instances` × `memoryLimitMb` plus about 50MB | about 10MB per user with a live cell | about 38MB per user with a live process |
 | Users with a live sandbox | none: a runtime lives for one request | users seen in the last `idleMs` (5 minutes by default) | users seen in the last `idleMs` (5 minutes by default) |
 | Throughput, one sandbox per user | about 2,000 req/s (2 runners) | about 1,500 req/s | not measured separately |
 | A new sandbox per request (`fresh`) | always | p50 about 5.5ms, about 170 req/s | p50 about 7ms, about 135 req/s |
@@ -40,12 +40,12 @@ This table assumes sandboxes run on the [sandbox host](../README.md#production-a
 |---|---|---|---|
 | read files, environment, secrets | no | no | no |
 | reach other users' data through the broker | no | no | no |
-| keep running into the user's later requests | no (fresh runtime) | yes, unless `fresh` | yes, unless `fresh` |
+| keep running into the user's later requests | no (every request starts from the snapshot) | yes, unless `fresh` | yes, unless `fresh` |
 | hold the capability token | never | never | for the current request |
 
 | With a bug in the sandbox itself, the attacker reaches | wasm | cell | process |
 |---|---|---|---|
-| a memory-safety bug in the engine inside | QuickJS: leftovers of earlier requests in the same instance (instances are recycled) | — | — |
+| a memory-safety bug in the engine inside | QuickJS: the request itself and the loaded file (memory is put back to the snapshot after every request) | — | — |
 | an escape into the process that runs it | needs a QuickJS bug and a V8 bug: requests in flight on that runner | needs a V8 bug: requests in flight on that shard | needs an OS or Node bug: that user's process |
 
 ## Moving a handler to the wasm tier

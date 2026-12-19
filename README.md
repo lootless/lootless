@@ -121,7 +121,7 @@ There are three isolation tiers, chosen per route ([how to choose, and what each
 
 | | `iso.wasm()` wasm tier | `iso.pool()` process tier | `iso.cells()` cell tier |
 |---|---|---|---|
-| Unit | a fresh QuickJS runtime **per request**, in a WebAssembly instance capped at 64MB, inside runner processes | one OS process per user | one V8 isolate per user, inside a shard process |
+| Unit | a QuickJS runtime **per request**, restored from a snapshot of the loaded file, in a WebAssembly instance capped at 64MB, inside runner processes | one OS process per user | one V8 isolate per user, inside a shard process |
 | What exists inside | ECMAScript built-ins and `ctx.broker` only, by construction | Node, restricted by the permission model | Node, restricted by sealing |
 | Capability token inside the sandbox | never (not even in the runner process) | yes (per request, short-lived) | never (the app attaches it; the shard channel is encrypted) |
 | State across requests | none | per user (unless `fresh`) | per user (unless `fresh`) |
@@ -129,7 +129,7 @@ There are three isolation tiers, chosen per route ([how to choose, and what each
 | Handlers | one JavaScript file, no Node APIs; pure-JS npm packages once bundled | any Node module | any Node module |
 | Use for | most handlers: per-request isolation at low cost | payments, personal data | handlers that need Node or npm |
 
-The wasm tier needs no deny list: Node APIs, timers, network, and module loading are absent, not sealed. A payload cannot persist (every request gets a new runtime), cannot steal a token (the app attaches it to broker calls), and is bounded in memory by the binary and in CPU by thread-CPU budgets. Engines run in runner processes (locally forked, or on the remote sandbox host with `remote`), so a CPU-bound payload never stalls the app. Its trade-offs: QuickJS is an interpreter, much slower than V8 for heavy computation, and handlers are one file of plain JavaScript (bundle npm packages into it, below).
+The wasm tier needs no deny list: Node APIs, timers, network, and module loading are absent, not sealed. A payload cannot persist (every request starts from the same snapshot, taken before any request ran), cannot steal a token (the app attaches it to broker calls), and is bounded in memory by the binary and in CPU by thread-CPU budgets. Engines run in runner processes (locally forked, or on the remote sandbox host with `remote`), so a CPU-bound payload never stalls the app. Its trade-offs: QuickJS is an interpreter, much slower than V8 for heavy computation, and handlers are one file of plain JavaScript (bundle npm packages into it, below).
 
 ```js
 // handlers.wasm.js — read as text and run inside the sandbox; Node never imports it
@@ -151,7 +151,12 @@ When a handler throws, the error and its location (`handlers.wasm.js:12:5`) go t
 esbuild src/handlers.js --bundle --format=iife --global-name=handlers --platform=neutral --minify --sourcemap --outfile=handlers.wasm.js
 ```
 
-`src/handlers.js` exports its handlers (`export const listNotes = ...`, or `export default { ... }`). With `--sourcemap`, error locations point into your original files. Every request evaluates the whole file in a fresh runtime, so its size is paid on every request; measured per request: date-fns `format` (19KB) 3ms, marked (60KB) 14ms, zod (443KB) 32ms, against under 1ms for a small handler. Keep large libraries out of hot routes, or raise `cpuMs` for them.
+`src/handlers.js` exports its handlers (`export const listNotes = ...`, or `export default { ... }`). With `--sourcemap`, error locations point into your original files.
+
+Each runner loads the file once, when it starts, and snapshots the engine; every request starts from that snapshot, and the engine is put back to it as soon as the request ends. A library's size is therefore paid at startup and in memory, not per request. Measured per request: a small handler 0.35ms, marked (60KB) 0.4ms, zod (443KB) 0.9ms, marked + zod + date-fns (536KB) 1.3ms (without snapshots: 14ms, 32ms, 42ms). Runner startup: 75ms to 155ms. Every engine instance holds a copy of the snapshot (1.3MB for a small file, 6.6MB for the 536KB bundle), so a runner uses about `instances + 1` times that. Two consequences of loading once:
+
+- Code at the top level of the file runs once per runner, and what it computes is shared by every request: random values drawn there are the same for all requests. Draw per-request values inside handlers (`Math.random` is reseeded for every request).
+- `memoryLimitMb` covers what the file allocates while loading as well as what a request allocates.
 
 Cells seal process-wide APIs (V8 flags, kill, nested workers, sqlite, and more). Sealing is a deny list, so an **API surface audit test** compares every API visible inside a cell with a reviewed snapshot. A Node upgrade that adds a new API fails the test until it is reviewed.
 
@@ -233,7 +238,7 @@ It also reports what it could not test: attempts the broker refused before the o
 
 - **Second-order payloads.** A payload stored in shared data (a comment, a message, an uploaded file) runs in the *victim's* sandbox with the *victim's* capability when the victim's handler processes it. It cannot reach other users, but it can use whatever the route grants. A read route holds only read ops, and on the sandbox host sandboxes cannot open sockets (not even loopback), so there is no channel out. In a shared (non-fresh) sandbox, though, the payload can wait for the victim's later write requests and reuse them. The attack suite includes a control test that demonstrates exactly this. Use `fresh` or a transformer for any route that interprets other users' data.
 - **The Node permission model is not a security boundary.** Node's documentation says it does not protect against malicious code. In Lootless it is one layer. The boundary is the container: a remote sandbox host with no network, no secrets, and a read-only filesystem. In production (any environment but `development` or `test`), local isolation in every tier, wasm runners included, refuses to start unless you pass `unsafeLocal: true`.
-- **The wasm tier shares linear memory between sequential requests in one instance.** In-flight requests never share an instance, and instances are recycled, but a QuickJS memory-safety bug could expose leftovers of an earlier request in the same instance. An escape from QuickJS alone stays inside that instance's linear memory; other requests in flight run in other instances. Reaching the runner process takes a second bug, in V8's WebAssembly sandbox. Runners hold no tokens or secrets, but such a chain would see the requests in flight on that runner and could make broker calls for them; run runners on the remote sandbox host in production.
+- **A wasm engine instance runs many requests in turn.** In-flight requests never share an instance, and an instance's memory is put back to the snapshot as soon as each request ends, so an earlier request leaves nothing behind in it. A QuickJS memory-safety bug exploited by one request sees only that request and the loaded file. An escape from QuickJS alone stays inside that instance's linear memory; other requests in flight run in other instances. Reaching the runner process takes a second bug, in V8's WebAssembly sandbox. Runners hold no tokens or secrets, but such a chain would see the requests in flight on that runner and could make broker calls for them; run runners on the remote sandbox host in production.
 - **Cells share a process.** The cell tier's sealing is a deny list, and the API surface audit catches new APIs, not V8 memory-safety bugs or process-level resources. Cells share their shard's file descriptors, so the shard's IPC channel is encrypted and authenticated and carries no capabilities; a cell that tampers with it can still crash its shard, failing the requests in flight there. A shard that dies unexpectedly sends its sessions to randomly chosen quarantine shards (`quarantineShards`, default 4); each further crash clears the suspects that were elsewhere and scatters the rest again, so a user who keeps crashing shards soon runs alone and is refused for `quarantineMs` (default 15 minutes). Who was on a shard comes from the app's own records, not from the shard. Shards that die together (a sandbox host restart, the host running out of memory) count against no one. Each new account still gets one crash on a regular shard, so limit account creation. A V8 escape reaches every request in flight on that shard. Use the process tier for high-assurance routes.
 - **The main process is not isolated.** The router, parsers, authentication, and brokers run with full privileges; only handler code is isolated. Authorization moves into broker functions; it does not disappear. Keep brokers small and declare `owner` on every op that returns per-user data.
 - **Cost.** About 38MB per active user in the process tier, about 10MB in the cell tier. Isolate the routes that need it, not everything.
@@ -361,7 +366,7 @@ Limits: Shield is a filter, not isolation. A vulnerability whose request looks n
 ## Running
 
 ```bash
-npm test          # 283 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
+npm test          # 289 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
 npm run test:os   # Docker: attack suite against a network-less sandbox host (network and memory isolation)
 npm run bench     # isolation performance
 npm run bench:per-request   # per-request isolation: wasm vs cell vs process

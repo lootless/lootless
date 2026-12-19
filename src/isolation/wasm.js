@@ -1,6 +1,7 @@
-// Wasm tier (app side): each request runs in a fresh QuickJS runtime inside a WebAssembly instance.
+// Wasm tier (app side): each request runs in a QuickJS runtime inside a WebAssembly instance.
 //
-//   per request:   new JSRuntime (no state survives the request; no Node APIs, timers, or I/O exist inside)
+//   per request:   the instance starts from a snapshot taken after loading the file, and is put back to it when the
+//                  request ends (no state survives the request; no Node APIs, timers, or I/O exist inside)
 //   per instance:  separate linear memory, hard-capped at 64MB by the binary; in-flight requests never share one
 //   per runner:    engines run in separate runner processes (wasm-runtime.js), locally forked or on the remote
 //                  sandbox host (remote: socketPath), never in the app's main thread
@@ -10,7 +11,7 @@
 //   ECMAScript built-ins, __input, and __call. There is nothing to audit when Node adds an API.
 // - The capability token never leaves the app: runners ask for broker calls by op name and the app attaches the
 //   token. Neither the sandbox nor the runner process ever holds one.
-// - Cost: a fresh runtime per request costs well under a millisecond, so per-request isolation is the default.
+// - Cost: starting a request from the snapshot costs well under a millisecond, so per-request isolation is the default.
 // Trade-offs: QuickJS is an interpreter (much slower than V8 for heavy compute), and handlers are one JavaScript file
 // with no imports or Node APIs (pure-JS npm packages work once bundled into it). Only broker calls reach the outside.
 import { fork } from 'node:child_process';
@@ -196,7 +197,7 @@ export class WasmPool {
     return 'wasm';
   }
 
-  /** Every request already gets a fresh runtime; nothing to release. */
+  /** Every request already starts from the snapshot; nothing to release. */
   release() {}
 
   #pick() {

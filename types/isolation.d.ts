@@ -317,7 +317,7 @@ export interface WasmPoolOptions {
   runners?: number;
   /** Engine instances per runner. Default 8. */
   instances?: number;
-  /** Per-request memory, below 64. Default 16. */
+  /** Memory for the loaded file plus one request, below 64. Default 16. */
   memoryLimitMb?: number;
   /** CPU budget per request. Default 100. */
   cpuMs?: number;
@@ -334,7 +334,7 @@ export interface WasmPoolOptions {
   log?: (line: string) => void;
 }
 
-/** Wasm tier: a fresh QuickJS runtime per request. */
+/** Wasm tier: every request starts from a snapshot of the loaded file, in a QuickJS runtime. */
 export declare class WasmPool implements PoolCommon {
   constructor(options: WasmPoolOptions, deps: PoolDeps);
   readonly tier: 'wasm';
@@ -342,7 +342,7 @@ export declare class WasmPool implements PoolCommon {
   accessOf(op: string): Access | undefined;
   describeOp(op: string): OpDescription | undefined;
   opNames(): string[];
-  /** No-op: every request already gets a fresh runtime. */
+  /** No-op: every request already starts from the snapshot. */
   release(session?: string): void;
   /** Called by the app for each route on this pool; a name the file does not define is reported when it loads. */
   expectHandler(name: string, where: string): void;
@@ -399,7 +399,7 @@ export interface Isolation {
   pool(options: SandboxPoolOptions): SandboxPool;
   /** Cell tier: per-user V8 isolate inside a shard process. */
   cells(options: CellPoolOptions): CellPool;
-  /** Wasm tier: a fresh QuickJS runtime per request. */
+  /** Wasm tier: every request starts from a snapshot of the loaded file. */
   wasm(options: WasmPoolOptions): WasmPool;
   /** Interpret other users' data with no capability, in a fresh sandbox per call. Default tier 'cell'. */
   transformer(options: { tier?: 'cell' } & CellPoolOptions): Transformer<CellPool>;

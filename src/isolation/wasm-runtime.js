@@ -7,38 +7,43 @@
 //   attaches the token. A V8/wasm engine escape therefore lands in a process with nothing to take (and, on the
 //   remote sandbox host, no network).
 //
+// At startup the runner loads the handler file once and snapshots the engine (wasm-engine.js: program, load). Every
+// request starts from that snapshot, so the file's size is not paid per request, and nothing a request does survives it.
+//
 // Protocol (IPC, JSON):
 //   app → runner  { t: 'req', id, handler, user, request }   { t: 'ret', id, callId, ok, data }
 //   runner → app  { t: 'call', id, callId, op, args }         { t: 'res', id, ok, value | status, limit, error, logs }
-//                 { t: 'ready', handlers | error, logs }  (once, after loading the file)
+//                 { t: 'ready', handlers | error, at, logs }  (once, after loading the file)
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { EnginePool, execute, inspect, wrap } from './wasm-engine.js';
+import { Engine, EnginePool, execute, load } from './wasm-engine.js';
 
 const KEEP_ENV = new Set(['SystemRoot', 'SYSTEMROOT', 'windir']);
 for (const k of Object.keys(process.env)) if (!KEEP_ENV.has(k)) delete process.env[k];
 process.on('disconnect', () => process.exit(0));
 
 const text = readFileSync(fileURLToPath(process.argv[2]), 'utf8');
-const source = wrap(text);
 const cfg = JSON.parse(process.argv[3]);
-const engines = new EnginePool({ instances: cfg.instances, recycleAfter: cfg.recycleAfter });
-engines.warm();
+// Seeds for Math.random inside the sandbox, fresh per request (requests share one snapshot, and so its generator state)
+const seed = () => Array.from(crypto.getRandomValues(new Uint32Array(4)));
 
 const pendingCalls = new Map(); // `${id}:${callId}` → resolve
 let callSeq = 0;
+let engines = null; // set once the file has loaded
+let snapshot = null;
 
 function send(m) {
   if (process.connected) process.send(m);
 }
 
 async function handle(m) {
+  if (!engines) return send({ t: 'res', id: m.id, ok: false, status: 500 }); // the file did not load (reported at ready)
   const engine = await engines.acquire();
   if (!engine) return send({ t: 'res', id: m.id, ok: false, status: 503 });
   let healthy = true;
   try {
-    const input = JSON.stringify({ handler: m.handler, user: m.user, request: m.request });
-    const { value, logs } = await execute(engine, source, input, cfg, (op, args) => new Promise((resolve) => {
+    const input = JSON.stringify({ handler: m.handler, user: m.user, request: m.request, seed: seed() });
+    const { value, logs } = await execute(engine, snapshot, input, cfg, (op, args) => new Promise((resolve) => {
       const callId = ++callSeq;
       pendingCalls.set(`${m.id}:${callId}`, resolve);
       send({ t: 'call', id: m.id, callId, op, args });
@@ -49,7 +54,6 @@ async function handle(m) {
     send({ t: 'res', id: m.id, ok: false, status: e?.status === 503 ? 503 : 500, limit: e?.limit, error: e?.detail, logs: e?.logs });
   } finally {
     for (const key of pendingCalls.keys()) if (key.startsWith(`${m.id}:`)) pendingCalls.delete(key);
-    engine.end();
     engines.release(engine, healthy);
   }
 }
@@ -66,20 +70,21 @@ process.on('message', (m) => {
   }
 });
 
-// Load the file once before taking requests: the app reports a syntax error, a missing handlers object, or a route
-// naming a handler the file does not define, at startup and with a location, instead of failing every request.
+// Load the file before taking requests: the app reports a syntax error, a missing handlers object, or a route naming
+// a handler the file does not define, at startup and with a location, instead of failing every request.
 // A resource limit hit while loading may be load on the machine, not the file: tried up to three times.
 let loaded;
 for (let attempt = 0; attempt < 3; attempt++) {
-  const probe = await engines.acquire();
   try {
-    loaded = inspect(probe, text, cfg);
+    loaded = load(new Engine(), text, cfg, seed());
   } catch (e) {
     loaded = { e: String(e?.message ?? e) };
-  } finally {
-    probe.end();
-    engines.release(probe, false);
   }
   if (!loaded.limit) break;
+}
+if (loaded.snapshot) {
+  snapshot = loaded.snapshot;
+  engines = new EnginePool({ instances: cfg.instances, recycleAfter: cfg.recycleAfter, snapshot });
+  engines.warm();
 }
 send({ t: 'ready', handlers: loaded.h, error: loaded.e, at: loaded.at, logs: loaded.l });
