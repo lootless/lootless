@@ -47,6 +47,23 @@ await app.listen(3000);   // binds to 127.0.0.1 by default
 | **Danger is named** | `unsafeRaw()`, `ctx.unsafe.rawBody`, `ctx.unsafe.setHeader()` |
 | **Production by default** | Without `env`, the app runs in production mode |
 
+Failing closed should cost one restart, not one per setting. `createApp`, each route, sandbox pools, and `lootless.policy.json` check everything before throwing, and the error (`ConfigError`, code `ERR_LOOTLESS_CONFIG`) lists every problem with a fix to copy:
+
+```
+[lootless] createApp: 3 problems (all of them; fix them together)
+   1. unknown app option "cspmode" (typos in security config are fatal)
+      fix: did you mean "cspMode"?
+   2. `secret` is required outside development (>= 32 bytes, e.g. `openssl rand -base64 48`).
+      fix: secret: process.env.APP_SECRET
+           generate one: node -e "console.log(require('node:crypto').randomBytes(48).toString('base64url'))"
+           on your own machine: run with NODE_ENV=development, or pass env: 'development'
+   3. `allowedHosts` is required outside development (Host header / DNS rebinding protection).
+      fix: allowedHosts: ['example.com']   (the names clients use to reach the app; add ':port' for a non-default port)
+           on your own machine: run with NODE_ENV=development, or pass env: 'development'
+```
+
+`error.problems` holds the same list as `{ message, fix }` objects.
+
 ## Attacks blocked by default
 
 | Attack | Defense |
@@ -533,7 +550,7 @@ Limits: Shield is a filter, not isolation. A vulnerability whose request looks n
 ## Running
 
 ```bash
-npm test          # 490 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
+npm test          # 500 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
 npm run test:os   # Docker: attack suite against a network-less sandbox host (network and memory isolation)
 npm run bench     # isolation performance
 npm run bench:per-request   # per-request isolation: wasm vs cell vs process

@@ -183,7 +183,7 @@ export const s = {
 export function toSchema(x) {
   if (x instanceof Schema) return x;
   if (x && typeof x === 'object') return object(x);
-  throw new TypeError('Expected a schema (s.*) or an object shape');
+  throw new TypeError(`[lootless] expected a schema (s.*) or an object shape (got ${x === null ? 'null' : typeof x})`);
 }
 
 export function validate(schema, value, { coerce = false } = {}) {

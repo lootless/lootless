@@ -7,6 +7,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import path from 'node:path';
 import { HttpError } from '../errors.js';
 import { positiveInt } from '../ratelimit.js';
+import { problems as collectProblems, didYouMean } from '../errors.js';
 import { assertNoSecretsReadable, sandboxStatus, sanitizeLogText, minimalEnv } from './util.js';
 import { remoteLauncher } from './remote.js';
 
@@ -33,31 +34,50 @@ export class SandboxPool {
 
   // production defaults to true: constructing a pool directly must not skip the production safeguards
   constructor(options, { issue, broker, onEvent, production = true }) {
-    for (const k of Object.keys(options)) if (!POOL_KEYS.has(k)) throw new Error(`[lootless] unknown sandbox pool option "${k}"`);
+    // every problem at once, each with its fix (src/errors.js)
+    const problems = collectProblems('sandbox pool');
+    for (const k of Object.keys(options)) {
+      if (POOL_KEYS.has(k)) continue;
+      const near = didYouMean(k, POOL_KEYS);
+      problems.add(`unknown sandbox pool option "${k}"`, near ? `did you mean "${near}"?` : `known options: ${[...POOL_KEYS].join(', ')}`);
+    }
+    if (typeof options.module !== 'string' && !(options.module instanceof URL)) {
+      problems.add('pool.module must be the handler file', "module: new URL('./handlers.js', import.meta.url)");
+    }
     const modulePath = options.module instanceof URL ? fileURLToPath(options.module) : path.resolve(String(options.module));
-    const extraRead = (options.allowRead ?? []).map((p) => path.resolve(p));
-    assertNoSecretsReadable([path.dirname(modulePath), ...extraRead]);
+    if (options.allowRead !== undefined && (!Array.isArray(options.allowRead) || options.allowRead.some((p) => typeof p !== 'string'))) {
+      problems.add('pool.allowRead must be an array of paths', "allowRead: ['./data/templates']");
+    }
+    const extraRead = Array.isArray(options.allowRead) ? options.allowRead.filter((p) => typeof p === 'string').map((p) => path.resolve(p)) : [];
+    problems.check(() => assertNoSecretsReadable([path.dirname(modulePath), ...extraRead]), 'move the handler file (and allowRead paths) to a folder without secrets, such as ./sandbox');
+    const int = (name, value, example) => problems.check(() => positiveInt(`pool.${name}`, value), `${name}: ${example}`).value;
     this.#opts = {
       modulePath,
-      allowRead: [...new Set([SRC_DIR, path.dirname(modulePath), ...(options.allowRead ?? []).map((p) => path.resolve(p))])],
+      allowRead: [...new Set([SRC_DIR, path.dirname(modulePath), ...extraRead])],
       size: options.size ?? 2,
-      maxRequests: positiveInt('pool.maxRequests', options.maxRequests ?? 1_000),
-      idleMs: positiveInt('pool.idleMs', options.idleMs ?? 300_000),
-      timeoutMs: positiveInt('pool.timeoutMs', options.timeoutMs ?? 5_000),
-      maxMessageBytes: positiveInt('pool.maxMessageBytes', options.maxMessageBytes ?? 256 * 1024),
+      maxRequests: int('maxRequests', options.maxRequests ?? 1_000, '1000'),
+      idleMs: int('idleMs', options.idleMs ?? 300_000, '300_000'),
+      timeoutMs: int('timeoutMs', options.timeoutMs ?? 5_000, '5000'),
+      maxMessageBytes: int('maxMessageBytes', options.maxMessageBytes ?? 256 * 1024, '256 * 1024'),
       env: { ...minimalEnv(), ...(options.env ?? {}) },
       // Heap cap so a compromised sandbox cannot allocate unbounded memory and OOM the host.
-      memoryLimitMb: positiveInt('pool.memoryLimitMb', options.memoryLimitMb ?? 64),
+      memoryLimitMb: int('memoryLimitMb', options.memoryLimitMb ?? 64, '64'),
       // Sandbox output is attacker-controlled: per-sandbox total cap + control-character stripping + prefix (prevents log injection and flooding)
-      logBytes: positiveInt('pool.logBytes', options.logBytes ?? 16 * 1024),
+      logBytes: int('logBytes', options.logBytes ?? 16 * 1024, '16 * 1024'),
       log: options.log ?? ((line) => process.stderr.write(`${line}\n`)),
     };
     // remote: socket path of the remote sandbox host (runs in a container with no network; src/isolation/remote.js)
-    if (options.remote !== undefined && typeof options.remote !== 'string') throw new TypeError('[lootless] pool.remote must be a socket path');
+    if (options.remote !== undefined && typeof options.remote !== 'string') problems.add('pool.remote must be a socket path', "remote: '/run/lootless/sandbox.sock'");
+    if (production && !options.remote && options.unsafeLocal !== true) {
+      problems.add(
+        'local isolation is not a security boundary in production: the Node permission model does not stop malicious code. Run sandboxes on a remote sandbox host (remote: socketPath; see the README section "Production: a sandbox host without a network"), or pass unsafeLocal: true to accept the risk',
+        "remote: '/run/lootless/sandbox.sock'   (a sandbox host in a container without a network)\nor unsafeLocal: true   (accepting that a sandbox escape reaches this host)\nor the wasm tier, which needs neither: iso.wasm({ source })",
+      );
+    }
+    if (typeof this.#opts.log !== 'function') problems.add('pool.log must be a function', 'log: (line) => logger.warn(line)');
+    if (!Number.isSafeInteger(this.#opts.size) || this.#opts.size < 0) problems.add('pool.size must be a non-negative integer', 'size: 2');
+    problems.done();
     this.#launch = options.remote ? remoteLauncher(options.remote) : null;
-    if (production && !options.remote && options.unsafeLocal !== true) throw new Error('[lootless] local isolation is not a security boundary in production: the Node permission model does not stop malicious code. Run sandboxes on a remote sandbox host (remote: socketPath; see the README section "Production: a sandbox host without a network"), or pass unsafeLocal: true to accept the risk');
-    if (typeof this.#opts.log !== 'function') throw new TypeError('[lootless] pool.log must be a function');
-    if (!Number.isSafeInteger(this.#opts.size) || this.#opts.size < 0) throw new TypeError('[lootless] pool.size must be a non-negative integer');
     this.#issue = issue;
     this.#broker = broker;
     this.#onEvent = onEvent;

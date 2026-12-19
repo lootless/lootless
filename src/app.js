@@ -1,7 +1,7 @@
 import http from 'node:http';
 import path from 'node:path';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { HttpError } from './errors.js';
+import { HttpError, ConfigError, problems as collectProblems, didYouMean } from './errors.js';
 import { SafeHtml, safeJsonStringify } from './html.js';
 import { validate, toSchema, ValidationError, Schema, s } from './validate.js';
 import { Cookies } from './cookies.js';
@@ -217,56 +217,94 @@ export class App {
   #routes = [];
 
   constructor(options = {}) {
+    if (options === null || typeof options !== 'object' || Array.isArray(options)) {
+      throw new ConfigError('createApp', [{ message: 'createApp() takes an options object', fix: "createApp({ secret: process.env.APP_SECRET, allowedHosts: ['example.com'] })" }]);
+    }
+    // Every problem is collected and thrown once, each with a fix: strict defaults should cost one restart, not one per setting
+    const problems = collectProblems('createApp');
     for (const k of Object.keys(options)) {
-      if (!APP_OPTIONS.has(k)) throw new Error(`[lootless] unknown app option "${k}" (typos in security config are fatal)`);
+      if (!APP_OPTIONS.has(k)) {
+        const near = didYouMean(k, APP_OPTIONS);
+        problems.add(`unknown app option "${k}" (typos in security config are fatal)`, near ? `did you mean "${near}"?` : `known options: ${[...APP_OPTIONS].join(', ')}`);
+      }
     }
     // Default is production, so dev mode is never enabled by accident
     this.env = options.env ?? process.env.NODE_ENV ?? 'production';
     this.dev = this.env === 'development';
     this.logger = options.logger ?? console;
+    // a missing secret or host list on a developer's machine usually means NODE_ENV was never set
+    const local = options.env === undefined && process.env.NODE_ENV === undefined ? "\non your own machine: run with NODE_ENV=development, or pass env: 'development'" : '';
 
-    const secret = resolveSecret(options.secret, this.dev, this.logger);
-    this._keys = { cookie: deriveKey(secret, 'cookie'), csrf: deriveKey(secret, 'csrf') };
-    this._secretsPlan = secretsPlan(options.secrets, this.env);
-    if (options.hostChecks !== undefined && typeof options.hostChecks !== 'boolean') throw new TypeError('[lootless] hostChecks must be a boolean');
+    const secret = problems.check(() => resolveSecret(options.secret, this.dev, this.logger), (m) =>
+      (m.includes('at least') ? 'use a longer value' : 'secret: process.env.APP_SECRET') +
+      `\ngenerate one: node -e "console.log(require('node:crypto').randomBytes(48).toString('base64url'))"` +
+      (m.includes('required') ? local : ''),
+    ).value;
+    this._secretsPlan = problems.check(() => secretsPlan(options.secrets, this.env), 'secrets: true, false, or { values: [...], env: true, block: false }').value;
+    if (options.hostChecks !== undefined && typeof options.hostChecks !== 'boolean') problems.add('hostChecks must be a boolean', 'hostChecks: true (or false)');
     this._hostChecks = options.hostChecks ?? !LOCAL_ENVS.has(this.env);
-    // the app's own key material, for the leak check (src/secrets.js)
-    this._ownSecrets = [{ name: 'app secret', value: secret }, { name: 'cookie key', value: this._keys.cookie }, { name: 'csrf key', value: this._keys.csrf }];
     this._leaks = null;
 
-    if (!this.dev && !options.allowedHosts?.length) {
-      throw new Error('[lootless] `allowedHosts` is required outside development (Host header / DNS rebinding protection).');
+    let hosts = options.allowedHosts;
+    if (hosts !== undefined && (!Array.isArray(hosts) || hosts.some((h) => typeof h !== 'string' || !h))) {
+      problems.add('`allowedHosts` must be an array of host names', "allowedHosts: ['example.com', 'www.example.com']");
+      hosts = undefined;
+    } else if (!this.dev && !hosts?.length) {
+      problems.add(
+        '`allowedHosts` is required outside development (Host header / DNS rebinding protection).',
+        `allowedHosts: ['example.com']   (the names clients use to reach the app; add ':port' for a non-default port)${local}`,
+      );
     }
-    this._allowedHosts = options.allowedHosts ? new Set(options.allowedHosts.map((h) => h.toLowerCase())) : null;
+    this._allowedHosts = hosts?.length ? new Set(hosts.map((h) => h.toLowerCase())) : null;
+    if (options.authenticate !== undefined && typeof options.authenticate !== 'function') problems.add('authenticate must be a function', 'authenticate: async (ctx) => user or null');
     this._authenticate = options.authenticate ?? null;
-    if (options.limits !== undefined) checkKeys('limits', options.limits, LIMIT_KEYS);
-    this._limits = { body: 100 * 1024, params: 100, ...options.limits };
-    for (const k of LIMIT_KEYS) positiveInt(`limits.${k}`, this._limits[k]);
-    if (options.rateLimit !== undefined && options.rateLimit !== false && (typeof options.rateLimit !== 'object' || options.rateLimit === null)) {
-      throw new TypeError('[lootless] rateLimit must be an options object or false');
+    this._limits = { body: 100 * 1024, params: 100 };
+    if (options.limits !== undefined && problems.check(() => checkKeys('limits', options.limits, LIMIT_KEYS), `limits: { ${[...LIMIT_KEYS].join(', ')} }`).ok) {
+      Object.assign(this._limits, options.limits);
     }
-    this._rateLimiter = options.rateLimit === false ? null : new RateLimiter(options.rateLimit);
+    for (const k of LIMIT_KEYS) problems.check(() => positiveInt(`limits.${k}`, this._limits[k]), `limits: { ${k}: ${k === 'body' ? '1024 * 1024' : '100'} }`);
+    if (options.rateLimit !== undefined && options.rateLimit !== false && (typeof options.rateLimit !== 'object' || options.rateLimit === null)) {
+      problems.add('rateLimit must be an options object or false', 'rateLimit: { windowMs: 60_000, max: 300 } (or false behind a limiter of your own)');
+    } else if (options.rateLimit !== false) {
+      this._rateLimiter = problems.check(() => new RateLimiter(options.rateLimit), 'rateLimit: { windowMs: 60_000, max: 300, maxKeys: 100_000 }').value ?? null;
+    }
+    this._rateLimiter ??= null;
     this._csp = options.csp ?? {};
     if (options.cspMode !== undefined && options.cspMode !== 'enforce' && options.cspMode !== 'report-only') {
-      throw new TypeError("[lootless] cspMode must be 'enforce' or 'report-only'");
+      problems.add("cspMode must be 'enforce' or 'report-only'", "cspMode: 'enforce'");
     }
     this._cspReportOnly = options.cspMode === 'report-only';
-    if (this._cspReportOnly) this.logger.warn?.('[lootless] CSP is in report-only mode: violations are reported, not blocked. Use only while migrating.');
-    this._cors = compileCors(options.cors, this.dev);
+    this._cors = problems.check(() => compileCors(options.cors, this.dev), "cors: { origins: ['https://app.example.com'], credentials: true }").value;
     this._cookieDomain = null;
     if (options.cookieDomain !== undefined) {
       const d = String(options.cookieDomain).toLowerCase();
-      if (!/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(d)) throw new TypeError('[lootless] cookieDomain must be a bare domain like "example.com"');
-      // Every allowed host must be the domain itself or one of its subdomains, so cookies never go to a foreign domain.
-      for (const h of this._allowedHosts ?? []) {
-        const host = h.replace(/:\d+$/, '');
-        if (host !== d && !host.endsWith(`.${d}`)) throw new Error(`[lootless] cookieDomain "${d}" does not cover allowed host "${h}"`);
+      if (!/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(d)) problems.add('cookieDomain must be a bare domain like "example.com"', "cookieDomain: 'example.com'");
+      else {
+        // Every allowed host must be the domain itself or one of its subdomains, so cookies never go to a foreign domain.
+        for (const h of this._allowedHosts ?? []) {
+          const host = h.replace(/:\d+$/, '');
+          if (host !== d && !host.endsWith(`.${d}`)) problems.add(`cookieDomain "${d}" does not cover allowed host "${h}"`, 'remove that host from allowedHosts, or use a cookieDomain both share');
+        }
+        this._cookieDomain = d;
       }
-      this._cookieDomain = d;
     }
+    this._lockdown = problems.check(() => lockdownPlan(options.lockdown, this.env), 'lockdown: true, false, or { strict: true, allowCodeGeneration, allowModules: [...] }').value;
+    this._egress = problems.check(() => egressPlan(options.egress, this.env), "egress: true, false, or { allow: ['api.example.com'], allowMetadata: false }").value;
+    for (const k of ['logger', 'onSecurityEvent']) {
+      if (options[k] !== undefined && (k === 'logger' ? options[k] === null || typeof options[k] !== 'object' : typeof options[k] !== 'function')) {
+        problems.add(`${k} must be ${k === 'logger' ? 'an object with warn/error methods' : 'a function'}`, k === 'logger' ? 'logger: console' : 'onSecurityEvent: (event) => { ... }');
+      }
+    }
+    if (options.redirectHosts !== undefined && (!Array.isArray(options.redirectHosts) || options.redirectHosts.some((h) => typeof h !== 'string'))) {
+      problems.add('redirectHosts must be an array of host names', "redirectHosts: ['accounts.example.com']");
+    }
+    problems.done();
+
+    this._keys = { cookie: deriveKey(secret, 'cookie'), csrf: deriveKey(secret, 'csrf') };
+    // the app's own key material, for the leak check (src/secrets.js)
+    this._ownSecrets = [{ name: 'app secret', value: secret }, { name: 'cookie key', value: this._keys.cookie }, { name: 'csrf key', value: this._keys.csrf }];
+    if (this._cspReportOnly) this.logger.warn?.('[lootless] CSP is in report-only mode: violations are reported, not blocked. Use only while migrating.');
     this._trustProxy = options.trustProxy === true;
-    this._lockdown = lockdownPlan(options.lockdown, this.env);
-    this._egress = egressPlan(options.egress, this.env);
     this._redirectHosts = new Set((options.redirectHosts ?? []).map((h) => h.toLowerCase()));
     this._onSecurityEvent = options.onSecurityEvent ?? ((e) => this.logger.warn?.(`[lootless:security] ${JSON.stringify(e)}`));
     const handle = this.handle.bind(this);
@@ -284,54 +322,74 @@ export class App {
       handler = options;
       options = {};
     }
-    method = method.toUpperCase();
-    if (!SUPPORTED_METHODS.has(method) || method === 'HEAD' || method === 'OPTIONS') throw new Error(`[lootless] unsupported route method ${method}`);
-    if (options.isolate !== undefined) handler = this.#isolatedHandler(method, pattern, options, handler);
-    if (typeof handler !== 'function') throw new TypeError('[lootless] handler must be a function');
-    for (const k of Object.keys(options)) {
-      if (!ROUTE_OPTIONS.has(k)) throw new Error(`[lootless] unknown route option "${k}" on ${method} ${pattern}`);
-    }
+    method = String(method).toUpperCase();
     const where = `${method} ${pattern}`;
-    if (options.public !== undefined && options.public !== true) throw new Error(`[lootless] "public" must be true or omitted (${where})`);
-    if (options.public && options.allow) throw new Error(`[lootless] a public route cannot have "allow" (${where})`);
-    if (!options.public && !this._authenticate) {
-      throw new Error(
-        `[lootless] ${where} is private (routes are private by default) but no authenticate() is configured. ` +
+    const call = `app.route('${method}', '${pattern}', `;
+    // As in createApp: every problem of this route at once, each with its fix
+    const problems = collectProblems(where);
+    if (!SUPPORTED_METHODS.has(method) || method === 'HEAD' || method === 'OPTIONS') problems.add(`unsupported route method ${method}`, 'GET, POST, PUT, PATCH, or DELETE (HEAD and OPTIONS are answered for you)');
+    if (options === null || typeof options !== 'object' || Array.isArray(options)) {
+      problems.add(`route options must be an object (${where})`, `${call}{ public: true }, handler)`);
+      problems.done();
+    }
+    if (options.isolate !== undefined) {
+      const isolated = problems.check(() => this.#isolatedHandler(method, pattern, options, handler));
+      handler = isolated.ok ? isolated.value : () => {};
+    }
+    if (typeof handler !== 'function') problems.add(`handler must be a function (${where})`, `${call}{ ... }, async (ctx) => { ... })`);
+    for (const k of Object.keys(options)) {
+      if (!ROUTE_OPTIONS.has(k)) {
+        const near = didYouMean(k, ROUTE_OPTIONS);
+        problems.add(`unknown route option "${k}" on ${where}`, near ? `did you mean "${near}"?` : `known route options: ${[...ROUTE_OPTIONS].join(', ')}`);
+      }
+    }
+    if (options.public !== undefined && options.public !== true) problems.add(`"public" must be true or omitted (${where})`, 'public: true, or leave it out for a private route');
+    if (options.public && options.allow) problems.add(`a public route cannot have "allow" (${where})`, 'remove public: true (allow runs for signed-in users), or remove allow');
+    if (options.public !== true && !this._authenticate) {
+      problems.add(
+        `${where} is private (routes are private by default) but no authenticate() is configured. ` +
           'Add { public: true } if this route is meant to be public.',
+        `${call}{ public: true }, handler)   if anyone may call it\nor createApp({ authenticate: async (ctx) => user or null, ... })   to sign users in`,
       );
     }
-    if (SAFE_METHODS.has(method) && options.body) throw new Error(`[lootless] ${where} cannot have a body schema`);
+    if (SAFE_METHODS.has(method) && options.body) problems.add(`${where} cannot have a body schema`, 'use query: { ... } for GET input, or make the route POST');
     let upload = null;
     if (options.upload !== undefined) {
-      if (SAFE_METHODS.has(method)) throw new Error(`[lootless] ${where}: uploads need POST/PUT/PATCH`);
-      checkKeys(`upload (${where})`, options.upload, UPLOAD_KEYS);
-      const { types, maxFiles = 1, maxFileBytes = 5 * 2 ** 20, maxFields = 50 } = options.upload;
-      if (!Array.isArray(types) || types.length === 0) throw new TypeError(`[lootless] upload.types must list allowed file types (${where})`);
-      for (const t of types) if (!UPLOAD_TYPES.has(t)) throw new Error(`[lootless] upload type "${t}" is not supported (${where}); supported: ${[...UPLOAD_TYPES].join(', ')}`);
-      upload = Object.freeze({
-        types: new Set(types),
-        maxFiles: positiveInt(`upload.maxFiles (${where})`, maxFiles),
-        maxFileBytes: positiveInt(`upload.maxFileBytes (${where})`, maxFileBytes),
-        maxFields: positiveInt(`upload.maxFields (${where})`, maxFields),
-      });
+      const checked = problems.check(() => {
+        if (SAFE_METHODS.has(method)) throw new Error(`[lootless] ${where}: uploads need POST/PUT/PATCH`);
+        checkKeys(`upload (${where})`, options.upload, UPLOAD_KEYS);
+        const { types, maxFiles = 1, maxFileBytes = 5 * 2 ** 20, maxFields = 50 } = options.upload;
+        if (!Array.isArray(types) || types.length === 0) throw new TypeError(`[lootless] upload.types must list allowed file types (${where})`);
+        for (const t of types) if (!UPLOAD_TYPES.has(t)) throw new Error(`[lootless] upload type "${t}" is not supported (${where}); supported: ${[...UPLOAD_TYPES].join(', ')}`);
+        return Object.freeze({
+          types: new Set(types),
+          maxFiles: positiveInt(`upload.maxFiles (${where})`, maxFiles),
+          maxFileBytes: positiveInt(`upload.maxFileBytes (${where})`, maxFileBytes),
+          maxFields: positiveInt(`upload.maxFields (${where})`, maxFields),
+        });
+      }, `upload: { types: ['${[...UPLOAD_TYPES][0]}'], maxFiles: 1, maxFileBytes: 5 * 2 ** 20 }`);
+      upload = checked.value ?? null;
     }
-    if (options.csrf !== undefined && options.csrf !== false) throw new Error(`[lootless] "csrf" can only be set to false (${where})`);
-    if (options.bodyLimit !== undefined) positiveInt(`bodyLimit (${where})`, options.bodyLimit);
+    if (options.csrf !== undefined && options.csrf !== false) problems.add(`"csrf" can only be set to false (${where})`, 'csrf: false (only for routes called by other servers, never by browsers), or leave it out');
+    if (options.bodyLimit !== undefined) problems.check(() => positiveInt(`bodyLimit (${where})`, options.bodyLimit), 'bodyLimit: 1024 * 1024');
+    let limiter = null;
     if (options.rateLimit !== undefined && (typeof options.rateLimit !== 'object' || options.rateLimit === null)) {
-      throw new TypeError(`[lootless] rateLimit must be an options object (${where})`);
+      problems.add(`rateLimit must be an options object (${where})`, 'rateLimit: { windowMs: 60_000, max: 10 }');
+    } else if (options.rateLimit) {
+      limiter = problems.check(() => new RateLimiter(options.rateLimit), 'rateLimit: { windowMs: 60_000, max: 10 }').value ?? null;
     }
-    if (options.allow !== undefined && typeof options.allow !== 'function') throw new TypeError(`[lootless] "allow" must be a function (${where})`);
-
-    const matcher = compilePath(pattern);
-    const schemas = {
+    if (options.allow !== undefined && typeof options.allow !== 'function') problems.add(`"allow" must be a function (${where})`, 'allow: (user, ctx) => user.isAdmin');
+    const matcher = problems.check(() => compilePath(pattern), "a path such as '/users/:id' or '/files/*'").value;
+    const schemas = problems.check(() => ({
       params: options.params ? toSchema(options.params) : null,
       // Query strings carry tracking parameters (utm_*, fbclid, gclid) that apps never declare. Undeclared query keys
       // are dropped (they never reach the handler) instead of rejected; duplicates of declared keys are still rejected.
       // Bodies keep rejecting unknown fields (mass assignment).
       query: options.query ? (options.query instanceof Schema ? options.query : s.object(options.query, { unknown: 'strip' })) : null,
       body: options.body ? toSchema(options.body) : null,
-    };
-    const limiter = options.rateLimit ? new RateLimiter(options.rateLimit) : null;
+    }), "a schema such as { id: s.string() } or s.object({ ... })").value;
+    problems.done();
+
     // Wildcard routes are tried after every other route, whatever the registration order: app.static('/', dir) registered
     // first used to hide every route after it (404), silently.
     const entry = { method, pattern, matcher, options, schemas, limiter, handler, upload, wildcard: pattern.split('/').includes('*') };

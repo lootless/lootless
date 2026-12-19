@@ -1,6 +1,6 @@
 // Type tests: compiled with `tsc -p test/types/tsconfig.json`, never executed.
 // Each `@ts-expect-error` line proves that a misuse is rejected; tsc fails if the error disappears.
-import { createApp, App, html, unsafeRaw, safeUrl, jsonScript, escapeHtml, isSafeHtml, s, validate, ValidationError, sql, HttpError } from 'lootless';
+import { createApp, App, html, unsafeRaw, safeUrl, jsonScript, escapeHtml, isSafeHtml, s, validate, ValidationError, sql, HttpError, ConfigError } from 'lootless';
 import type { Context, Infer, SafeHtml, PermissionReport } from 'lootless';
 import {
   createIsolation,
@@ -522,3 +522,15 @@ void sealedHtml;
 void sealedViews.renderString('<%= 1 %>');
 // @ts-expect-error: not an engine
 createTemplates({ engine: 'jade' });
+
+// configuration errors list every problem with its fix
+try {
+  createApp({});
+} catch (e) {
+  if (e instanceof ConfigError) {
+    const fixes: (string | undefined)[] = e.problems.map((p) => p.fix);
+    const code: 'ERR_LOOTLESS_CONFIG' = e.code;
+    void fixes;
+    void code;
+  }
+}

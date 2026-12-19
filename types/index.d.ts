@@ -235,6 +235,22 @@ export declare class HttpError extends Error {
   expose: boolean;
 }
 
+/** One configuration problem and, when there is one, a fix to copy. */
+export interface ConfigProblem {
+  readonly message: string;
+  readonly fix?: string;
+}
+
+/**
+ * Thrown by createApp, route registration, sandbox pools, and the policy loader: every problem found, at once, each
+ * with a fix. The message lists them all.
+ */
+export declare class ConfigError extends Error {
+  readonly name: 'ConfigError' | 'PolicyError';
+  readonly code: 'ERR_LOOTLESS_CONFIG';
+  readonly problems: readonly ConfigProblem[];
+}
+
 // ───────────────────────── cookies ─────────────────────────
 
 export interface CookieOptions {
