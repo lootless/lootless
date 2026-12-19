@@ -244,7 +244,8 @@ function callSitesOf() {
  */
 // import(…), with any whitespace or comments before the parenthesis: in code that was not recorded it is refused before
 // it compiles, since Node rejects it with an error made in the main realm, whose prototypes lead to the main built-ins
-const IMPORT = /\bimport(?:\s|\/\*[\s\S]*?\*\/|\/\/[^\n]*\n)*\(/;
+// (a block comment written so that each character matches one way: linear time on any source)
+const IMPORT = /\bimport(?:\s|\/\*[^*]*\*+(?:[^/*][^*]*\*+)*\/|\/\/[^\n]*\n)*\(/;
 function makeCheck({ mode, known, forms, packages, root, record }) {
   const seen = new SafeSet();
   const packageOfCaller = () => {
