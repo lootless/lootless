@@ -56,7 +56,8 @@
     "lootless-shield": "bin/lootless-shield.js",
     "lootless-keyd": "bin/lootless-keyd.js",
     "lootless-start": "bin/lootless-start.js",
-    "lootless-check": "bin/lootless-check.js"
+    "lootless-check": "bin/lootless-check.js",
+    "lootless-build": "bin/lootless-build.js"
   },
   "files": [
     "bin/",

@@ -1,0 +1,9 @@
+{% extends "partials/layout.njk" %}
+{% block content %}
+<ul>{% for item in items %}
+  <li class="{{ item.kind }}">{{ item.name }}</li>{% endfor %}
+</ul>
+{% if user %}<p>Hi {{ user.name }}</p>{% else %}<p>guest</p>{% endif %}
+<div>{{ raw | safe }}</div>
+{% include "partials/foot.njk" %}
+{% endblock %}

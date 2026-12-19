@@ -1,0 +1,7 @@
+{{> partials/head}}
+<ul>{{#each items}}
+  <li class="{{kind}}">{{name}}</li>{{/each}}
+</ul>
+{{#if user}}<p>Hi {{user.name}}</p>{{else}}<p>guest</p>{{/if}}
+<div>{{{raw}}}</div>
+{{> partials/foot}}
