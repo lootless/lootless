@@ -73,7 +73,7 @@
     "SECURITY.md"
   ],
   "engines": {
-    "node": "^22.15.0 || >=24"
+    "node": "^22.19.0 || >=24"
   },
   "publishConfig": {
     "access": "public",

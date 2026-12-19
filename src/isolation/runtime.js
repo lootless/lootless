@@ -5,6 +5,11 @@
 //   - the only channel to the outside is one IPC channel to the parent
 // Code here is assumed to be taken over by an attacker eventually. So this file is "inside" the trust boundary.
 
+// This is an ES module (the package's "type"), but the sandbox may not read the package.json that says so: Node then
+// tells by the syntax, and some Node 22 releases took a file whose only import is an import() for CommonJS. A static import
+// settles it.
+import process from 'node:process';
+
 // On Windows, even when env is passed empty, libuv copies "required" variables such as PATH, USERNAME, USERPROFILE
 // from the parent. Delete them before handler code loads (keep only SystemRoot-like ones needed to start).
 const KEEP_ENV = new Set(['SystemRoot', 'SYSTEMROOT', 'windir']);

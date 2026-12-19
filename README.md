@@ -5,7 +5,7 @@
   </picture>
 </h1>
 
-**A secure-by-default web framework and isolation layer for Node.js.** No npm dependencies (Node 22.15+ or 24+). The wasm tier ships a QuickJS engine built reproducibly from pinned sources ([`wasm/build.sh`](wasm/build.sh)); CI rebuilds it and fails if the committed binary differs.
+**A secure-by-default web framework and isolation layer for Node.js.** No npm dependencies (Node 22.19+ or 24+). The wasm tier ships a QuickJS engine built reproducibly from pinned sources ([`wasm/build.sh`](wasm/build.sh)); CI rebuilds it and fails if the committed binary differs.
 
 The name: *loot* + *-less*. Instead of promising a wall that stops every attack, Lootless is designed so that code execution gained through a bug reaches as little as possible: no secrets, no network, and only the capability of the request it runs in. The goal and its limits are stated precisely below ([what isolation does not cover](#what-isolation-does-not-cover)).
 
