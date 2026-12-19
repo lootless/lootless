@@ -61,7 +61,10 @@ export class Sql {
   get text() {
     return render(this.#chunks.reduce((acc, chunk, i) => `${acc}$${i}${chunk}`), '"');
   }
-  /** MySQL/SQLite style (?); identifiers in backticks (MySQL reads "x" as a string; SQLite accepts both) */
+  /**
+   * MySQL/SQLite style (?); identifiers in backticks (MySQL reads "x" as a string; SQLite accepts both). With mysql2, pass
+   * it to execute(), not query(): query() substitutes the values into the text on the client.
+   */
   get mysql() {
     return render(this.#chunks.join('?'), '`');
   }

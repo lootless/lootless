@@ -50,7 +50,7 @@ await app.listen(3000);   // binds to 127.0.0.1 by default
 |---|---|
 | **XSS** | Auto-escaping `html` templates with a tokenizer-based context check: interpolation is allowed only in text and quoted attribute values. `ctx.html()` rejects strings, and returning a raw string from a handler is an error. `javascript:`/`data:` URLs are neutralized. Interpolating into `<script>`/`<style>` bodies, `on*`/`style`/`srcdoc` attributes, tag or attribute names, or unquoted attributes throws. Per-request nonce CSP (`strict-dynamic`) |
 | **CSRF** | On by default for state-changing methods. Fetch Metadata (`Sec-Fetch-Site`) check, `Origin` check, HMAC-signed double-submit token (`__Host-` cookie, SameSite=Strict) |
-| **SQL injection** | `sql` tagged template. Values are always bound parameters, only scalars can be bound (no object/array expansion), and calling `sql(string)` is not possible. Identifiers only through `sql.ident()` with an allow-list |
+| **SQL injection** | `sql` tagged template. Values are always bound parameters, only scalars can be bound (no object/array expansion), and calling `sql(string)` is not possible. Identifiers only through `sql.ident()` with an allow-list. With mysql2, run queries with `execute(q.mysql, q.values)`: its `query()` substitutes values on the client |
 | **SSRF** | Outbound connections are checked where the socket connects, after DNS: cloud metadata and link-local addresses are refused in any spelling, and an allow list refuses everything else ([Egress](#egress-where-the-app-may-connect)) |
 | **Mass assignment** | Fields not in the schema → 400 |
 | **Prototype pollution** | `__proto__`/`constructor`/`prototype` keys are dropped while parsing JSON |
@@ -251,7 +251,7 @@ import { createIsolation, dbAdapters } from 'lootless/isolation';
 import { DatabaseSync } from 'node:sqlite';
 
 iso.broker.resource('notes', {
-  db: dbAdapters.sqlite(new DatabaseSync('app.db')),   // or dbAdapters.pg(pool), dbAdapters.mysql(pool)
+  db: dbAdapters.sqlite(new DatabaseSync('app.db')),   // or dbAdapters.pg(pool), dbAdapters.mysql(pool) (mysql2: uses execute)
   owner: 'owner_id',                                    // the column holding the user id
   columns: { title: s.string({ max: 200 }), body: s.string({ max: 10_000 }).optional() },
   encrypted: ['body'],                                  // sealed with the user's Vault key (field "notes.body")
@@ -413,7 +413,7 @@ What it stops before the request reaches the app:
 
 | Request shape | Examples from recent breaches |
 |---|---|
-| Headers only proxies or frameworks should set (`x-middleware-subrequest`, `x-original-url`, method overrides, spoofed `X-Forwarded-*`) are stripped and logged | Next.js middleware bypass (CVE-2025-29927) |
+| Headers only proxies or frameworks should set (`x-middleware-subrequest`, `x-original-url`, method overrides, spoofed `X-Forwarded-*`) are stripped and logged; so is every header with an underscore (`X_Real_IP`), which PHP, WSGI, and Rack read as its dashed name | Next.js middleware bypass (CVE-2025-29927) |
 | Path manipulation is rejected, not normalized: `..%2f`, `%2e%2e`, `..;/`, `//`, `\`, NUL | Path-confusion auth bypasses in Spring, Tomcat, and proxies |
 | Prototype-pollution keys (`__proto__`, `constructor`, `prototype`) in JSON bodies, form bodies, and query strings, on every method; JSON nested deeper than 64 levels; compressed request bodies (Shield cannot inspect them) | qs / body parser pollution, deep-nesting DoS |
 | `Content-Length` together with `Transfer-Encoding`, unknown methods, protocol upgrades | Request smuggling |
@@ -426,7 +426,7 @@ Limits: Shield is a filter, not isolation. A vulnerability whose request looks n
 ## Running
 
 ```bash
-npm test          # 372 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
+npm test          # 377 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
 npm run test:os   # Docker: attack suite against a network-less sandbox host (network and memory isolation)
 npm run bench     # isolation performance
 npm run bench:per-request   # per-request isolation: wasm vs cell vs process

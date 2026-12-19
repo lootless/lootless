@@ -23,6 +23,12 @@ import { readFileSync } from 'node:fs';
 import { constants as osConstants } from 'node:os';
 import { EventEmitter } from 'node:events';
 import { Readable, Writable, Duplex, Transform, Stream } from 'node:stream';
+import http from 'node:http';
+import https from 'node:https';
+import net from 'node:net';
+import tls from 'node:tls';
+
+const NODE_CLASSES = [http.Agent, http.ClientRequest, http.IncomingMessage, http.OutgoingMessage, http.ServerResponse, http.Server, https.Agent, https.Server, net.Socket, net.Server, tls.TLSSocket, tls.Server];
 
 const DENIED_MODULES = new Set(['child_process', 'cluster', 'vm', 'worker_threads', 'inspector', 'inspector/promises', 'repl', 'wasi']);
 const ALLOWED_SCHEMES = new Set(['file:', 'node:']);
@@ -98,8 +104,17 @@ function intrinsics() {
     Buffer, EventEmitter, Stream, Readable, Writable, Duplex, Transform, URL, URLSearchParams, AbortController, AbortSignal,
     globalThis.Headers, globalThis.Request, globalThis.Response, globalThis.FormData, globalThis.Blob, TextEncoder, TextDecoder,
     ...Object.getOwnPropertyNames(Intl).map((k) => Intl[k]), // not enumerable: Object.values(Intl) is empty
-  ].filter((C) => typeof C === 'function' && C.prototype);
-  const protos = ctors.map((C) => C.prototype);
+    // every other built-in class on the global object (EventTarget, Event, DOMException, streams, MessagePort, ...)
+    ...Object.getOwnPropertyNames(globalThis).filter((k) => /^[A-Z]/.test(k)).map((k) => {
+      try {
+        return globalThis[k];
+      } catch {
+        return undefined;
+      }
+    }),
+    ...NODE_CLASSES,
+  ].filter((C) => typeof C === 'function' && C.prototype && typeof C.prototype === 'object');
+  const protos = [...new Set(ctors.map((C) => C.prototype))];
   const IteratorProto = Object.getPrototypeOf(Object.getPrototypeOf([][Symbol.iterator]()));
   protos.push(IteratorProto, Object.getPrototypeOf([][Symbol.iterator]()), Object.getPrototypeOf(new Map()[Symbol.iterator]()), Object.getPrototypeOf(new Set()[Symbol.iterator]()), Object.getPrototypeOf(''[Symbol.iterator]()));
   if (globalThis.Iterator?.from) protos.push(Object.getPrototypeOf(globalThis.Iterator.from([]))); // iterator helpers
@@ -165,9 +180,27 @@ function denyNative(mode, log) {
   // SIGUSR1 starts the inspector (a debugger anyone reaching its port can drive). pid 0 and negative pids signal a
   // process group, which includes this process.
   // process.kill calls the raw binding process._kill(pid, signalNumber), which is reachable too: both are checked
-  const usr1To = (pid, signal) => (signal === 'SIGUSR1' || (SIGUSR1 !== undefined && signal === SIGUSR1)) && (Number(pid) <= 0 || Number(pid) === process.pid);
+  // Arguments are reduced to primitives once, checked, and those same values passed on: an object with valueOf could
+  // pass the check as one value and reach the binding (which converts again) as another. The binding takes numeric
+  // strings too ('10'), so signals are compared as numbers.
+  const primitive = (v) => (v !== null && (typeof v === 'object' || typeof v === 'function') ? Number.NaN : v);
+  // the binding turns a pid that is not an integer (NaN from an object) into 0, which signals the whole process group
+  const pidOf = (pid) => {
+    const p = Number(primitive(pid));
+    if (!Number.isSafeInteger(p)) throw new TypeError('[lootless] lockdown: process.kill needs an integer pid');
+    return p;
+  };
+  // an object as a signal is refused (as NaN it would read as 'no signal' and send SIGTERM); the binding wants integers
+  const sigOf = (signal, numeric) => {
+    if (signal !== null && (typeof signal === 'object' || typeof signal === 'function')) throw new TypeError('[lootless] lockdown: process.kill needs a signal name or number');
+    if (!numeric) return signal;
+    const n = Number(signal);
+    if (!Number.isSafeInteger(n)) throw new TypeError('[lootless] lockdown: process._kill needs a signal number');
+    return n;
+  };
   const checkUsr1 = (pid, signal) => {
-    if (!usr1To(pid, signal)) return;
+    const usr1 = signal === 'SIGUSR1' || (SIGUSR1 !== undefined && typeof signal !== 'string' && Number(signal) === SIGUSR1) || (SIGUSR1 !== undefined && typeof signal === 'string' && signal.trim() !== '' && Number(signal) === SIGUSR1);
+    if (!usr1 || !(Number(pid) <= 0 || Number(pid) === process.pid)) return;
     if (mode === 'enforce') throw new Error('[lootless] lockdown: activating the inspector is disabled');
     report(log, 'SIGUSR1 sent to this process');
   };
@@ -175,13 +208,17 @@ function denyNative(mode, log) {
   const rawKill = process._kill;
   if (typeof rawKill === 'function') {
     define(process, '_kill', function _kill(pid, signal) {
-      checkUsr1(pid, signal);
-      return rawKill.call(process, pid, signal);
+      const p = pidOf(pid);
+      const s = sigOf(signal, true); // the binding takes signal numbers
+      checkUsr1(p, s);
+      return rawKill.call(process, p, s);
     });
   }
   define(process, 'kill', function kill(pid, signal) {
-    checkUsr1(pid, signal);
-    return realKill.call(process, pid, signal);
+    const p = pidOf(pid);
+    const s = sigOf(signal, false);
+    checkUsr1(p, s);
+    return realKill.call(process, p, s);
   });
 }
 

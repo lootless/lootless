@@ -241,6 +241,13 @@ export class Shield {
     const suspicious = [];
     const listed = new Set(String(req.headers.connection ?? '').toLowerCase().split(',').map((s) => s.trim()).filter((h) => h && !END_TO_END.has(h)));
     for (const [k, v] of Object.entries(req.headers)) {
+      // Upstreams with CGI-style header names (PHP, WSGI, Rack) read X_Real_IP and X-Real-IP as the same HTTP_X_REAL_IP:
+      // underscored names would slip past the checks below. Dropped, as nginx does by default.
+      if (k.includes('_')) {
+        const dashed = k.replace(/_/g, '-');
+        if (SUSPICIOUS_REQUEST.test(dashed) || SPOOFABLE_REQUEST.test(dashed)) suspicious.push(k);
+        continue;
+      }
       if (HOP_BY_HOP.has(k) || listed.has(k) || SPOOFABLE_REQUEST.test(k)) continue;
       if (SUSPICIOUS_REQUEST.test(k)) {
         suspicious.push(k);

@@ -97,7 +97,8 @@ export function defineResource(broker, name, options) {
   if (ops.includes('list')) {
     def('list', 'read', { limit: s.int({ min: 1, max: maxList }).optional() }, async (cap, { limit }, { vault }) => {
       const order = orderBy ? cat(raw(' ORDER BY '), q(orderBy), raw(listOpts.desc ? ' DESC' : ' ASC')) : raw('');
-      const rows = await run(cat(raw('SELECT '), selected, raw(' FROM '), T, raw(' WHERE '), mine(cap), order, raw(' LIMIT '), val(limit ?? maxList)));
+      // LIMIT inlined: a validated integer (1..list.limit), and MySQL refuses a prepared LIMIT ? bound as a double
+      const rows = await run(cat(raw('SELECT '), selected, raw(' FROM '), T, raw(' WHERE '), mine(cap), order, raw(` LIMIT ${Number(limit ?? maxList)}`)));
       return Promise.all(rows.map((r) => reveal(r, vault)));
     });
   }
@@ -157,12 +158,18 @@ export const dbAdapters = {
     },
   }),
   pg: (pool) => ({ dialect: 'postgres', query: async (sql) => (await pool.query(sql.text, sql.values)).rows }),
-  mysql: (pool) => ({
-    dialect: 'mysql',
-    query: async (sql) => {
-      const [rows] = await pool.query(sql.mysql, sql.values);
-      return Array.isArray(rows) ? rows : [];
-    },
-  }),
+  // execute(), not query(): query() substitutes values into the text on the client (sqlstring), placing them by every
+  // "?" in the text, including one inside a string literal or comment, and relying on backslash escapes that the
+  // NO_BACKSLASH_ESCAPES sql_mode turns off. execute() sends the values separately (a server-side prepared statement).
+  mysql: (pool) => {
+    if (typeof pool?.execute !== 'function') throw new TypeError('[lootless] dbAdapters.mysql needs a mysql2 pool or connection (with execute)');
+    return {
+      dialect: 'mysql',
+      query: async (sql) => {
+        const [rows] = await pool.execute(sql.mysql, sql.values.map((v) => (typeof v === 'boolean' ? Number(v) : v)));
+        return Array.isArray(rows) ? rows : [];
+      },
+    };
+  },
 };
 

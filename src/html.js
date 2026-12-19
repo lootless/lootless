@@ -126,11 +126,22 @@ function scan(chunk, st) {
       case S.RAWTEXT:
       case S.RCDATA: {
         // the matching end tag must be followed by whitespace, '/' or '>' (</scriptx does not end a script)
+        if (st.tag === 'script' && chunk.startsWith('-->', i)) st.scriptComment = false;
         if (c !== '<' || st.tag === 'plaintext') break;
+        // "<!--" then "<script" inside a script puts the browser in the double-escaped state, where the next </script>
+        // does not end the script: where the script really ends is then unclear, so such templates are refused
+        // (tracked across holes: the flag lives in the scanner state)
+        if (st.tag === 'script') {
+          if (chunk.startsWith('<!--', i)) st.scriptComment = true;
+          else if (st.scriptComment && /^<script[\s/>]/i.test(chunk.slice(i, i + 8))) {
+            throw new TypeError('html: "<!--" followed by "<script" inside a script is not supported (the browser would not end the script where it appears to end)');
+          }
+        }
         const end = i + 2 + st.tag.length;
         if (chunk.slice(i + 1, end).toLowerCase() === `/${st.tag}` && end < chunk.length && (WS.test(chunk[end]) || chunk[end] === '/' || chunk[end] === '>')) {
           st.s = S.TAG;
           st.isEnd = true;
+          st.scriptComment = false;
           i = end - 1;
         }
         break;
