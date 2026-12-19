@@ -30,6 +30,7 @@ import path from 'node:path';
 import { projectRoot, isTop } from './project.js';
 import { StringPrototypeSplit, StringPrototypeStartsWith, FsRealpathSyncNative } from './primordials.js';
 import { LOCK_FILE } from './codegen-lock.js';
+import { ConfigError, didYouMean } from './errors.js';
 
 export const POLICY_FILE = 'lootless.policy.json';
 const PACKAGE_NAME = /^(@[a-z0-9][\w.-]*\/)?[a-z0-9][\w.-]*$/;
@@ -55,12 +56,14 @@ const exists = (p) => {
   }
 };
 
-class PolicyError extends Error {
-  constructor(file, where, message) {
-    super(`[lootless] ${file}: ${where ? `${where}: ` : ''}${message}`);
+/** Every problem in a policy file, thrown once (as ConfigError, from createApp), each naming its field. */
+class PolicyError extends ConfigError {
+  constructor(file, problems) {
+    super(file, problems, { named: true });
     this.name = 'PolicyError';
   }
 }
+const SKIP = Symbol('skip');
 
 /**
  * The policy file for the project of `from` (an entry file or a directory), or null: lootless.policy.json in the
@@ -123,91 +126,63 @@ export function packageOf(file, root) {
  */
 export function loadPolicy(file, { entry } = {}) {
   const name = path.basename(file);
-  const fail = (where, message) => {
-    throw new PolicyError(name, where, message);
+  // Problems are collected: a field that fails is skipped (SKIP) and the rest of the file is still checked
+  const found = [];
+  const note = (where, message, fix) => found.push({ message: `${where ? `${where}: ` : ''}${message}`, fix });
+  const fail = (where, message, fix) => {
+    note(where, message, fix);
+    throw SKIP;
+  };
+  const guard = (fn, fallback) => {
+    try {
+      return fn();
+    } catch (e) {
+      if (e === SKIP) return fallback;
+      throw e;
+    }
+  };
+  const finish = () => {
+    if (found.length) throw new PolicyError(name, found);
   };
   let raw;
   try {
     raw = JSON.parse(readFileSync(file, 'utf8'));
   } catch (e) {
-    fail('', `not valid JSON (${e.message})`);
+    note('', `not valid JSON (${e.message})`);
+    finish();
   }
   const dir = path.dirname(canonical(file));
   const object = (v, where) => {
     if (v === null || typeof v !== 'object' || Array.isArray(v)) fail(where, 'must be an object');
     return v;
   };
+  // an unknown key is noted, not fatal to its object: the object's other fields are still checked
   const only = (v, where, keys) => {
-    for (const k of Object.keys(v)) if (!keys.includes(k)) fail(where, `unknown key "${k}" (known: ${keys.join(', ')})`);
+    for (const k of Object.keys(v)) {
+      if (keys.includes(k)) continue;
+      const near = didYouMean(k, keys);
+      note(where, `unknown key "${k}" (known: ${keys.join(', ')})`, near ? `did you mean "${near}"?` : undefined);
+    }
   };
   const reason = (v, where) => {
-    if (typeof v.reason !== 'string' || v.reason.trim().length < MIN_REASON) fail(where, 'needs a "reason": why the app needs this (a reviewer reads it)');
+    if (typeof v.reason !== 'string' || v.reason.trim().length < MIN_REASON) fail(where, 'needs a "reason": why the app needs this (a reviewer reads it)', '"reason": "what needs it and why"');
     return v.reason.trim();
   };
-  const list = (v, where) => {
+  // each entry is checked on its own; a bad one is left out and reported, the others are still checked
+  const list = (v, where, each) => {
     if (v === undefined) return [];
-    if (!Array.isArray(v)) fail(where, 'must be an array');
-    return v.map((e, i) => object(e, `${where}[${i}]`));
+    if (!Array.isArray(v)) fail(where, 'must be an array', `"${where.split('.').pop()}": [ { ... } ]`);
+    return v.map((e, i) => guard(() => each(object(e, `${where}[${i}]`), `${where}[${i}]`), SKIP)).filter((e) => e !== SKIP);
   };
+  const section = (fn) => guard(fn, null);
   const switchEntry = (v, where) => {
     if (v === undefined) return null;
     object(v, where);
     only(v, where, ['reason']);
     return { reason: reason(v, where) };
   };
-  const pathEntries = (v, where) =>
-    list(v, where).map((e, i) => {
-      const w = `${where}[${i}]`;
-      only(e, w, ['path', 'reason']);
-      if (typeof e.path !== 'string' || !e.path) fail(w, 'needs a "path"');
-      const resolved = path.resolve(dir, e.path);
-      if (!exists(resolved)) fail(w, `${e.path} does not exist`);
-      return { path: canonical(resolved), reason: reason(e, w) };
-    });
-
-  object(raw, '');
-  only(raw, '', ['$schema', 'version', 'allow', 'check']);
-  if (raw.version !== 1) fail('version', 'must be 1');
-  const allow = object(raw.allow ?? {}, 'allow');
-  only(allow, 'allow', ['write', 'read', 'addons', 'codeGeneration', 'codeGenerationEverywhere', 'childProcess', 'worker', 'proto']);
-  const check = object(raw.check ?? {}, 'check');
-  only(check, 'check', ['ignore']);
-
-  const policy = {
-    file: canonical(file),
-    dir,
-    write: pathEntries(allow.write, 'allow.write'),
-    read: pathEntries(allow.read, 'allow.read'),
-    addons: list(allow.addons, 'allow.addons').map((e, i) => {
-      const w = `allow.addons[${i}]`;
-      only(e, w, ['package', 'reason']);
-      if (typeof e.package !== 'string' || !PACKAGE_NAME.test(e.package)) fail(w, 'needs a "package" name, such as "bcrypt" or "@scope/name"');
-      return { package: e.package, reason: reason(e, w) };
-    }),
-    codeGeneration: list(allow.codeGeneration, 'allow.codeGeneration').map((e, i) => {
-      const w = `allow.codeGeneration[${i}]`;
-      only(e, w, ['package', 'reason']);
-      if (typeof e.package !== 'string' || !PACKAGE_NAME.test(e.package)) fail(w, 'needs a "package" name, such as "ejs" or "@scope/name"');
-      return { package: e.package, reason: reason(e, w) };
-    }),
-    // the whole process: what --allow-code-generation did; prefer naming packages (src/preload.js)
-    codeGenerationEverywhere: switchEntry(allow.codeGenerationEverywhere, 'allow.codeGenerationEverywhere'),
-    childProcess: switchEntry(allow.childProcess, 'allow.childProcess'),
-    worker: switchEntry(allow.worker, 'allow.worker'),
-    proto: switchEntry(allow.proto, 'allow.proto'),
-    ignore: list(check.ignore, 'check.ignore').map((e, i) => {
-      const w = `check.ignore[${i}]`;
-      only(e, w, ['rule', 'path', 'reason']);
-      if (typeof e.rule !== 'string' || !/^[a-z-]+$/.test(e.rule)) fail(w, 'needs a "rule" (a lootless-check rule name)');
-      if (typeof e.path !== 'string' || !e.path || path.isAbsolute(e.path) || e.path.split(/[\\/]/).includes('..')) fail(w, 'needs a "path": a glob relative to the policy file, such as "src/legacy/**"');
-      if (e.path.length > MAX_GLOB || (e.path.match(/\*/g)?.length ?? 0) > MAX_GLOB_STARS) fail(w, `a glob of at most ${MAX_GLOB} characters and ${MAX_GLOB_STARS} *`);
-      return { rule: e.rule, path: e.path.replace(/\\/g, '/').replace(/^\.\//, ''), reason: reason(e, w) };
-    }),
-  };
-
-  // code the app can write is code an attacker can plant: no write path may hold the project's code
   const root = canonical(projectRoot(path.join(dir, '_')));
-  const code = [root, path.join(root, 'package.json'), path.join(root, 'node_modules'), dir, policy.file, path.join(dir, LOCK_FILE)];
+  const code = [root, path.join(root, 'package.json'), path.join(root, 'node_modules'), dir, canonical(file), path.join(dir, LOCK_FILE)];
   if (entry) code.push(canonical(entry));
   // a package folder in it (a workspace package, vendored code): its own folder or one up to PACKAGE_DEPTH below,
   // looking at up to PACKAGE_SCAN folders (a data folder can be large; packages sit near the top)
@@ -228,10 +203,56 @@ export function loadPolicy(file, { entry } = {}) {
     }
     return null;
   };
-  policy.write.forEach((w, i) => {
-    const holds = code.find((c) => inside(c, w.path)) ?? (inside(w.path, path.join(root, 'node_modules')) ? path.join(root, 'node_modules') : undefined) ?? ((p) => (p ? `a package: ${path.join(w.path, p)} has a package.json or node_modules` : undefined))(isPackage(w.path));
-    if (holds) fail(`allow.write[${i}]`, `${w.path} holds the app's code (${holds}): give the app a folder of its own, such as ./data`);
-  });
+  const holdsCode = (p) => code.find((c) => inside(c, p)) ?? (inside(p, path.join(root, 'node_modules')) ? path.join(root, 'node_modules') : undefined) ?? ((d) => (d ? `a package: ${path.join(p, d)} has a package.json or node_modules` : undefined))(isPackage(p));
+  const pathEntries = (v, where) =>
+    list(v, where, (e, w) => {
+      only(e, w, ['path', 'reason']);
+      if (typeof e.path !== 'string' || !e.path) fail(w, 'needs a "path"', '"path": "./data"   (relative to the policy file)');
+      const resolved = path.resolve(dir, e.path);
+      if (!exists(resolved)) fail(w, `${e.path} does not exist`, 'create it first, or fix the path (relative to the policy file)');
+      const p = canonical(resolved);
+      // code the app can write is code an attacker can plant: no write path may hold the project's code
+      const holds = where === 'allow.write' ? holdsCode(p) : undefined;
+      if (holds) note(w, `${p} holds the app's code (${holds}): give the app a folder of its own, such as ./data`, '"path": "./data"');
+      return { path: p, reason: reason(e, w) };
+    });
+  const packageEntries = (v, where, example) =>
+    list(v, where, (e, w) => {
+      only(e, w, ['package', 'reason']);
+      if (typeof e.package !== 'string' || !PACKAGE_NAME.test(e.package)) fail(w, `needs a "package" name, such as "${example}" or "@scope/name"`, `"package": "${example}"`);
+      return { package: e.package, reason: reason(e, w) };
+    });
+
+  if (guard(() => object(raw, ''), null) === null) finish();
+  only(raw, '', ['$schema', 'version', 'allow', 'check']);
+  if (raw.version !== 1) note('version', 'must be 1', '"version": 1');
+  const allow = section(() => object(raw.allow ?? {}, 'allow')) ?? {};
+  only(allow, 'allow', ['write', 'read', 'addons', 'codeGeneration', 'codeGenerationEverywhere', 'childProcess', 'worker', 'proto']);
+  const check = section(() => object(raw.check ?? {}, 'check')) ?? {};
+  only(check, 'check', ['ignore']);
+
+  const policy = {
+    file: canonical(file),
+    dir,
+    write: section(() => pathEntries(allow.write, 'allow.write')) ?? [],
+    read: section(() => pathEntries(allow.read, 'allow.read')) ?? [],
+    addons: section(() => packageEntries(allow.addons, 'allow.addons', 'bcrypt')) ?? [],
+    codeGeneration: section(() => packageEntries(allow.codeGeneration, 'allow.codeGeneration', 'ejs')) ?? [],
+    // the whole process: what --allow-code-generation did; prefer naming packages (src/preload.js)
+    codeGenerationEverywhere: section(() => switchEntry(allow.codeGenerationEverywhere, 'allow.codeGenerationEverywhere')),
+    childProcess: section(() => switchEntry(allow.childProcess, 'allow.childProcess')),
+    worker: section(() => switchEntry(allow.worker, 'allow.worker')),
+    proto: section(() => switchEntry(allow.proto, 'allow.proto')),
+    ignore: section(() => list(check.ignore, 'check.ignore', (e, w) => {
+      only(e, w, ['rule', 'path', 'reason']);
+      if (typeof e.rule !== 'string' || !/^[a-z-]+$/.test(e.rule)) fail(w, 'needs a "rule" (a lootless-check rule name)', '"rule": the rule name lootless-check printed, such as "eval"');
+      if (typeof e.path !== 'string' || !e.path || path.isAbsolute(e.path) || e.path.split(/[\\/]/).includes('..')) fail(w, 'needs a "path": a glob relative to the policy file, such as "src/legacy/**"');
+      if (e.path.length > MAX_GLOB || (e.path.match(/\*/g)?.length ?? 0) > MAX_GLOB_STARS) fail(w, `a glob of at most ${MAX_GLOB} characters and ${MAX_GLOB_STARS} *`);
+      return { rule: e.rule, path: e.path.replace(/\\/g, '/').replace(/^\.\//, ''), reason: reason(e, w) };
+    })) ?? [],
+  };
+
+  finish();
   return policy;
 }
 
