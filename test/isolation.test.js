@@ -13,7 +13,8 @@ defineAttackSuite({
 
 for (const mode of ['hmac', 'ed25519']) {
   test(`capability(${mode}): expiry, reuse limit, other audience, key rotation, tampering`, async () => {
-    const issuer = new CapabilityIssuer({ mode, ttlMs: 50 });
+    // 400ms: long enough that a loaded machine does not expire the token before the first checks (50ms did, under load)
+    const issuer = new CapabilityIssuer({ mode, ttlMs: 400 });
     const verifier = new CapabilityVerifier(() => issuer.verificationKeys(), { mode, clockSkewMs: 0, maxUses: 2 });
     const tok = issuer.issue({ sub: 1, sid: '1', ops: ['a'], aud: 'data-broker' });
     assert.equal(verifier.verify(tok, { aud: 'data-broker', op: 'a' }).sub, '1');
@@ -25,7 +26,7 @@ for (const mode of ['hmac', 'ed25519']) {
     const tampered = tok.slice(0, -2) + (tok.at(-2) === 'A' ? 'B' : 'A') + tok.at(-1);
     assert.throws(() => verifier.verify(tampered, { aud: 'data-broker', op: 'a' }), /bad_signature|replay_limit/);
     const tok2 = issuer.issue({ sub: 1, sid: '1', ops: ['a'], aud: 'data-broker' });
-    await new Promise((r) => setTimeout(r, 80));
+    await new Promise((r) => setTimeout(r, 500));
     assert.throws(() => verifier.verify(tok2, { aud: 'data-broker', op: 'a' }), /expired/);
     // key rotation: tokens from the previous key stay valid, invalid after two rotations. Invalid with another issuer's key.
     const other = new CapabilityVerifier(() => issuer.verificationKeys(), { mode });
