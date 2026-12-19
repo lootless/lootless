@@ -1,0 +1,7 @@
+<%- include('partials/head', { title: title }) %>
+<ul><% for (const item of items) { %>
+  <li class="<%= item.kind %>"><%= item.name %></li><% } %>
+</ul>
+<% if (user) { %><p>Hi <%= user.name %></p><% } else { %><p>guest</p><% } %>
+<div><%- raw %></div>
+<%- include('/partials/foot') %>

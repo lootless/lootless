@@ -137,6 +137,21 @@ The project is the outermost folder above the app with a `package.json` and `nod
 
 The policy is read from the project root only: a copy in a folder below it, which the app might have written, is ignored. Unknown keys, a missing reason, and paths that do not exist stop the app before it starts, naming the field. Paths are compared by their canonical names (case and Windows short names resolved). A write path may not hold code: the project root, `package.json`, `node_modules`, the entry file or a folder above it, or a package (a folder with a `package.json` or `node_modules`, up to four levels down). Native addons load only from the packages under `allow.addons`, from the app's first line: a package installed under `node_modules/<name>`, not a folder of that name inside another package. `allow.worker` lets the app start worker threads, whose code can be a string (`new Worker(code, { eval: true })`): grant it only to an app that needs threads.
 
+**Compile templates when the app is built: `lootless-build`.** A template engine generates code only to compile templates, and templates can be compiled before the app runs. Then no package needs code generation, and V8's refusal covers the whole process with no exception:
+
+```sh
+npx lootless-build views                     # views/*.ejs → views.compiled.cjs (ejs, pug, handlebars, nunjucks)
+npx lootless-build views --check             # in CI: fails if a template changed without a rebuild
+```
+
+```js
+const views = require('./views.compiled.cjs');
+app.engine('ejs', views.express);            // Express: res.render('page', data) as before
+views.render('emails/welcome', { name });    // or directly
+```
+
+The compiled module renders exactly what the engine renders: [`test/compat/build.test.js`](test/compat/build.test.js) compares the output of all four engines, with includes, layouts, and escaping, in a process that refuses code generation. ejs and pug templates render without the engine; handlebars and nunjucks use their runtimes, which generate no code, and the module exports `handlebars` and `env` for helpers and filters. `--options` passes compiler options (ejs `async`, `delimiter`; pug `pretty`). Schemas compile ahead of time the same way, with [Ajv's standalone code](https://ajv.js.org/standalone.html) and fastify's standalone validator and serializer compilers. Code generated from what an app is given at run time cannot be compiled ahead of time: fastify's router (`find-my-way`) builds functions from the routes, and better-sqlite3 builds row objects from a query's columns. For that, there is the policy:
+
 **Code generation for named packages, of recorded code only.** V8 keeps refusing `eval` and `Function` for the whole process. Each package under `allow.codeGeneration` gets, as its modules load, the `Function` of a separate realm, and that realm compiles a string only when its hash is in `lootless.codegen.lock`, next to the policy. A template engine, a schema compiler, or a router generates the same source from the same template, schema, or routes, so the app records what it generates and the lock pins it:
 
 ```sh
@@ -162,8 +177,8 @@ Code generation is what conflicts with libraries. Measured with 26 common librar
 |---|---|---|---|
 | express, zod, joi, lodash, axios, jsonwebtoken, pino, winston, pg, mysql2, mongoose, knex, graphql, socket.io, nodemailer, dayjs, uuid | works | works | works (`_.template`: needs `--allow-code-generation`) |
 | bcrypt | works | works | works with `--allow-addons` |
-| ejs, handlebars, pug, ajv, fastify | works | compile templates and schemas, and call fastify's `ready()`, before `listen()` | needs `--allow-code-generation` (V8 refuses from the first line, so ejs and pug do not even load) |
-| nunjucks, better-sqlite3 (builds row objects with `Function`; `node:sqlite` does not) | works | refused | needs `--allow-code-generation` (and `--allow-addons`) |
+| ejs, handlebars, pug, ajv, fastify | works | compile templates and schemas, and call fastify's `ready()`, before `listen()` | templates compiled ahead of time work (`lootless-build`), as do Ajv standalone schemas; otherwise `allow.codeGeneration` with a lock (V8 refuses from the first line, so ejs and pug do not even load); fastify's router needs the policy |
+| nunjucks, better-sqlite3 (builds row objects with `Function`; `node:sqlite` does not) | works | refused | nunjucks: works compiled ahead of time (`lootless-build`); better-sqlite3: `allow.codeGeneration` with a lock (and `allow.addons`) |
 | TypeScript | works (tsx) | works (tsx) | works with Node's own type stripping (`lootless-start app.ts`); tsx writes a cache, so it does not start |
 
 The default lockdown conflicts with none of them. Whatever the layer, this makes it much harder to turn a bug into code execution; it is not a sandbox. Memory corruption (in V8, Node, or a native addon) is out of reach of anything inside the process, and neither layer covers the network (egress, below, does). Isolation and Vault limit what such a bug can take.
@@ -500,7 +515,7 @@ Limits: Shield is a filter, not isolation. A vulnerability whose request looks n
 ## Running
 
 ```bash
-npm test          # 468 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
+npm test          # 469 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
 npm run test:os   # Docker: attack suite against a network-less sandbox host (network and memory isolation)
 npm run bench     # isolation performance
 npm run bench:per-request   # per-request isolation: wasm vs cell vs process

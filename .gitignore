@@ -15,3 +15,4 @@ internal/
 # written by test/compat for one run
 test/compat/lootless.policy.json
 test/compat/lootless.codegen.lock
+test/compat/views/*.compiled.cjs

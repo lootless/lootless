@@ -1,0 +1,11 @@
+extends partials/layout.pug
+block content
+  ul
+    each item in items
+      li(class=item.kind)= item.name
+  if user
+    p Hi #{user.name}
+  else
+    p guest
+  div!= raw
+  include partials/foot.pug
