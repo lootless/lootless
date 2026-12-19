@@ -51,7 +51,7 @@ let names;
 try {
   ({ text, names } = buildViews({ dir, out, engine, options }));
 } catch (e) {
-  fail(e.message);
+  fail(e.message.replace(/^\[lootless-build\] /, ''));
 }
 const count = names.length;
 if (check) {
@@ -59,6 +59,10 @@ if (check) {
   if (current !== text) fail(`${out} is out of date: run lootless-build ${dir} --out ${out}`, 1);
   process.stderr.write(`[lootless-build] ${out} is up to date (${count} templates)\n`);
 } else {
-  writeFileSync(out, text);
+  try {
+    writeFileSync(out, text);
+  } catch (e) {
+    fail(`--out ${out}: ${e.code === 'ENOENT' ? 'the folder does not exist' : e.message}`);
+  }
   process.stderr.write(`[lootless-build] ${count} templates → ${out}\n`);
 }

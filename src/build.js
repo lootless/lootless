@@ -13,7 +13,9 @@
 // The output is deterministic (sorted, no paths of the build machine), so CI can rebuild and compare (--check).
 import { readdirSync, readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import os from 'node:os';
 import path from 'node:path';
+import vm from 'node:vm';
 
 export const ENGINES = {
   ejs: ['.ejs'],
@@ -32,7 +34,7 @@ function templatesIn(dir, exts) {
     for (const e of readdirSync(d, { withFileTypes: true })) {
       if (e.isDirectory()) {
         if (!SKIP.has(e.name)) walk(path.join(d, e.name));
-      } else if (e.isFile() && exts.includes(path.extname(e.name))) out.push(posix(path.relative(dir, path.join(d, e.name))));
+      } else if (e.isFile() && exts.includes(path.extname(e.name).toLowerCase())) out.push(posix(path.relative(dir, path.join(d, e.name))));
     }
   };
   walk(dir);
@@ -82,10 +84,41 @@ function captureFunction(compile) {
 const js = (v) => JSON.stringify(v);
 
 /** Forms of the views folder inside generated code (pug puts file names there), to make them relative. */
+// pug writes / as \u002F in its string literals (code meant for a <script> element); this module is not HTML, so /
+// is written as is, and the paths in it can be seen. An escaped backslash before u002F (text that spells it) stays.
+const unescapeSlashes = (code) => code.replace(/(?<!\\)((?:\\\\)*)\\u002F/gi, '$1/');
+
 function relativize(source, dir) {
-  let s = source;
+  let s = unescapeSlashes(source);
   for (const form of [js(dir + path.sep).slice(1, -1), dir + path.sep, posix(dir) + '/']) s = s.split(form).join('');
-  return s;
+  // a template's file name in a string literal, with / on every OS (the output is the same on Windows and Linux)
+  return s.replace(/"((?:[^"\\\n]|\\.)*?\.pug)"/gi, (m, name) => `"${name.replace(/\\\\/g, '/')}"`);
+}
+
+// nunjucks puts a symbol (a variable, filter, or macro name) into a string literal of the code it generates without
+// escaping it, and its lexer accepts quotes and backslashes in symbols: a symbol such as a\ ends that literal early
+// and turns the rest of the line into code. Only identifiers are let through.
+const IDENTIFIER = /^[A-Za-z_$][\w$]*$/;
+function checkNunjucksSymbols(lib, src, name, options) {
+  const lexer = lib.lexer.lex(src, options);
+  for (let t = lexer.nextToken(); t; t = lexer.nextToken()) {
+    if (t.type === lib.lexer.TOKEN_SYMBOL && !IDENTIFIER.test(t.value)) {
+      throw new Error(`[lootless-build] ${name}:${t.lineno + 1}: ${JSON.stringify(t.value)} is not a valid name (nunjucks would put it into the generated code unescaped)`);
+    }
+  }
+}
+
+// a name that would land on Object.prototype of a registry (handlebars partials) or shadow one of its members
+const RESERVED = new Set(['__proto__', 'constructor', 'prototype']);
+
+/** The forms the folders around the build may take in generated text: none may remain in the output. */
+function machinePaths(views) {
+  const out = new Set();
+  for (const p of [path.dirname(views), os.homedir()]) {
+    if (!p || p.length < 4) continue;
+    for (const f of [p, js(p).slice(1, -1), posix(p)]) out.add(f);
+  }
+  return [...out];
 }
 
 const RUNTIME = {
@@ -146,7 +179,10 @@ for (const name of Object.keys(templates)) {
 const run = (name, data) => compiled[name](data);`,
   nunjucks: `
 const nunjucks = require('nunjucks');
-const env = new nunjucks.Environment(new nunjucks.PrecompiledLoader(templates), options);
+const loader = new nunjucks.PrecompiledLoader(templates);
+// "./x.njk" from "a/b.njk" is "a/x.njk" (by default it resolves against the working folder, and is not found)
+loader.resolve = (from, to) => path.posix.join(path.posix.dirname(from), to);
+const env = new nunjucks.Environment(loader, options);
 const run = (name, data) => env.render(name, data);`,
 };
 
@@ -173,9 +209,13 @@ export function buildViews({ dir, out, engine = detectEngine(dir), options = {} 
   // lootless-ignore dynamic-load: one of the ENGINES names, checked above
   const lib = require(engine);
   const read = (name) => readFileSync(path.join(views, name), 'utf8');
+  for (const key of ['escape', 'escapeFunction', 'self']) {
+    if (Object.hasOwn(options, key)) throw new Error(`[lootless-build] --options: "${key}" is not supported (${key === 'self' ? 'pug skips its checks on templates with it' : 'a function cannot be compiled ahead of time'})`);
+  }
   const given = js(options);
   const entries = [];
   for (const name of names) {
+    if (name.split('/').some((part) => RESERVED.has(part.replace(/\.[^.]*$/, '')))) throw new Error(`[lootless-build] ${name}: a template may not be named ${[...RESERVED].join(', ')}`);
     options = JSON.parse(given);
     let fn;
     if (engine === 'ejs') {
@@ -188,21 +228,29 @@ export function buildViews({ dir, out, engine = detectEngine(dir), options = {} 
     } else if (engine === 'handlebars') {
       fn = lib.precompile(read(name), options);
     } else {
+      checkNunjucksSymbols(lib, read(name), name, options);
       fn = lib.precompileString(read(name), { ...options, name, wrapper: (ts) => `(function () {\n${ts[0].template}\n})()` });
     }
+    if (typeof fn !== 'string') throw new Error(`[lootless-build] ${name}: the engine returned ${typeof fn}, not code (an option such as srcName changes what it returns)`);
     entries.push(`  ${js(name)}: ${fn},`);
   }
   const ext = ENGINES[engine][0];
   const viewsFromOut = out ? posix(path.relative(path.dirname(path.resolve(out)), views)) || '.' : '.';
+  // The templates are made in a function of their own whose parameters hide this module's names (require, module,
+  // and the like): template code sees what it would see under the engine, globals only. The rendering code is in
+  // another function, out of the templates' reach, and the set of templates is frozen.
   const text = `// Generated by lootless-build from ${engine} templates: do not edit; rebuild when a template changes.
 // The templates are functions here: rendering them generates no code.
 /* eslint-disable */
-const path = require('node:path');
-const options = ${given};
-const VIEWS = path.resolve(__dirname, ${js(viewsFromOut)});
-const templates = {
+const templates = Object.freeze((function (require, module, exports, __filename, __dirname, templates) {
+return {
 ${entries.join('\n')}
 };
+})());
+module.exports = (function (templates) {
+const path = require('node:path');
+const options = JSON.parse(${js(given)});
+const VIEWS = path.resolve(__dirname, ${js(viewsFromOut)});
 ${RUNTIME[engine]}
 
 /** Render a template by its name in the views folder ('page', 'page${ext}', 'emails/welcome'). */
@@ -224,7 +272,19 @@ function express(file, data, callback) {
   Promise.resolve(out).then((html) => callback(null, html), callback);
 }
 
-module.exports = { engine: ${js(engine)}, names: Object.keys(templates), render, express,${EXPORTS[engine]} };
+return Object.freeze({ engine: ${js(engine)}, names: Object.keys(templates), render, express,${EXPORTS[engine]} });
+})(templates);
 `;
+  // the module must parse as written (an engine that emits broken code fails the build, not the app)
+  try {
+    // lootless-ignore vm: compiled to check its syntax, never run
+    vm.compileFunction(text, ['exports', 'require', 'module', '__filename', '__dirname']);
+  } catch (e) {
+    throw new Error(`[lootless-build] the generated module does not parse (${e.message}): an engine option or a template produced broken code`);
+  }
+  // nothing of the build machine: a template that includes a file outside the views folder brings in its path
+  for (const p of machinePaths(views)) {
+    if (text.includes(p)) throw new Error(`[lootless-build] the output holds a path of this machine (${p}): a template includes a file outside ${views}`);
+  }
   return { text, names };
 }
