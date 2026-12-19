@@ -33,7 +33,7 @@ test('lockdown: process._kill cannot start the inspector either (it bypassed the
   const r = await runScript(`
     import os from 'node:os';
     import { lockdown } from ${SRC('lockdown.js')};
-    lockdown();
+    lockdown({ strict: true });
     try { process._kill(process.pid, os.constants.signals.SIGUSR1); console.log('sent'); } catch (e) { console.log(e.message.includes('lockdown') ? 'refused' : e.message); }
     setTimeout(() => process.exit(0), 300);`);
   assert.equal(r.out.trim(), 'refused');

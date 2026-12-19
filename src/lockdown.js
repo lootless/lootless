@@ -9,8 +9,11 @@
 //     data: or http: URLs, module hooks, native bindings (process.binding, process.dlopen), process.execve, or
 //     activating the debugger.
 //
-// lockdown() refuses all of these for the rest of the process's life. It is meant to run once the app has loaded
-// (app.listen() calls it): modules imported before it keep working, only new loads are refused.
+// By default lockdown() refuses prototype pollution and code loaded from data: or http: URLs, for the rest of the
+// process's life: neither conflicts with ordinary libraries, and each stops a whole class of gadgets. strict: true also refuses the other steps in JavaScript; that is a deny
+// list (it conflicts with libraries that compile at run time, and Node keeps adding APIs), so the recommended way to
+// refuse code generation, processes, native addons, and file writes is lootless-start, where Node and V8 enforce them.
+// It is meant to run once the app has loaded (app.listen() calls it): modules imported before it keep working.
 //
 // What it is: protection against a single gadget (one eval of input, one polluting merge, one import of input). What it
 // is not: a sandbox. Code that already runs can use whatever the app's modules hold (a module that imported vm or
@@ -126,12 +129,13 @@ function intrinsics() {
   return [...protos, JSON, Math, Reflect, Atomics, Intl];
 }
 
-function denyLoads(allowModules, mode, log) {
+function denyLoads(allowModules, mode, log, strict) {
   const refuse = (what) => {
     if (mode === 'enforce') throw Object.assign(new Error(`[lootless] lockdown: ${what} is refused`), { code: 'ERR_LOOTLESS_LOCKDOWN' });
     report(log, what);
   };
   const deniedName = (id) => {
+    if (!strict) return null; // module refusals are strict-only; code from URLs is refused always
     const bare = String(id).replace(/^node:/, '');
     return DENIED_MODULES.has(bare) && !allowModules.has(bare) ? bare : null;
   };
@@ -144,6 +148,7 @@ function denyLoads(allowModules, mode, log) {
       return next(specifier, context);
     },
   });
+  if (!strict) return;
   // Hooks registered later run first and could resolve to a denied module or supply any source: no more hooks
   if (mode === 'enforce') {
     for (const name of ['registerHooks', 'register']) {
@@ -242,19 +247,26 @@ function denyNative(mode, log) {
  * Options: allowCodeGeneration (keep eval/Function, for libraries that compile templates or validators),
  * allowModules (module names to keep loadable after startup). Idempotent; a second call with other options throws.
  */
-export function lockdown({ mode = 'enforce', allowCodeGeneration = false, allowModules = [], log = (line) => process.stderr.write(`${line}\n`) } = {}) {
+export function lockdown({ mode = 'enforce', strict = false, allowCodeGeneration = false, allowModules = [], log = (line) => process.stderr.write(`${line}\n`) } = {}) {
   if (mode !== 'enforce' && mode !== 'report') throw new TypeError("[lootless] lockdown mode must be 'enforce' or 'report'");
+  if (typeof strict !== 'boolean') throw new TypeError('[lootless] lockdown strict must be a boolean');
   if (!Array.isArray(allowModules) || allowModules.some((m) => typeof m !== 'string')) throw new TypeError('[lootless] lockdown allowModules must be an array of module names');
-  const wanted = { mode, allowCodeGeneration: allowCodeGeneration === true, allowModules: [...new Set(allowModules.map((m) => m.replace(/^node:/, '')))].sort() };
+  if (!strict && (allowCodeGeneration || allowModules.length)) throw new TypeError('[lootless] lockdown allowCodeGeneration and allowModules are exceptions to strict: true');
+  const wanted = { mode, strict, allowCodeGeneration: allowCodeGeneration === true, allowModules: [...new Set(allowModules.map((m) => m.replace(/^node:/, '')))].sort() };
   if (state) {
     if (JSON.stringify(state) !== JSON.stringify(wanted)) throw new Error('[lootless] lockdown already applied with other options');
     return status();
   }
   // Prototype pollution is never legitimate: refused in both modes. First, so that nothing below can be polluted.
   for (const o of intrinsics()) Object.preventExtensions(o);
-  if (!wanted.allowCodeGeneration) tameCodeGeneration(mode, log);
-  denyLoads(new Set(wanted.allowModules), mode, log);
-  denyNative(mode, log);
+  // strict: the JavaScript-level refusals. They conflict with libraries that compile at run time and keep needing
+  // updates as Node adds APIs; lootless-start enforces the same steps from below (the permission model, V8 flags).
+  // Code from data: and http: URLs: no app imports those at run time, and the V8 flag of lootless-start does not stop it
+  denyLoads(new Set(wanted.allowModules), strict ? mode : 'enforce', log, strict);
+  if (strict) {
+    if (!wanted.allowCodeGeneration) tameCodeGeneration(mode, log);
+    denyNative(mode, log);
+  }
   state = wanted; // only once every step applied
   return status();
 }

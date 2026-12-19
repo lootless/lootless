@@ -51,5 +51,5 @@ if (signingPair) {
 
 const server = await startKeyServer({ ...config, keys, indexKey, token, signing });
 // The key server runs only its own code: refuse eval, prototype pollution, and late module loads (src/lockdown.js)
-lockdown();
+lockdown({ strict: true });
 for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => server.close().then(() => process.exit(0)));

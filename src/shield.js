@@ -436,7 +436,7 @@ export class Shield {
 
   /** Binds to 127.0.0.1 unless a host is given, like the app: exposing Shield is an explicit choice. */
   listen(port, host = '127.0.0.1') {
-    if (this.#lockdown) lockdown();
+    if (this.#lockdown) lockdown({ strict: true }); // Shield runs only its own code: nothing to conflict with
     const server = this.createServer();
     return new Promise((resolve, reject) => {
       server.once('error', reject);

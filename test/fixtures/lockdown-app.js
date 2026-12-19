@@ -1,5 +1,5 @@
 // A deliberately vulnerable app for test/lockdown.test.js: every route hands attacker input to a classic RCE step.
-// Run as its own process (lockdown cannot be undone): node lockdown-app.js on|off|report
+// Run as its own process (lockdown cannot be undone): node lockdown-app.js on|off|default|report (on: strict)
 // Prints the port on stdout once listening.
 import { createApp, s } from '../../src/index.js';
 
@@ -10,7 +10,7 @@ const app = createApp({
   allowedHosts: ['app.test'],
   logger: { info() {}, warn: (line) => process.stderr.write(`${line}\n`), error() {} },
   rateLimit: false,
-  ...(mode === 'off' ? { lockdown: false } : {}),
+  ...(mode === 'off' ? { lockdown: false } : mode === 'default' ? {} : { lockdown: { strict: true } }),
 });
 
 const code = { code: s.string({ max: 4000 }) };

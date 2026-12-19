@@ -105,37 +105,29 @@ html`${jsonScript('state', data)}
 
 ## Lockdown: refuse the usual steps from a bug to code execution
 
-Most remote code execution in Node apps passes through one of a few steps: a string becomes code (`eval`, `new Function`, reached through template injection, an unsafe deserializer, or a `constructor.constructor` chain), a polluted prototype feeds a gadget, or the app loads something it never needed (`child_process`, `vm`, code from a `data:` URL, a native binding, the inspector). `app.listen()` refuses all of them for the rest of the process's life, once the app has loaded:
+Most remote code execution in Node apps passes through one of a few steps: a string becomes code (`eval`, `new Function`, reached through template injection, an unsafe deserializer, or a `constructor.constructor` chain), a polluted prototype feeds a gadget, code is loaded from a URL, or the app starts a process. Lootless refuses them in two layers, and prefers the one enforced from below:
 
-| Step | After lockdown |
-|---|---|
-| `eval`, `new Function`, the async and generator function constructors, and `Module.prototype._compile` on a string | throw `EvalError` (`instanceof Function` keeps working; a CommonJS file required later still loads) |
-| Adding a property to a built-in prototype: JavaScript's (`Object.prototype`, `Array.prototype`, ...) and Node's (`Buffer`, `EventEmitter`, streams, `URL`, `Headers`, `Intl`, ...) | throws (overriding an inherited method on your own objects still works; replacing an existing member such as `toString` through pollution is not refused, and only breaks things) |
-| Loading `child_process`, `cluster`, `vm`, `worker_threads`, `inspector`, `repl`, `wasi` after startup (`import`, `require`, `process.getBuiltinModule`), or registering module hooks (`module.registerHooks`, `module.register`) | refused; modules imported before `listen()` keep working |
-| `import()` of `data:`, `http:`, or other non-file URLs | refused |
-| `process.binding`, `process.dlopen`, `process.execve`, starting the inspector (`process._debugProcess`, SIGUSR1 to this process or its group) | refused |
-
-It is enforced in production, reported in development (what production would refuse is logged, so you find an incompatible library before deploying; prototype pollution is refused in both; `eval` is not reported, only refused in production), and off in test. Exceptions keep the environment's mode; `lockdown: true` enforces everywhere. For libraries that compile templates or validators at runtime, compile them before `listen()` where the library allows it (most template engines can precompile), or keep code generation:
-
-```js
-createApp({ lockdown: { allowCodeGeneration: true, allowModules: ['vm'] } });   // or lockdown: false
-```
-
-[`test/lockdown.test.js`](test/lockdown.test.js) attacks a deliberately vulnerable app (`new Function` on input, `eval`, a constructor chain, a naive deep merge, `import()` of input) twice: without lockdown every attack runs its payload, with lockdown none does. Shield and the key server lock their processes down too.
-
-For a second layer enforced by Node rather than by JavaScript, start the app with `lootless-start`: Node's permission model (read the project, write nowhere unless allowed, no processes, workers, or native addons), `eval` and `Function` disabled in V8, `__proto__` disabled, and SIGUSR1 ignored. The project is the outermost folder above the app with a `package.json` and `node_modules` or a lockfile (a workspace root), never the home folder or a filesystem root; it is printed at startup, and `--root` sets it. Permission options in `NODE_OPTIONS` are ignored.
+**`lootless-start`** runs the app under Node's permission model and V8 flags, so Node and V8 refuse these steps, not JavaScript that an attacker could work around: `eval` and `Function` (and their async and generator siblings), starting processes or workers, native addons, writing outside the directories you allow, reading outside the project, `process.binding`, `__proto__`, and SIGUSR1.
 
 ```sh
-npx lootless-start --allow-write ./data app.js     # --allow-child-process, --allow-addons, ... when an app needs them
+npx lootless-start --allow-write ./data app.js     # --allow-code-generation, --allow-child-process, ... when an app needs them
 ```
 
-What lockdown stops is a single gadget: one `eval` of input, one polluting merge, one `import()` of input. It is not a sandbox:
+The project is the outermost folder above the app with a `package.json` and `node_modules` or a lockfile (a workspace root), never the home folder or a filesystem root; it is printed at startup, and `--root` sets it. A directory the app may write, it may read. Permission options in `NODE_OPTIONS` are ignored.
 
-- Code that already runs can use what the app's modules hold. A module that imported `vm` or `child_process` before `listen()` still has it, and a library that kept its own reference to `Function` before `listen()` still compiles strings (lodash's `_.template` does: never pass it input as template or options).
-- `import()` of a file path still loads files that exist; with `lootless-start`, the app cannot write files where it can load them from unless you allow it.
-- Memory corruption (in V8, Node, or a native addon) is out of reach of anything inside the process, and the permission model does not cover the network.
+**`app.listen()`** locks the process down too, with what conflicts with nothing: nothing can be added to JavaScript's or Node's built-in prototypes (`Object.prototype`, `Array.prototype`, `Buffer`, `EventEmitter`, streams, `URL`, `Headers`, `Intl`, ...), so a polluting merge fails instead of planting a gadget, and code cannot be loaded from `data:` or `http:` URLs, which V8's flag does not cover. Overriding an inherited method on your own objects still works; replacing an existing member such as `toString` through pollution is not refused, and only breaks things. `lockdown: false` turns it off.
 
-Isolation and Vault limit what such a bug can take.
+[`test/lockdown.test.js`](test/lockdown.test.js) attacks a deliberately vulnerable app (`new Function` on input, `eval`, a constructor chain, a naive deep merge, `import()` of input, `process.binding`): without protection every payload runs; under `lootless-start` with the default lockdown none does.
+
+`lockdown: { strict: true }` adds the same refusals in JavaScript for processes not started by `lootless-start` (`eval` and `Function`, `Module.prototype._compile` on a string, late loads of `child_process`, `cluster`, `vm`, `worker_threads`, `inspector`, module hooks, `process.binding`, `process.dlopen` outside `node_modules`, `process.execve`, and the inspector), enforced in production and reported in development. It is a deny list: it needs updating as Node adds APIs, and code that already runs can use references taken before it (a library holding its own `Function`, such as lodash's `_.template`). Shield and the key server run strict, since they run only Lootless code.
+
+Code generation is what conflicts with libraries, under `lootless-start` as under strict. Measured with 26 common libraries:
+
+| Works | Compile before `listen()` (or allow code generation) | Needs code generation |
+|---|---|---|
+| express, zod, joi, lodash (except `_.template`), axios, jsonwebtoken, pino, winston, pg, mysql2, bcrypt, mongoose, knex, graphql, socket.io, nodemailer, dayjs, uuid | ejs, handlebars, pug, ajv (compile schemas at startup), fastify (`ready()` first) | nunjucks, better-sqlite3 (builds row objects with `Function`; `node:sqlite` does not) |
+
+The default lockdown conflicts with none of them. Whatever the layer, this makes it much harder to turn a bug into code execution; it is not a sandbox. Memory corruption (in V8, Node, or a native addon) is out of reach of anything inside the process, and neither layer covers the network (egress, below, does). Isolation and Vault limit what such a bug can take.
 
 ## Egress: where the app may connect
 
@@ -449,7 +441,7 @@ Limits: Shield is a filter, not isolation. A vulnerability whose request looks n
 ## Running
 
 ```bash
-npm test          # 400 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
+npm test          # 415 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
 npm run test:os   # Docker: attack suite against a network-less sandbox host (network and memory isolation)
 npm run bench     # isolation performance
 npm run bench:per-request   # per-request isolation: wasm vs cell vs process

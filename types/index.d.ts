@@ -198,6 +198,12 @@ export declare const sql: SqlTag;
 // ───────────────────────── errors ─────────────────────────
 
 export interface LockdownExceptions {
+  /**
+   * Also refuse, in JavaScript, code generation (eval, Function), late loads of child_process, vm, worker_threads,
+   * inspector and others, module hooks, and native bindings. Conflicts with libraries that compile at run time;
+   * lootless-start refuses the same steps through Node and V8. The two options below are exceptions to it.
+   */
+  strict?: boolean;
   /** Keep eval / new Function (libraries that compile templates or validators). */
   allowCodeGeneration?: boolean;
   /** Modules that may still be loaded after startup (e.g. 'vm'). */
@@ -212,6 +218,7 @@ export interface LockdownOptions extends LockdownExceptions {
 
 export interface LockdownStatus {
   mode: 'enforce' | 'report';
+  strict: boolean;
   allowCodeGeneration: boolean;
   allowModules: string[];
 }
@@ -443,10 +450,9 @@ export interface AppOptions<U = unknown> {
   /** Default: logged with logger.warn. */
   onSecurityEvent?: (event: SecurityEvent) => void;
   /**
-   * What `listen()` locks down in this process (eval and Function, prototype pollution, late loads of child_process,
-   * vm, worker_threads, inspector, code from URLs, native bindings). Default: enforced in production, reported in
-   * development, off in test. `false` turns it off, `true` enforces it in every environment, and an object adds
-   * exceptions to the environment's mode.
+   * What `listen()` locks down in this process: by default prototype pollution and code loaded from data: or http: URLs
+   * (refused in every environment but test). `{ strict: true }` adds the JavaScript-level refusals (see
+   * LockdownExceptions), enforced in production and reported in development. `false` turns it off.
    */
   lockdown?: boolean | LockdownExceptions;
   /**

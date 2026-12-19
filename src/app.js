@@ -26,7 +26,7 @@ const APP_OPTIONS = new Set([
 ]);
 const SECRETS_KEYS = new Set(['values', 'env', 'block']);
 const EGRESS_KEYS = new Set(['allow', 'allowMetadata']);
-const LOCKDOWN_KEYS = new Set(['allowCodeGeneration', 'allowModules']);
+const LOCKDOWN_KEYS = new Set(['strict', 'allowCodeGeneration', 'allowModules']);
 const LIMIT_KEYS = new Set(['body', 'params']);
 const ROUTE_OPTIONS = new Set(['public', 'allow', 'body', 'query', 'params', 'csrf', 'rateLimit', 'bodyLimit', 'isolate', 'upload']);
 const UPLOAD_KEYS = new Set(['types', 'maxFiles', 'maxFileBytes', 'maxFields']);
@@ -763,7 +763,7 @@ export class App {
     // Lock the process down now that the app has loaded (src/lockdown.js)
     this._activate();
     if (this._lockdown) lockdown({ ...this._lockdown, log: (line) => this.logger.warn?.(line) });
-    else if (!LOCAL_ENVS.has(this.env)) this.logger.warn?.('[lootless] lockdown is off in production (lockdown: false): eval, prototype pollution, and late module loads are not refused');
+    else if (!LOCAL_ENVS.has(this.env)) this.logger.warn?.('[lootless] lockdown is off in production (lockdown: false): prototype pollution is not refused');
     if (this.dev) {
       const text = this.formatPermissions();
       if (text) this.logger.info?.(`[lootless] isolated routes and their permissions:\n${text}`);
@@ -823,13 +823,16 @@ function egressPlan(option, env) {
  */
 function lockdownPlan(option, env) {
   if (option === false) return null;
-  if (option !== undefined && option !== true && (option === null || typeof option !== 'object' || Array.isArray(option))) throw new TypeError('[lootless] lockdown must be true, false, or { allowCodeGeneration, allowModules }');
+  if (option !== undefined && option !== true && (option === null || typeof option !== 'object' || Array.isArray(option))) throw new TypeError('[lootless] lockdown must be true, false, or { strict, allowCodeGeneration, allowModules }');
   const extra = typeof option === 'object' ? option : {};
   checkKeys('lockdown', extra, LOCKDOWN_KEYS);
+  if (extra.strict !== undefined && typeof extra.strict !== 'boolean') throw new TypeError('[lootless] lockdown.strict must be a boolean');
+  if (extra.strict !== true && (extra.allowCodeGeneration !== undefined || extra.allowModules !== undefined)) throw new TypeError('[lootless] lockdown.allowCodeGeneration and allowModules are exceptions to strict: true');
   if (extra.allowCodeGeneration !== undefined && typeof extra.allowCodeGeneration !== 'boolean') throw new TypeError('[lootless] lockdown.allowCodeGeneration must be a boolean');
   if (extra.allowModules !== undefined && (!Array.isArray(extra.allowModules) || extra.allowModules.some((m) => typeof m !== 'string'))) throw new TypeError('[lootless] lockdown.allowModules must be an array of module names');
   // An exceptions object keeps the environment's mode; only true forces enforcement everywhere
   if (env === 'test' && option !== true) return null;
-  return { mode: env === 'development' && option !== true ? 'report' : 'enforce', allowCodeGeneration: extra.allowCodeGeneration === true, allowModules: extra.allowModules ?? [] };
+  // prototypes are refused in every mode; report mode applies to the strict refusals
+  return { mode: env === 'development' && option !== true ? 'report' : 'enforce', strict: extra.strict === true, allowCodeGeneration: extra.allowCodeGeneration === true, allowModules: extra.allowModules ?? [] };
 }
 

@@ -14,8 +14,12 @@ import { createApp } from '../src/index.js';
 
 const APP = fileURLToPath(new URL('./fixtures/lockdown-app.js', import.meta.url));
 
-async function launch(mode) {
-  const child = spawn(process.execPath, [APP, mode], { stdio: ['ignore', 'pipe', 'pipe'] });
+const START = fileURLToPath(new URL('../bin/lootless-start.js', import.meta.url));
+
+/** The vulnerable app in its own process; underStart: run by lootless-start, allowed to write the canary folder */
+async function launch(mode, { underStart = false } = {}) {
+  const args = underStart ? [START, '--allow-write', dir, APP, mode] : [APP, mode];
+  const child = spawn(process.execPath, args, { stdio: ['ignore', 'pipe', 'pipe'] });
   let stderr = '';
   child.stderr.on('data', (c) => { stderr += c; });
   const port = await new Promise((resolve, reject) => {
@@ -84,7 +88,7 @@ describe('[lockdown] a vulnerable app without lockdown is exploitable (proves th
   });
 });
 
-describe('[lockdown] the same app with lockdown (the production default) refuses every attack', () => {
+describe('[lockdown] the same app with lockdown: { strict: true } refuses every attack', () => {
   let app;
   before(async () => { app = await launch('on'); });
   after(() => app.close());
@@ -102,6 +106,35 @@ describe('[lockdown] the same app with lockdown (the production default) refuses
   test('the app still works', async () => {
     assert.deepEqual((await app.request('GET', '/am-i-admin')).json, { value: 'false' });
   });
+});
+
+describe('[lockdown] the default refuses prototype pollution and code from URLs, and conflicts with nothing', () => {
+  let app;
+  before(async () => { app = await launch('default'); });
+  after(() => app.close());
+  for (const name of ['prototype pollution', 'import of a data: URL']) {
+    test(`${name}: refused`, async () => {
+      const { r, ran } = await ATTACKS[name](app);
+      assert.ok(!ran, 'the payload must not run');
+      assert.equal(r.status, 500);
+    });
+  }
+  test('code generation is left to lootless-start (V8 enforces it there)', async () => {
+    assert.ok((await ATTACKS['new Function'](app)).ran, 'the default lockdown does not tame Function');
+  });
+});
+
+describe('[lockdown] the default under lootless-start refuses every attack, enforced by Node and V8', () => {
+  let app;
+  before(async () => { app = await launch('default', { underStart: true }); });
+  after(() => app.close());
+  for (const name of ['new Function', 'eval', 'indirect eval', 'constructor.constructor chain', 'AsyncFunction constructor', 'import of a data: URL', 'prototype pollution', 'process.binding']) {
+    test(`${name}: refused`, async () => {
+      const { r, ran } = await ATTACKS[name](app);
+      assert.ok(!ran, 'the payload must not run');
+      assert.equal(r.status, 500);
+    });
+  }
 });
 
 describe('[lockdown] development reports instead of refusing', () => {
@@ -122,13 +155,14 @@ test('[lockdown] options are validated when the app is created', () => {
   assert.throws(() => createApp({ ...base, lockdown: 'yes' }), /lockdown must be/);
   assert.throws(() => createApp({ ...base, lockdown: { allowCodegen: true } }), /unknown/i);
   assert.throws(() => createApp({ ...base, lockdown: { allowModules: 'vm' } }), /allowModules/);
-  assert.doesNotThrow(() => createApp({ ...base, lockdown: { allowCodeGeneration: true, allowModules: ['vm'] } }));
+  assert.doesNotThrow(() => createApp({ ...base, lockdown: { strict: true, allowCodeGeneration: true, allowModules: ['vm'] } }));
+  assert.throws(() => createApp({ ...base, lockdown: { allowModules: ['vm'] } }), /exceptions to strict/);
 });
 
 test('[lockdown] exceptions: allowCodeGeneration and allowModules; a second call must agree', async () => {
   const script = `
     import { lockdown, lockdownStatus } from ${JSON.stringify(new URL('../src/index.js', import.meta.url).href)};
-    lockdown({ allowCodeGeneration: true, allowModules: ['vm'] });
+    lockdown({ strict: true, allowCodeGeneration: true, allowModules: ['vm'] });
     const out = { fn: new Function('return 7')(), vm: typeof (await import('node:vm')).runInNewContext };
     try { await import('node:child_process'); out.cp = 'loaded'; } catch { out.cp = 'refused'; }
     try { lockdown({}); out.second = 'accepted'; } catch { out.second = 'refused'; }
@@ -149,7 +183,7 @@ test('[lockdown] exceptions: allowCodeGeneration and allowModules; a second call
     cp: 'refused',
     second: 'refused',
     pollution: 'refused',
-    status: { mode: 'enforce', allowCodeGeneration: true, allowModules: ['vm'] },
+    status: { mode: 'enforce', strict: true, allowCodeGeneration: true, allowModules: ['vm'] },
   });
 });
 
@@ -203,7 +237,7 @@ describe('[lockdown] audit regressions', () => {
   test('process.kill keeps working (it recursed forever); SIGUSR1 to this process or its group is refused', async () => {
     const out = await runScript(`
       import { lockdown } from ${SRC('lockdown.js')};
-      lockdown();
+      lockdown({ strict: true });
       const r = (f) => { try { return String(f()); } catch (e) { return e.message.includes('lockdown') ? 'refused' : e.constructor.name; } };
       console.log(JSON.stringify({ alive: r(() => process.kill(process.pid, 0)), self: r(() => process.kill(process.pid, 'SIGUSR1')), group: r(() => process.kill(0, 'SIGUSR1')), negative: r(() => process.kill(-process.pid, 'SIGUSR1')) }));`);
     assert.deepEqual(out, { alive: 'true', self: 'refused', group: 'refused', negative: 'refused' });
@@ -217,7 +251,7 @@ describe('[lockdown] audit regressions', () => {
         import module from 'node:module';
         import { registerHooks } from 'node:module';
         import { lockdown } from ${SRC('lockdown.js')};
-        lockdown();
+        lockdown({ strict: true });
         const r = (f) => { try { const v = f(); return v === undefined ? 'ran' : String(v); } catch (e) { return /lockdown/.test(e.message) ? 'refused' : e.constructor.name + ': ' + e.message; } };
         const req = module.createRequire(import.meta.url);
         console.log(JSON.stringify({
@@ -256,7 +290,7 @@ describe('[lockdown] audit regressions', () => {
     const out = await runScript(`
       import { createApp, lockdownStatus } from ${SRC('index.js')};
       const base = { secret: 'x'.repeat(48), allowedHosts: ['a.test'], logger: { info() {}, warn() {} } };
-      const s = await createApp({ ...base, env: process.argv.at(-1), lockdown: { allowModules: ['vm'] } }).listen(0);
+      const s = await createApp({ ...base, env: process.argv.at(-1), lockdown: { strict: true, allowModules: ['vm'] } }).listen(0);
       s.close();
       console.log(JSON.stringify(lockdownStatus()));`, { args: [] }).catch((e) => e);
     // run once per environment
@@ -264,7 +298,7 @@ describe('[lockdown] audit regressions', () => {
       const child = spawn(process.execPath, ['--input-type=module', '-e', `
         import { createApp, lockdownStatus } from ${SRC('index.js')};
         const base = { secret: 'x'.repeat(48), allowedHosts: ['a.test'], logger: { info() {}, warn() {} } };
-        const s = await createApp({ ...base, env: ${JSON.stringify(env)}, lockdown: { allowModules: ['vm'] } }).listen(0);
+        const s = await createApp({ ...base, env: ${JSON.stringify(env)}, lockdown: { strict: true, allowModules: ['vm'] } }).listen(0);
         s.close();
         console.log(JSON.stringify(lockdownStatus()));`], { stdio: ['ignore', 'pipe', 'inherit'] });
       let text = '';
@@ -342,7 +376,7 @@ test('[lockdown] an addon installed in node_modules may load after startup; one 
   try {
     const out = await runScript(`
       import { lockdown } from ${SRC('lockdown.js')};
-      lockdown();
+      lockdown({ strict: true });
       const r = (f) => { try { f(); return 'loaded'; } catch (e) { return /lockdown/.test(e.message) ? 'refused' : 'attempted'; } };
       console.log(JSON.stringify({
         installed: r(() => process.dlopen({ exports: {} }, ${JSON.stringify(path.join(root, 'node_modules', 'pkg', 'binding.node'))})),

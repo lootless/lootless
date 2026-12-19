@@ -21,7 +21,7 @@ test('lockdown: kill arguments that change between check and use cannot start th
   const r = await runScript(`
     import os from 'node:os';
     import { lockdown } from ${SRC('lockdown.js')};
-    lockdown();
+    lockdown({ strict: true });
     const USR1 = os.constants.signals.SIGUSR1;
     const out = [];
     for (const [name, f] of [
