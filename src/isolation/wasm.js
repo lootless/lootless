@@ -88,7 +88,7 @@ export class WasmPool {
       ? this.#launch('wasm', this.#sourcePath, this.#cfg)
       : fork(RUNTIME, [pathToFileURL(this.#sourcePath).href, JSON.stringify(this.#cfg)], {
           env: minimalEnv(),
-          execArgv: ['--permission', `--allow-fs-read=${SRC_DIR}`, `--allow-fs-read=${path.dirname(this.#sourcePath)}`, '--max-old-space-size=256'],
+          execArgv: ['--permission', `--allow-fs-read=${SRC_DIR}`, `--allow-fs-read=${path.dirname(this.#sourcePath)}`, '--max-old-space-size=256', '--expose-gc'],
           serialization: 'json',
           stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
         });

@@ -153,10 +153,11 @@ esbuild src/handlers.js --bundle --format=iife --global-name=handlers --platform
 
 `src/handlers.js` exports its handlers (`export const listNotes = ...`, or `export default { ... }`). With `--sourcemap`, error locations point into your original files.
 
-Each runner loads the file once, when it starts, and snapshots the engine; every request starts from that snapshot, and the engine is put back to it as soon as the request ends. A library's size is therefore paid at startup and in memory, not per request. Measured per request: a small handler 0.35ms, marked (60KB) 0.4ms, zod (443KB) 0.9ms, marked + zod + date-fns (536KB) 1.3ms (without snapshots: 14ms, 32ms, 42ms). Runner startup: 75ms to 155ms. Every engine instance holds a copy of the snapshot (1.3MB for a small file, 6.6MB for the 536KB bundle), so a runner uses about `instances + 1` times that. Two consequences of loading once:
+Each runner loads the file once, when it starts, and snapshots the engine; every request starts from that snapshot, and the engine is put back to it as soon as the request ends. A library's size is therefore paid at startup and in memory, not per request. Measured per request: a small handler 0.3ms, marked (60KB) 0.5ms, zod (443KB) 1ms, marked + zod + date-fns (536KB) 1.2ms (without snapshots: 14ms, 32ms, 42ms). Runner startup: 105ms to 180ms. Every engine instance holds a copy of the snapshot, which includes 2MB of free heap so that ordinary requests do not grow memory (3.3MB for a small file, 8.4MB for the 536KB bundle), so a runner uses about `instances + 1` times that. Two consequences of loading once:
 
 - Code at the top level of the file runs once per runner, and what it computes is shared by every request: random values drawn there are the same for all requests. Draw per-request values inside handlers (`Math.random` is reseeded for every request).
 - `memoryLimitMb` covers what the file allocates while loading as well as what a request allocates.
+- A request can make up to 63 broker calls (the 64th fails): the program waits for requests on one call slot of the 64.
 
 Cells seal process-wide APIs (V8 flags, kill, nested workers, sqlite, and more). Sealing is a deny list, so an **API surface audit test** compares every API visible inside a cell with a reviewed snapshot. A Node upgrade that adds a new API fails the test until it is reviewed.
 
@@ -366,7 +367,7 @@ Limits: Shield is a filter, not isolation. A vulnerability whose request looks n
 ## Running
 
 ```bash
-npm test          # 289 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
+npm test          # 293 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
 npm run test:os   # Docker: attack suite against a network-less sandbox host (network and memory isolation)
 npm run bench     # isolation performance
 npm run bench:per-request   # per-request isolation: wasm vs cell vs process

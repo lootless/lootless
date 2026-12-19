@@ -27,6 +27,18 @@ const cfg = JSON.parse(process.argv[3]);
 // Seeds for Math.random inside the sandbox, fresh per request (requests share one snapshot, and so its generator state)
 const seed = () => Array.from(crypto.getRandomValues(new Uint32Array(4)));
 
+// A replaced engine's memory (up to 64MB) is freed only when the runner's heap is collected; without a prompt
+// collection, requests that each grow memory push the runner past its memory bound. At most one collection per 20ms.
+let gcPending = false;
+function collectSoon() {
+  if (gcPending || typeof globalThis.gc !== 'function') return;
+  gcPending = true;
+  setTimeout(() => {
+    gcPending = false;
+    globalThis.gc();
+  }, 20).unref();
+}
+
 const pendingCalls = new Map(); // `${id}:${callId}` → resolve
 let callSeq = 0;
 let engines = null; // set once the file has loaded
@@ -60,7 +72,7 @@ async function handle(m) {
 
 process.on('message', (m) => {
   if (!m || typeof m !== 'object') return;
-  if (m.t === 'req') handle(m);
+  if (m.t === 'req') handle(m).catch(() => send({ t: 'res', id: m.id, ok: false, status: 503 }));
   else if (m.t === 'ret') {
     const resolve = pendingCalls.get(`${m.id}:${m.callId}`);
     if (resolve) {
@@ -84,7 +96,7 @@ for (let attempt = 0; attempt < 3; attempt++) {
 }
 if (loaded.snapshot) {
   snapshot = loaded.snapshot;
-  engines = new EnginePool({ instances: cfg.instances, recycleAfter: cfg.recycleAfter, snapshot });
+  engines = new EnginePool({ instances: cfg.instances, recycleAfter: cfg.recycleAfter, snapshot, onReplace: collectSoon });
   engines.warm();
 }
 send({ t: 'ready', handlers: loaded.h, error: loaded.e, at: loaded.at, logs: loaded.l });

@@ -91,8 +91,9 @@ describe('[wasm] RCE attack scenarios', () => {
   });
 
   test('the capability token never enters the sandbox', async () => {
-    const r = await attack(`return { input: __input, ctx: JSON.stringify(ctx), keys: Object.keys(ctx) };`);
+    const r = await attack(`return { input: typeof __input === "undefined" ? null : __input, ctx: JSON.stringify(ctx), keys: Object.keys(ctx) };`);
     assert.equal(r.status, 200, r.text);
+    assert.equal(r.json.input, null, "the load input (seed) is removed before the file runs");
     assert.ok(!/hcap|v1\.cap/.test(r.text), 'no token anywhere inside');
     assert.deepEqual(r.json.keys.sort(), ['body', 'broker', 'files', 'method', 'params', 'query', 'user'].sort());
   });

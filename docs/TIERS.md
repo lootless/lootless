@@ -15,8 +15,8 @@ Measured on a Windows 11 development PC (Node 24); treat them as orders of magni
 
 | | wasm | cell | process |
 |---|---|---|---|
-| Memory | fixed, whatever the number of users: about 78MB per runner (2 runners by default) for a small file, measured after 480 requests that each filled 12MB; about 113MB with a 536KB bundle (each instance holds a copy of the loaded file's snapshot). Upper bound per runner: `instances` × `memoryLimitMb` plus about 50MB | about 10MB per user with a live cell | about 38MB per user with a live process |
-| Users with a live sandbox | none: a runtime lives for one request | users seen in the last `idleMs` (5 minutes by default) | users seen in the last `idleMs` (5 minutes by default) |
+| Memory | fixed, whatever the number of users: about 84MB per runner (2 runners by default) for a small file, measured after 480 requests that each filled 12MB; about 133MB with a 536KB bundle (each instance holds a copy of the loaded file's snapshot). Upper bound per runner: `instances` × (`memoryLimitMb` + the snapshot) plus about 50MB; measured peak with 8 instances each filling 50MB of a 60MB limit: 237MB | about 10MB per user with a live cell | about 38MB per user with a live process |
+| Users with a live sandbox | none: each request runs from the snapshot and leaves nothing behind | users seen in the last `idleMs` (5 minutes by default) | users seen in the last `idleMs` (5 minutes by default) |
 | Throughput, one sandbox per user | about 2,000 req/s (2 runners) | about 1,500 req/s | not measured separately |
 | A new sandbox per request (`fresh`) | always | p50 about 5.5ms, about 170 req/s | p50 about 7ms, about 135 req/s |
 | What runs inside | ECMAScript only: no imports, Node APIs, timers, or I/O | Node, with process-wide APIs sealed | Node, under the permission model |

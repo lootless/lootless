@@ -403,3 +403,55 @@ describe('[wasm] snapshots: engine level', () => {
     assert.ok(Buffer.from(idle.memory.buffer).equals(Buffer.from(loaded.snapshot)));
   });
 });
+
+// Regressions from an internal audit (2026-12-19) of snapshots.
+describe('[wasm] snapshots: audit regressions', () => {
+  const cfg = { memoryLimit: 16 * 2 ** 20, cpuMs: 1000, timeoutMs: 5000 };
+  async function engineFor(source, onReplace) {
+    const { Engine, EnginePool, execute, load } = await import('../src/isolation/wasm-engine.js');
+    const loaded = load(new Engine(), source, cfg, [1, 2, 3, 4]);
+    assert.ok(loaded.snapshot, loaded.e);
+    const pool = new EnginePool({ instances: 1, recycleAfter: 1000, snapshot: loaded.snapshot, onReplace });
+    const run = async (handler, body = {}, seed = [9, 8, 7, 6]) => {
+      const engine = await pool.acquire();
+      let healthy = true;
+      try {
+        return await execute(engine, loaded.snapshot, JSON.stringify({ handler, user: { id: 'u' }, request: { body }, seed }), cfg, async () => ({ ok: true, data: '{}' }));
+      } catch (e) {
+        healthy = false;
+        throw e;
+      } finally {
+        pool.release(engine, healthy);
+      }
+    };
+    return { run, loaded, pool };
+  }
+
+  test('ordinary requests do not grow memory, so engines are not replaced (they all were)', async () => {
+    const { run, pool } = await engineFor('const handlers = { a: async (ctx) => { const x = []; for (let i = 0; i < ctx.body.n; i++) x.push({ i, s: "v" + i }); return x.length; } };');
+    const first = await pool.acquire();
+    pool.release(first, true);
+    for (let i = 0; i < 50; i++) assert.equal((await run('a', { n: 2000 })).value, 2000);
+    const now = await pool.acquire();
+    assert.equal(now, first, 'the same instance served every request');
+  });
+
+  test('a file that replaces Array.isArray or JSON.parse cannot turn off the per-request reseed', async () => {
+    const { run } = await engineFor('Array.isArray = () => false;\nJSON.parse = (s) => ({ handler: "r", request: {}, seed: null });\nconst handlers = { r: async () => [Math.random(), Math.random()] };');
+    const a = (await run('r', {}, [1, 1, 1, 1])).value;
+    const b = (await run('r', {}, [2, 2, 2, 2])).value;
+    assert.notDeepEqual(a, b);
+  });
+
+  test('a request without a valid seed does not run (fail closed)', async () => {
+    const { run } = await engineFor('const handlers = { r: async () => Math.random() };');
+    await assert.rejects(run('r', {}, null), { status: 500 });
+    await assert.rejects(run('r', {}, [1, 2]), { status: 500 });
+  });
+
+  test('host stack exhaustion inside the engine is a limit (503), not a 500', async () => {
+    const { run } = await engineFor('const handlers = { deep: async (ctx) => JSON.parse(ctx.body.s) };');
+    await assert.rejects(run('deep', { s: '['.repeat(200000) }), { status: 503 });
+    assert.equal((await run('deep', { s: '[1]' })).value[0], 1);
+  });
+});

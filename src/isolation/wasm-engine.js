@@ -1,6 +1,7 @@
 // Wasm tier engine, shared by the app side (wasm.js) and the runner process (wasm-runtime.js).
-// One Engine = one WebAssembly instance (linear memory capped at 64MB by the binary). Each request gets a fresh
-// QuickJS runtime inside it (glue.c), and the host never runs two requests in one instance at the same time.
+// One Engine = one WebAssembly instance (linear memory capped at 64MB by the binary). A runner loads the handler file
+// once and snapshots the instance; every request runs in an instance put back to that snapshot (glue.c holds one QuickJS
+// runtime), and the host never runs two requests in one instance at the same time.
 import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
@@ -35,7 +36,7 @@ const L = '__lootless_prelude_9f2c';
  *   - helpers for the program below.
  * Everything here is inside the sandbox: the host treats what it reports as untrusted.
  */
-export const PRELUDE = `const ${L}=(()=>{const logs=[];let left=8192;const fmt=(a)=>{if(typeof a==="string")return a;if(a instanceof Error)return String(a);try{const j=JSON.stringify(a);return j===undefined?String(a):j}catch{return String(a)}};const out=(level)=>(...a)=>{if(left<=0||logs.length>=100)return;const s=String(level+a.map(fmt).join(" ")).slice(0,Math.min(1000,left));left-=s.length;logs.push(s)};const describe=(e)=>e instanceof Error?String(e)+"\\n"+String(e.stack||""):"Uncaught "+fmt(e);const pick=(h)=>h&&typeof h==="object"&&h.default&&typeof h.default==="object"&&!Object.keys(h).some((k)=>typeof h[k]==="function")?h.default:h;let s0=1,s1=0,s2=0,s3=0;const rotl=(x,k)=>(x<<k)|(x>>>(32-k));const next=()=>{const r=Math.imul(rotl(Math.imul(s1,5),7),9)>>>0;const t=s1<<9;s2^=s0;s3^=s1;s1^=s2;s0^=s3;s2^=t;s3=rotl(s3,11);return r};Object.defineProperty(Math,"random",{value:function random(){return((next()>>>5)*67108864+(next()>>>6))/9007199254740992},writable:true,configurable:true,enumerable:false});const begin=(seed)=>{if(Array.isArray(seed)&&seed.length===4){s0=seed[0]|0;s1=seed[1]|0;s2=seed[2]|0;s3=seed[3]|0;if(!(s0|s1|s2|s3))s0=1}logs.length=0;left=8192};try{begin(JSON.parse(__input).seed)}catch{}globalThis.console=Object.freeze({log:out(""),info:out(""),debug:out(""),warn:out("warn: "),error:out("error: ")});return Object.freeze({logs,describe,pick,begin})})();`;
+export const PRELUDE = `const ${L}=(()=>{const isArr=Array.isArray,parse=JSON.parse,imul=Math.imul,freeze=Object.freeze;const input=typeof __input==="string"?__input:"";try{delete globalThis.__input}catch{}let cfg={};try{cfg=parse(input)||{}}catch{}const logs=[];let left=8192;const fmt=(a)=>{if(typeof a==="string")return a;if(a instanceof Error)return String(a);try{const j=JSON.stringify(a);return j===undefined?String(a):j}catch{return String(a)}};const out=(level)=>(...a)=>{if(left<=0||logs.length>=100)return;const s=String(level+a.map(fmt).join(" ")).slice(0,Math.min(1000,left));left-=s.length;logs.push(s)};const describe=(e)=>e instanceof Error?String(e)+"\\n"+String(e.stack||""):"Uncaught "+fmt(e);const pick=(h)=>h&&typeof h==="object"&&h.default&&typeof h.default==="object"&&!Object.keys(h).some((k)=>typeof h[k]==="function")?h.default:h;let s0=1,s1=0,s2=0,s3=0;const rotl=(x,k)=>(x<<k)|(x>>>(32-k));const next=()=>{const r=imul(rotl(imul(s1,5),7),9)>>>0;const t=s1<<9;s2^=s0;s3^=s1;s1^=s2;s0^=s3;s2^=t;s3=rotl(s3,11);return r};Object.defineProperty(Math,"random",{value:function random(){return((next()>>>5)*67108864+(next()>>>6))/9007199254740992},writable:true,configurable:true,enumerable:false});const begin=(seed)=>{if(!isArr(seed)||seed.length!==4)throw new Error("lootless: no seed");s0=seed[0]|0;s1=seed[1]|0;s2=seed[2]|0;s3=seed[3]|0;if(!(s0|s1|s2|s3))s0=1;logs.length=0;left=8192};if(cfg.seed)begin(cfg.seed);const room=()=>{const n=cfg.room|0;if(n>0){let b=new ArrayBuffer(n);b=null}};globalThis.console=freeze({log:out(""),info:out(""),debug:out(""),warn:out("warn: "),error:out("error: ")});return freeze({input,logs,describe,pick,begin,parse,room})})();`;
 
 // A file that starts with a "use strict" directive keeps it: the prelude would otherwise push it out of the prologue.
 const STRICT = /^\s*(['"])use strict\1/;
@@ -78,7 +79,8 @@ export function program(source) {
   }
   if (!names) throw '${REPORT}' + JSON.stringify({ e: 'no_handlers', l: ${L}.logs });
   const call = __call;
-  const req = JSON.parse(await call('${READY}', JSON.stringify({ h: names, l: ${L}.logs })));
+  ${L}.room();
+  const req = ${L}.parse(await call('${READY}', JSON.stringify({ h: names, l: ${L}.logs })));
   ${L}.begin(req.seed);
   const fn = Object.hasOwn(all, req.handler) ? all[req.handler] : undefined;
   if (typeof fn !== 'function') throw '${REPORT}' + JSON.stringify({ e: 'Error: no handler "' + req.handler + '" in the file', l: ${L}.logs });
@@ -100,7 +102,7 @@ export function program(source) {
 const LOCATE = `${PRELUDE}
 ;(async () => {
   try {
-    (0, eval)(__input + '\\n;void 0');
+    (0, eval)(${L}.input + '\\n;void 0');
   } catch (e) {
     return JSON.stringify({ e: ${L}.describe(e), l: ${L}.logs });
   }
@@ -114,7 +116,9 @@ const LOCATE = `${PRELUDE}
  */
 export function load(engine, source, { memoryLimit, cpuMs }, seed) {
   engine.uses++;
-  const state = engine.start(program(source), JSON.stringify({ seed }), memoryLimit, cpuMs * 1000);
+  // headroom: a quarter of the request memory limit, at most 2MB
+  const room = Math.min(2 * 2 ** 20, Math.floor(memoryLimit / 4));
+  const state = engine.start(program(source), JSON.stringify({ seed, room }), memoryLimit, cpuMs * 1000);
   if (state === LJ.PENDING) {
     const calls = engine.calls;
     if (calls.length !== 1 || calls[0].id !== 0 || calls[0].op !== READY) return { e: 'the file calls the broker while loading; call it from handlers' };
@@ -256,7 +260,8 @@ export class Engine {
 
   /**
    * Snapshot of the whole instance after loading the file. Linear memory is the instance's only mutable state that
-   * matters: the function table is fixed, and the stack pointer global is back at its base between calls.
+   * matters: the function table is fixed, and the one mutable global (the stack pointer) is back at its base between
+   * calls that returned normally. After a trap it may not be: an engine that failed is replaced, never restored.
    */
   snapshot() {
     return new Uint8Array(this.memory.buffer).slice();
@@ -294,10 +299,13 @@ export class EnginePool {
   #closed = false;
   #snapshot;
 
-  constructor({ instances, recycleAfter, snapshot }) {
+  #onReplace;
+
+  constructor({ instances, recycleAfter, snapshot, onReplace = () => {} }) {
     this.instances = instances;
     this.recycleAfter = recycleAfter;
     this.#snapshot = snapshot;
+    this.#onReplace = onReplace; // a dropped instance's memory is freed only by a GC: the runner triggers one
   }
 
   #make() {
@@ -324,7 +332,18 @@ export class EnginePool {
 
   release(engine, healthy) {
     let e = engine;
-    if (!healthy || e.uses >= this.recycleAfter || !e.restore(this.#snapshot)) e = this.#make();
+    if (!healthy || e.uses >= this.recycleAfter || !e.restore(this.#snapshot)) {
+      this.#onReplace();
+      try {
+        e = this.#make();
+      } catch {
+        // no memory for a new instance: give up this slot rather than hand out a dirty engine
+        this.#count--;
+        const w = this.#waiters.shift();
+        if (w) this.acquire().then(w);
+        return;
+      }
+    }
     const w = this.#waiters.shift();
     if (w) w(e);
     else this.#idle.push(e);
@@ -347,8 +366,8 @@ export class EnginePool {
  */
 export async function execute(engine, snapshot, input, { cpuMs, timeoutMs }, brokerCall) {
   engine.uses++;
-  // Engines come back from release() restored; restore again only if one did not (a copy of the snapshot's size)
-  if (!engine.clean && !engine.restore(snapshot)) throw new HttpError(503, 'Service unavailable');
+  // Engines come back from release() restored or new; anything else is not run (and is replaced on release)
+  if (!engine.clean) throw new HttpError(503, 'Service unavailable');
   engine.clean = false;
   const deadline = Date.now() + timeoutMs;
   // One CPU budget per request, spent across every run of the engine (found by an internal audit, 2026-12-18: re-arming
@@ -359,6 +378,10 @@ export async function execute(engine, snapshot, input, { cpuMs, timeoutMs }, bro
     const u0 = process.threadCpuUsage();
     try {
       return run(leftUs);
+    } catch (e) {
+      // The host's own stack overflowed inside the engine (deeply nested input, e.g. JSON.parse): a resource limit
+      if (e instanceof RangeError) throw Object.assign(new HttpError(503, 'Service unavailable'), { limit: 'stack overflow (host)' });
+      throw e;
     } finally {
       const u1 = process.threadCpuUsage();
       leftUs -= u1.user + u1.system - u0.user - u0.system;

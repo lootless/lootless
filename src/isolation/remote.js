@@ -135,7 +135,7 @@ export function startSandboxHost(options) {
           // Wasm runner: engines plus the JS heap; engine memories (64MB cap each) count against the container limit
           const cfg = msg.config && typeof msg.config === 'object' ? msg.config : {};
           if (Object.keys(cfg).some((k) => !WASM_CONFIG_KEYS.has(k)) || Object.values(cfg).some((v) => !Number.isSafeInteger(v) || v <= 0)) return fail('bad wasm config');
-          execArgv.push('--max-old-space-size=256');
+          execArgv.push('--max-old-space-size=256', '--expose-gc'); // the runner frees replaced engines promptly
           args.push(JSON.stringify(cfg));
         } else {
           const cfg = msg.config && typeof msg.config === 'object' ? msg.config : {};
