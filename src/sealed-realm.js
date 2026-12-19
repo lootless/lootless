@@ -206,6 +206,8 @@ const BOOT = `(function boot(resolve, readModule, readView, viewKind, listViews,
   assert.deepEqual = () => {};
   const os = { EOL: '\\n', platform: () => 'linux', homedir: () => '/', tmpdir: () => '/tmp' };
   const shims = { fs, path, events: EventEmitter, util, assert, os };
+  const queueMicrotask = (f) => { Promise.resolve().then(() => f()); };
+  globalThis.queueMicrotask = queueMicrotask;
   const process = { env: { NODE_ENV: 'production' }, platform: 'linux', version: 'v24.0.0', versions: { node: '24.0.0' }, argv: [], nextTick: (f, ...a) => queueMicrotask(() => f(...a)), cwd: () => '/', emitWarning() {} };
   globalThis.process = process;
   globalThis.global = globalThis;
@@ -268,8 +270,8 @@ const BOOT = `(function boot(resolve, readModule, readView, viewKind, listViews,
       string: (src, data, o) => lib.render(src, data, { ...o, cache: false, filename: undefined, root: undefined, views: undefined }),
     },
     pug: {
-      file: (file, data, o) => lib.renderFile(file, { ...o, ...data, basedir: '/views', cache: true }),
-      string: (src, data, o) => lib.render(src, { ...o, ...data, basedir: undefined, filename: undefined }),
+      file: (file, data, o) => lib.compileFile(file, { ...o, basedir: '/views', cache: true })(data),
+      string: (src, data, o) => lib.compile(src, { ...o, basedir: undefined, filename: undefined })(data),
     },
     handlebars: {
       file: (file, data, o) => {
@@ -313,7 +315,34 @@ const BOOT = `(function boot(resolve, readModule, readView, viewKind, listViews,
     freeze(Object.getPrototypeOf(o));
     Object.freeze(o);
   };
+  // A frozen prototype makes its properties read-only for every object below it too: data with a key named
+  // constructor, or an engine setting err.name, would fail. These become accessors that, assigned through another
+  // object, give that object a property of its own, and leave the prototype as it was (as SES does).
+  const tame = (proto, keys) => {
+    for (const k of keys) {
+      const d = Reflect.getOwnPropertyDescriptor(proto, k);
+      if (!d || !('value' in d) || !d.configurable) continue;
+      const value = d.value;
+      Object.defineProperty(proto, k, {
+        get() {
+          return value;
+        },
+        set(v) {
+          if (this === proto) throw new TypeError("Cannot assign to read only property '" + String(k) + "'");
+          Object.defineProperty(this, k, { value: v, writable: true, enumerable: true, configurable: true });
+        },
+        enumerable: d.enumerable,
+        configurable: false,
+      });
+    }
+  };
+  tame(Object.prototype, ['constructor', 'toString', 'toLocaleString', 'valueOf', 'hasOwnProperty', 'isPrototypeOf', 'propertyIsEnumerable']);
+  tame(Function.prototype, ['constructor', 'name', 'toString']);
+  tame(Array.prototype, ['constructor', 'toString', 'push', 'join', 'length']);
+  for (const E of [Error, EvalError, RangeError, ReferenceError, SyntaxError, TypeError, URIError, AggregateError]) tame(E.prototype, ['constructor', 'name', 'message', 'toString']);
+  tame(Promise.prototype, ['constructor', 'then']);
   Object.defineProperty(Error, 'prepareStackTrace', { value: undefined, writable: false, configurable: false });
+  Error.stackTraceLimit = 0;
   const intrinsics = [Object, Function, Array, String, Number, Boolean, Symbol, BigInt, Date, RegExp, Error, EvalError, RangeError, ReferenceError, SyntaxError, TypeError, URIError, AggregateError, Promise, Map, Set, WeakMap, WeakSet, WeakRef, FinalizationRegistry, Proxy, Reflect, JSON, Math, Atomics, ArrayBuffer, SharedArrayBuffer, DataView, Intl,
     (async function () {}).constructor, (function* () {}).constructor, (async function* () {}).constructor, Object.getPrototypeOf(Int8Array), Object.getPrototypeOf([][Symbol.iterator]()), Object.getPrototypeOf(''[Symbol.iterator]())];
   for (const k of Reflect.ownKeys(globalThis)) {

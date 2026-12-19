@@ -5,6 +5,46 @@ import { parentPort, workerData } from 'node:worker_threads';
 import { hash } from 'node:crypto';
 import { sealedRealm } from './sealed-realm.js';
 
+// This thread assumes a template can get out of its realm (an audit did, through a stack overflow inside V8's stack
+// formatting, which handed template code an error of this realm). What it would find here: nothing that turns a
+// string into code, and frozen built-ins, so it can neither run code of its own nor change what this thread's code
+// calls (the replies, the messages). Done once the modules are loaded, before any template runs.
+function harden() {
+  const refuse = function () {
+    throw new EvalError('[lootless] templates: no code generation in the template worker');
+  };
+  const fixed = (o, k, value) => Object.defineProperty(o, k, { value, writable: false, enumerable: false, configurable: false });
+  // Function, AsyncFunction, GeneratorFunction, AsyncGeneratorFunction: each a refusing stand-in that keeps the
+  // original prototype (instanceof Function still works)
+  const natives = [Function, (async function () {}).constructor, (function* () {}).constructor, (async function* () {}).constructor];
+  for (const F of natives) {
+    const W = function () {
+      return refuse();
+    };
+    Object.defineProperty(W, 'prototype', { value: F.prototype, writable: false });
+    fixed(F.prototype, 'constructor', W);
+    if (F === Function) fixed(globalThis, 'Function', W);
+  }
+  fixed(globalThis, 'eval', refuse);
+  fixed(Error, 'prepareStackTrace', undefined);
+  const seen = new WeakSet();
+  const freeze = (o) => {
+    if ((typeof o !== 'object' && typeof o !== 'function') || o === null || seen.has(o)) return;
+    seen.add(o);
+    for (const k of Reflect.ownKeys(o)) {
+      const d = Reflect.getOwnPropertyDescriptor(o, k);
+      if ('value' in d) freeze(d.value);
+      else {
+        freeze(d.get);
+        freeze(d.set);
+      }
+    }
+    freeze(Object.getPrototypeOf(o));
+    Object.freeze(o);
+  };
+  for (const v of [Object, Function, Array, String, Number, Boolean, Symbol, BigInt, Date, RegExp, Error, EvalError, RangeError, ReferenceError, SyntaxError, TypeError, URIError, AggregateError, Promise, Map, Set, WeakMap, WeakSet, WeakRef, FinalizationRegistry, Proxy, Reflect, JSON, Math, Atomics, ArrayBuffer, SharedArrayBuffer, DataView, Intl, Object.getPrototypeOf(Int8Array), ...natives, Object.getPrototypeOf([][Symbol.iterator]()), Object.getPrototypeOf(''[Symbol.iterator]())]) freeze(v);
+}
+
 const { projectRoot, engine, views, maxStrings } = workerData;
 let viewsRealm = null;
 const strings = new Map(); // hash of a template source → its realm (insertion order: least recently used first)
@@ -24,7 +64,7 @@ function realmFor(kind, target) {
   return realm;
 }
 
-parentPort.on('message', ({ id, kind, target, json, options }) => {
+parentPort.on('message', async ({ id, kind, target, json, options }) => {
   let reply;
   try {
     const out = realmFor(kind, target)(kind, target, json, options);
@@ -32,10 +72,12 @@ parentPort.on('message', ({ id, kind, target, json, options }) => {
   } catch (e) {
     reply = { id, error: String(e?.message ?? e) };
   }
+  await new Promise((resolve) => setImmediate(resolve));
   parentPort.postMessage(reply);
 });
 // template code can queue microtasks (a rejected promise, a throwing callback): they stay in this thread, and the
 // handlers here read nothing from them (their values are the realm's)
 process.on('unhandledRejection', () => {});
 process.on('uncaughtException', () => {});
+harden();
 parentPort.postMessage({ ready: true });
