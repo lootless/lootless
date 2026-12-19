@@ -17,11 +17,11 @@
   "author": "Sihyeon Park",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/sevesiz/lootless.git"
+    "url": "git+https://github.com/lootless/lootless.git"
   },
-  "homepage": "https://github.com/sevesiz/lootless#readme",
+  "homepage": "https://github.com/lootless/lootless#readme",
   "bugs": {
-    "url": "https://github.com/sevesiz/lootless/issues"
+    "url": "https://github.com/lootless/lootless/issues"
   },
   "type": "module",
   "main": "src/index.js",
