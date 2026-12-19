@@ -36,6 +36,7 @@ import https from 'node:https';
 import net from 'node:net';
 import tls from 'node:tls';
 import vm from 'node:vm';
+import workerThreads from 'node:worker_threads';
 import { loadPolicy, packageOf, canonical, inside } from './policy.js';
 
 const NODE_CLASSES = [http.Agent, http.ClientRequest, http.IncomingMessage, http.OutgoingMessage, http.ServerResponse, http.Server, https.Agent, https.Server, net.Socket, net.Server, tls.TLSSocket, tls.Server];
@@ -145,6 +146,55 @@ function tameVmContexts(mode, log) {
   define(vm.Script.prototype, 'runInNewContext', function runInNewContext_(contextObject, opts) {
     return scriptRunInNewContext.call(this, contextObject, options(opts, 'contextCodeGeneration', false));
   });
+  module.syncBuiltinESMExports();
+}
+
+/**
+ * A worker's code is a file, as an app's other modules are: not a string (eval: true), not a data: or http: URL, and
+ * not a file in a directory the app may write. Under lootless-start a worker is otherwise exactly what allow.worker
+ * grants; src/preload.js applies this from the app's first line when the policy allows workers. Applies to Worker as
+ * imported later and to named imports (synced); a reference taken before keeps the original.
+ */
+const TAMED = Symbol('lootless.tamed');
+export function tameWorkers(mode = 'enforce', log = null) {
+  const Original = workerThreads.Worker;
+  if (Original[TAMED]) return;
+  const refuse = (what) => {
+    if (mode === 'enforce') throw Object.assign(new Error(`[lootless] lockdown: ${what} is refused`), { code: 'ERR_LOOTLESS_LOCKDOWN' });
+    report(log, what);
+  };
+  const writable = String(process.env.LOOTLESS_WRITABLE ?? '').split(path.delimiter).filter(Boolean).map((p) => {
+    try {
+      return canonical(p);
+    } catch {
+      return path.resolve(p);
+    }
+  });
+  const check = (filename, options) => {
+    if (options?.eval) return refuse('a worker from a string (eval: true)');
+    let url = null;
+    if (filename instanceof URL) url = filename;
+    else if (typeof filename === 'string' && /^[a-z][a-z0-9+.-]+:/i.test(filename)) {
+      try {
+        url = new URL(filename);
+      } catch {}
+    }
+    if (url && url.protocol !== 'file:') return refuse(`a worker from a ${url.protocol} URL`);
+    if (!writable.length) return;
+    let file = url ? fileURLToPath(url) : path.resolve(String(filename));
+    try {
+      file = canonical(file);
+    } catch {}
+    if (writable.some((d) => inside(file, d))) refuse(`a worker from a writable directory (${file})`);
+  };
+  class Worker extends Original {
+    constructor(filename, options) {
+      check(filename, options);
+      super(filename, options);
+    }
+  }
+  define(Worker, TAMED, true);
+  define(workerThreads, 'Worker', Worker);
   module.syncBuiltinESMExports();
 }
 
@@ -379,6 +429,7 @@ export function lockdown({ mode = 'enforce', strict = false, allowCodeGeneration
   // time, and the V8 flag of lootless-start does not stop them
   denyLoads(new Set(wanted.allowModules), mode, log, strict);
   tameCompile(mode, log);
+  tameWorkers(mode, log);
   if (policy) limitAddons(policy.addons.map((a) => a.package), policy.dir, mode, log);
   if (codeGenerationRefused() || (strict && !wanted.allowCodeGeneration)) tameVmContexts(mode, log);
   if (strict) {

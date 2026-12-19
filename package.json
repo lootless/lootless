@@ -50,6 +50,10 @@
     "./testing": {
       "types": "./types/testing.d.ts",
       "default": "./src/testing.js"
+    },
+    "./templates": {
+      "types": "./types/templates.d.ts",
+      "default": "./src/templates.js"
     }
   },
   "bin": {
