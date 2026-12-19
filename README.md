@@ -115,6 +115,27 @@ npx lootless-start --allow-write ./data app.js     # --allow-code-generation, --
 
 The project is the outermost folder above the app with a `package.json` and `node_modules` or a lockfile (a workspace root), never the home folder or a filesystem root; it is printed at startup, and `--root` sets it. A directory the app may write, it may read. Permission options in `NODE_OPTIONS` are ignored.
 
+**`lootless.policy.json`** is where an app declares what it needs beyond that, each with a reason. Every protection stays on; the policy lists only exceptions, so a reviewer reads one file to see what the app may do, and a pull request that widens it changes that file. `lootless-start`, lockdown, and `lootless-check` read it from the project root, and when it exists it is the only source of exceptions (`lootless-start` refuses its `--allow-*` options).
+
+```json
+{
+  "version": 1,
+  "allow": {
+    "write":        [{ "path": "./data", "reason": "uploads and the SQLite file" }],
+    "read":         [{ "path": "/etc/app/ca.pem", "reason": "the database's CA certificate" }],
+    "addons":       [{ "package": "bcrypt", "reason": "password hashing" }],
+    "childProcess": { "reason": "image conversion with an external tool" },
+    "worker":       { "reason": "CPU-heavy reports off the event loop" },
+    "proto":        { "reason": "an old library reads __proto__" }
+  },
+  "check": {
+    "ignore": [{ "rule": "dynamic-load", "path": "src/i18n/**", "reason": "locales from a fixed list" }]
+  }
+}
+```
+
+Unknown keys, a missing reason, and paths that do not exist stop the app before it starts, naming the field. A write path may not hold code (the project root, `package.json`, `node_modules`, or a folder above them). Native addons load only from the packages under `allow.addons`, not from any package that ships one.
+
 **`app.listen()`** locks the process down too, with what no ordinary library does at run time and V8's flag does not cover: nothing can be added to JavaScript's or Node's built-in prototypes (`Object.prototype`, `Array.prototype`, `Buffer`, `EventEmitter`, streams, `URL`, `Headers`, `Intl`, ...), so a polluting merge fails instead of planting a gadget; code is not loaded from `data:` or `http:` URLs, from a file URL with a query or hash (which re-runs a module), or from a directory `lootless-start` lets the app write; and `Module.prototype._compile` does not compile strings. `vm` is not refused, since some libraries use it at run time (`lootless-check` finds it in your code), but where eval and `Function` are refused (under `lootless-start`, or strict), a context made with `vm` refuses them too: Node otherwise allows them in every new context, whatever V8's flag says. Overriding an inherited method on your own objects still works; replacing an existing member such as `toString` through pollution is not refused, and only breaks things. `lockdown: false` turns it off.
 
 [`test/lockdown.test.js`](test/lockdown.test.js) attacks a deliberately vulnerable app (`new Function` on input, `eval`, a constructor chain, a naive deep merge, `import()` of input, `process.binding`): without protection every payload runs; under `lootless-start` with the default lockdown none does.
@@ -465,7 +486,7 @@ Limits: Shield is a filter, not isolation. A vulnerability whose request looks n
 ## Running
 
 ```bash
-npm test          # 433 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
+npm test          # 443 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
 npm run test:os   # Docker: attack suite against a network-less sandbox host (network and memory isolation)
 npm run bench     # isolation performance
 npm run bench:per-request   # per-request isolation: wasm vs cell vs process
