@@ -39,6 +39,7 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
       - run: npm test
+      - run: npm run check   # lootless-check on Lootless itself
 
   # Type declarations (types/*.d.ts) against test/types/usage.ts. TypeScript is a check-only tool here, installed from
   # test/types/package-lock.json (every package pinned with an integrity hash), never a dependency of the package.

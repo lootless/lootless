@@ -129,6 +129,26 @@ Code generation is what conflicts with libraries, under `lootless-start` as unde
 
 The default lockdown conflicts with none of them. Whatever the layer, this makes it much harder to turn a bug into code execution; it is not a sandbox. Memory corruption (in V8, Node, or a native addon) is out of reach of anything inside the process, and neither layer covers the network (egress, below, does). Isolation and Vault limit what such a bug can take.
 
+### Before deploying: `lootless-check`
+
+The runtime layers refuse these steps when they happen; `lootless-check` finds them in your source, where the fix belongs, and fails CI until each is fixed or marked as reviewed:
+
+```sh
+npx lootless-check src            # exit code 1 on findings; --json for tooling
+```
+
+| Rule | Finds |
+|---|---|
+| `eval`, `function-constructor` | `eval(...)`, `new Function(...)`, `Function(...)` |
+| `vm` | `vm.runInNewContext`, `new vm.Script`, ... (not a security boundary) |
+| `shell-injection`, `shell-option` | `exec`/`execSync` of anything but a literal; `shell: true` |
+| `sql-concat` | `.query(`, `.execute(`, `.prepare(`, `$queryRawUnsafe(`, ... with a template or `+` (the `sql` tag is fine) |
+| `unsafe-raw` | `unsafeRaw()` of a value that is not a literal |
+| `dynamic-load` | `import()` or `require()` of a value that is not a literal |
+| `lodash-template` | `_.template()`, which compiles with its own `Function` and so escapes the runtime refusals |
+
+It reads tokens (comments and strings are skipped, code inside `${}` is code), not types: a finding is something to review, not proof of a bug. A reviewed line is marked `// lootless-ignore <rule>: <reason>` on it or the line above. Lootless runs it on itself in CI.
+
 ## Egress: where the app may connect
 
 Server-side request forgery turns the app into a client the attacker steers: a URL from input (a webhook, an avatar or link preview, a PDF renderer) is pointed at the cloud metadata service, which hands out the machine's credentials, or at internal services. `app.listen()` checks the outbound TCP connections of the main thread, whatever the client (`fetch`, `http.request`, axios, `WebSocket`, a database driver), where the socket connects:

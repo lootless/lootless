@@ -42,12 +42,14 @@ function tokenize(src) {
   const template = (start) => {
     let j = start + 1;
     let dynamic = false;
+    const parts = []; // [from, to) of each ${} expression
     while (j < src.length && src[j] !== '`') {
       if (src[j] === '\\') j += 2;
       else if (src[j] === '$' && src[j + 1] === '{') {
         dynamic = true;
         let depth = 1;
         j += 2;
+        const from = j;
         while (j < src.length && depth > 0) {
           const c = src[j];
           if (c === '{') depth++;
@@ -61,12 +63,13 @@ function tokenize(src) {
           } else if (c === '\n') newline(j);
           j++;
         }
+        parts.push([from, j - 1]);
       } else {
         if (src[j] === '\n') newline(j);
         j++;
       }
     }
-    return { end: j + 1, dynamic };
+    return { end: j + 1, dynamic, parts };
   };
   while (i < src.length) {
     const c = src[i];
@@ -94,8 +97,17 @@ function tokenize(src) {
       const start = i;
       const startLine = line;
       const startCol = i - lineStart + 1;
-      const { end, dynamic } = template(i);
+      const { end, dynamic, parts } = template(i);
       tokens.push({ t: 'tpl', v: src.slice(start, end), line: startLine, col: startCol, dynamic });
+      // the code inside ${} is code: tokenized in place, with positions in this file
+      for (const [from, to] of parts) {
+        const before = src.slice(0, from);
+        const partLine = before.split('\n').length;
+        const partCol = from - before.lastIndexOf('\n');
+        for (const tok of tokenize(src.slice(from, to))) {
+          tokens.push({ ...tok, line: tok.line + partLine - 1, col: tok.line === 1 ? tok.col + partCol - 1 : tok.col, inTemplate: true });
+        }
+      }
       i = end;
     } else if (c === '/' && regexAllowed()) {
       const start = i;
@@ -158,9 +170,17 @@ function callArgs(tokens, open) {
 }
 
 /** A plain literal: one string, or a template without ${} parts. */
-const literal = (toks) => toks.length === 1 && (toks[0].t === 'str' || (toks[0].t === 'tpl' && !toks[0].dynamic));
+const literal = (toks) => {
+  const own = toks.filter((t) => !t.inTemplate);
+  return own.length === 1 && (own[0].t === 'str' || (own[0].t === 'tpl' && !own[0].dynamic));
+};
 /** Built from pieces: a template with ${} parts, or a + concatenation involving a string. */
-const built = (toks) => toks.some((t) => t.t === 'tpl' && t.dynamic) || (toks.some((t) => t.v === '+') && toks.some((t) => t.t === 'str' || t.t === 'tpl'));
+const built = (toks) => {
+  const own = toks.filter((t) => !t.inTemplate); // tokens of the argument itself, not of code inside its templates
+  // a template right after an identifier is tagged (sql`...`): the tag decides what its values become
+  const untagged = own.filter((t, i) => t.t === 'tpl' && !(i > 0 && own[i - 1].t === 'id'));
+  return untagged.some((t) => t.dynamic) || (own.some((t) => t.v === '+') && own.some((t) => t.t === 'str' || t.t === 'tpl'));
+};
 
 /**
  * Findings in one file's source: [{ rule, line, col, message }]. Lines marked `lootless-ignore <rule>` (on the line
