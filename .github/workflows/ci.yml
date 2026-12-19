@@ -26,11 +26,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # macOS: add once a reviewed cell API surface snapshot (node-v24-darwin.json) exists.
+        # macOS: add once a reviewed cell API surface snapshot (node-v24-darwin.json, node-v22-darwin.json) exists.
         os: [ubuntu-latest, windows-latest]
         # Node is pinned to an exact version, because the cell API surface audit (test/cells.test.js) compares exposed APIs per version.
         # To upgrade: change the version here → review the audit failure list → update seal.js if needed → refresh the snapshot.
-        node: ['24.24.0']
+        # 22.19.0 is the oldest Node 22 that Lootless supports (module.registerHooks, process.threadCpuUsage), tested on one OS.
+        node: ['22.24.0', '24.24.0']
+        include:
+          - os: ubuntu-latest
+            node: '22.19.0'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
