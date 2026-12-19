@@ -12,7 +12,8 @@
 // By default lockdown() refuses, for the rest of the process's life, what no ordinary library does at run time and V8's
 // flag does not cover: adding to built-in prototypes (pollution), code from data: or http: URLs, file URLs with a query
 // or hash, modules in directories the app may write (as lootless-start reports them), and Module.prototype._compile on
-// strings. Not vm, which some libraries use at run time: lootless-check finds it in your code. strict: true also refuses the other steps in JavaScript; that is a deny
+// strings; where eval and Function are refused (V8's flag, or strict), new vm contexts refuse them too. Not vm itself,
+// which some libraries use at run time: lootless-check finds it in your code. strict: true also refuses the other steps in JavaScript; that is a deny
 // list (it conflicts with libraries that compile at run time, and Node keeps adding APIs), so the recommended way to
 // refuse code generation, processes, native addons, and file writes is lootless-start, where Node and V8 enforce them.
 // It is meant to run once the app has loaded (app.listen() calls it): modules imported before it keep working.
@@ -34,6 +35,7 @@ import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
 import tls from 'node:tls';
+import vm from 'node:vm';
 
 const NODE_CLASSES = [http.Agent, http.ClientRequest, http.IncomingMessage, http.OutgoingMessage, http.ServerResponse, http.Server, https.Agent, https.Server, net.Socket, net.Server, tls.TLSSocket, tls.Server];
 
@@ -103,6 +105,54 @@ function tameCompile(mode, log) {
     }
     return compile.call(this, content, filename, ...rest);
   });
+}
+
+/**
+ * A context made by vm turns strings into code again whatever the main context allows: Node gives every new context
+ * codeGeneration { strings: true } unless told otherwise, and that context's Function can be called from anywhere. So
+ * when the main context refuses code generation (V8's flag under lootless-start, or strict), new contexts refuse it too
+ * (code run with vm itself still runs: that is vm, which lootless-check reports), and asking for strings: true is
+ * refused. Applies to vm as imported after lockdown, and to named imports (synced); a reference taken before keeps the
+ * original. WebAssembly compilation (codeGeneration.wasm) is left as asked.
+ */
+function tameVmContexts(mode, log) {
+  const options = (o, key, filenameForm) => {
+    const given = filenameForm && typeof o === 'string' ? { filename: o } : (o ?? {});
+    if (typeof given !== 'object') return o; // vm rejects it with its own error
+    const cg = given[key];
+    if (cg !== undefined && (cg === null || typeof cg !== 'object')) return o;
+    if (cg?.strings === true) {
+      if (mode === 'enforce') throw new EvalError(`[lootless] lockdown: a vm context with code generation from strings is disabled (${key}.strings)`);
+      report(log, `a vm context asked for ${key}: { strings: true }`);
+      return o;
+    }
+    if (mode !== 'enforce') return o;
+    return { ...given, [key]: { ...cg, strings: false } };
+  };
+  const { createContext, runInNewContext } = vm;
+  // lootless-ignore vm: wraps vm to refuse code generation in new contexts; runs no code
+  const scriptRunInNewContext = vm.Script.prototype.runInNewContext;
+  define(vm, 'createContext', function createContext_(contextObject, opts) {
+    return createContext.call(this, contextObject, options(opts, 'codeGeneration', false));
+  });
+  define(vm, 'runInNewContext', function runInNewContext_(code, contextObject, opts) {
+    return runInNewContext.call(this, code, contextObject, options(opts, 'contextCodeGeneration', true));
+  });
+  // lootless-ignore vm: the same wrapper, for Script
+  define(vm.Script.prototype, 'runInNewContext', function runInNewContext_(contextObject, opts) {
+    return scriptRunInNewContext.call(this, contextObject, options(opts, 'contextCodeGeneration', false));
+  });
+  module.syncBuiltinESMExports();
+}
+
+/** Whether this context refuses eval/Function (V8's flag, as lootless-start sets it). */
+function codeGenerationRefused() {
+  try {
+    new Function(''); // lootless-ignore function-constructor: an empty probe, never input
+    return false;
+  } catch {
+    return true;
+  }
 }
 
 /** Built-in prototypes and namespaces, JavaScript's and Node's: nothing can be added to them. */
@@ -291,6 +341,7 @@ export function lockdown({ mode = 'enforce', strict = false, allowCodeGeneration
   // time, and the V8 flag of lootless-start does not stop them
   denyLoads(new Set(wanted.allowModules), mode, log, strict);
   tameCompile(mode, log);
+  if (codeGenerationRefused() || (strict && !wanted.allowCodeGeneration)) tameVmContexts(mode, log);
   if (strict) {
     if (!wanted.allowCodeGeneration) tameCodeGeneration(mode, log);
     denyNative(mode, log);
