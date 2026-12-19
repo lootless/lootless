@@ -36,6 +36,7 @@ import https from 'node:https';
 import net from 'node:net';
 import tls from 'node:tls';
 import vm from 'node:vm';
+import { loadPolicy } from './policy.js';
 
 const NODE_CLASSES = [http.Agent, http.ClientRequest, http.IncomingMessage, http.OutgoingMessage, http.ServerResponse, http.Server, https.Agent, https.Server, net.Socket, net.Server, tls.TLSSocket, tls.Server];
 
@@ -247,19 +248,39 @@ function denyLoads(allowModules, mode, log, strict) {
 }
 
 /** A .node file inside a node_modules directory (by its real path: a symlink elsewhere does not count). */
+// the packages a policy names in allow.addons (null: no policy, any installed addon)
+let addonPackages = null;
+
 function installedAddon(filename) {
   if (typeof filename !== 'string' || !filename.endsWith('.node')) return false;
   try {
     // Windows passes long-path forms (\\?\C:\...), which realpath does not take
     const real = realpathSync(filename.replace(/^\\\\\?\\/, ''));
-    return real.endsWith('.node') && real.split(/[\\/]/).includes('node_modules');
+    const parts = real.split(/[\\/]/);
+    const at = parts.lastIndexOf('node_modules');
+    if (!real.endsWith('.node') || at === -1) return false;
+    if (!addonPackages) return true;
+    const name = parts[at + 1]?.startsWith('@') ? `${parts[at + 1]}/${parts[at + 2]}` : parts[at + 1];
+    return addonPackages.has(name);
   } catch {
     return false;
   }
 }
 
+/** With a policy, native addons load only from the packages it names (allow.addons). */
+function limitAddons(mode, log) {
+  const original = process.dlopen;
+  define(process, 'dlopen', function dlopen(...args) {
+    if (installedAddon(args[1])) return original.apply(process, args);
+    if (mode === 'enforce') throw new Error(`[lootless] lockdown: native addon ${String(args[1]).slice(0, 200)} is not from a package in allow.addons of the policy`);
+    report(log, `native addon ${String(args[1]).slice(0, 200)} loaded, not from a package in allow.addons`);
+    return original.apply(process, args);
+  });
+}
+
 function denyNative(mode, log) {
   for (const name of ['binding', '_linkedBinding', 'dlopen', '_debugProcess', '_debugEnd', 'execve']) {
+    if (name === 'dlopen' && addonPackages) continue; // limitAddons applies the same rule, narrowed by the policy
     const original = process[name];
     if (typeof original !== 'function') continue;
     define(process, name, {
@@ -333,6 +354,8 @@ export function lockdown({ mode = 'enforce', strict = false, allowCodeGeneration
     if (JSON.stringify(state) !== JSON.stringify(wanted)) throw new Error('[lootless] lockdown already applied with other options');
     return status();
   }
+  // lootless-start names the app's policy; its exceptions are the only ones (checked before anything changes)
+  const policy = process.env.LOOTLESS_POLICY ? loadPolicy(process.env.LOOTLESS_POLICY) : null;
   // Prototype pollution is never legitimate: refused in both modes. First, so that nothing below can be polluted.
   for (const o of intrinsics()) Object.preventExtensions(o);
   // strict: the JavaScript-level refusals. They conflict with libraries that compile at run time and keep needing
@@ -341,6 +364,10 @@ export function lockdown({ mode = 'enforce', strict = false, allowCodeGeneration
   // time, and the V8 flag of lootless-start does not stop them
   denyLoads(new Set(wanted.allowModules), mode, log, strict);
   tameCompile(mode, log);
+  if (policy) {
+    addonPackages = new Set(policy.addons.map((a) => a.package));
+    limitAddons(mode, log);
+  }
   if (codeGenerationRefused() || (strict && !wanted.allowCodeGeneration)) tameVmContexts(mode, log);
   if (strict) {
     if (!wanted.allowCodeGeneration) tameCodeGeneration(mode, log);

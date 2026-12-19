@@ -6,7 +6,8 @@
 //
 // By default the app may read its project (folder chosen below, node_modules included) and write nowhere; it may not
 // start processes or workers, load native addons, or turn strings into code with eval/Function, `__proto__` throws,
-// and SIGUSR1 does not start the inspector. Options open what an app needs:
+// and SIGUSR1 does not start the inspector. What an app needs beyond that is declared in its lootless.policy.json
+// (src/policy.js), which then is the only source of exceptions; without one, these options open it:
 //   --root <dir>               the project folder the app may read (default: found from the entry, see projectRoot)
 //   --allow-write <dir>        a directory the app may write (repeatable): uploads, SQLite files, logs
 //   --allow-read <path>        another path the app may read (repeatable)
@@ -28,6 +29,7 @@ import { constants as osConstants } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { projectRoot, isTop } from '../src/project.js';
+import { findPolicy, loadPolicy } from '../src/policy.js';
 
 // node-gyp-build and detect-libc read these to choose a prebuilt binary, and fail when they cannot (permission errors
 // are not 'missing')
@@ -61,12 +63,31 @@ const entry = argv[i];
 if (!entry || !existsSync(entry) || !statSync(entry).isFile()) usage();
 const main = realpathSync(entry);
 
+// With a policy file, it is the only source of exceptions: the options above would widen it out of review
+const policyFile = findPolicy(main);
+let policy = null;
+if (policyFile) {
+  const opened = [...on, ...(writes.length ? ['--allow-write'] : []), ...(reads.length ? ['--allow-read'] : [])];
+  if (opened.length) fail(`${opened.join(', ')}: ${policyFile} is this app's policy; declare what it needs there (allow.*), with a reason`);
+  try {
+    policy = loadPolicy(policyFile);
+  } catch (e) {
+    fail(e.message);
+  }
+  writes.push(...policy.write.map((w) => w.path));
+  reads.push(...policy.read.map((r) => r.path));
+  if (policy.addons.length) on.add('--allow-addons');
+  if (policy.childProcess) on.add('--allow-child-process');
+  if (policy.worker) on.add('--allow-worker');
+  if (policy.proto) on.add('--allow-proto');
+}
+
 const root = rootOption ?? projectRoot(main);
 if (isTop(root)) fail(`refusing ${root} as the project root (it would open everything below it); pass --root`);
 if (path.relative(root, main).startsWith('..')) fail(`${main} is outside the project root ${root}`);
 // lootless itself may be installed outside the project (a linked or global install): it must stay readable
 const lootless = fileURLToPath(new URL('..', import.meta.url));
-process.stderr.write(`[lootless-start] project root (readable): ${root}${writes.length ? `; writable: ${writes.join(', ')}` : ''}\n`);
+process.stderr.write(`[lootless-start] project root (readable): ${root}${writes.length ? `; writable: ${writes.join(', ')}` : ''}${policy ? `; policy: ${policy.file}` : ''}\n`);
 
 const flags = [
   '--permission',
@@ -84,6 +105,9 @@ if (!on.has('--allow-proto')) flags.push('--disable-proto=throw');
 
 // NODE_OPTIONS reaches the child too: permission options there would widen what the flags above grant
 const env = { ...process.env, LOOTLESS_WRITABLE: writes.join(path.delimiter) };
+// lockdown() reads the policy too (native addons only from the packages it names)
+if (policy) env.LOOTLESS_POLICY = policy.file;
+else delete env.LOOTLESS_POLICY;
 if (env.NODE_OPTIONS) {
   const kept = env.NODE_OPTIONS.split(/\s+/).filter((o) => o && !/^--(permission|experimental-permission|allow-)/.test(o));
   if (kept.length !== env.NODE_OPTIONS.split(/\s+/).filter(Boolean).length) process.stderr.write('[lootless-start] ignoring permission options in NODE_OPTIONS\n');
