@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync, appendFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, appendFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -96,5 +96,96 @@ test('--check fails when a template changed after the build', { timeout: 60_000 
     assert.match(r.err, /out of date/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// Findings of an audit of lootless-build (2026-12-20); each test fails on the code before the fix.
+const views = (files) => {
+  const dir = mkdtempSync(path.join(here('.'), 'views-audit-'));
+  for (const [name, text] of Object.entries(files)) {
+    mkdirSync(path.dirname(path.join(dir, name)), { recursive: true });
+    writeFileSync(path.join(dir, name), text);
+  }
+  return dir;
+};
+const build = (dir, ...args) => run([BUILD, dir, '--out', path.join(dir, 'out.compiled.cjs'), ...args]);
+const renderAll = (dir, cases) => new Promise((resolve, reject) => {
+  const child = spawn(process.execPath, ['--disallow-code-generation-from-strings', '-e', `const v = require(${JSON.stringify(path.join(dir, 'out.compiled.cjs'))}); const r = {}; for (const [k, a] of Object.entries(${JSON.stringify(cases)})) { try { r[k] = String(v.render(...a)); } catch (e) { r[k] = 'ERROR ' + e.message.split('\\n').pop(); } } console.log(JSON.stringify(r));`], { cwd: dir, stdio: ['ignore', 'pipe', 'pipe'] });
+  let out = '';
+  let err = '';
+  child.stdout.on('data', (c) => { out += c; });
+  child.stderr.on('data', (c) => { err += c; });
+  child.on('exit', () => { try { resolve(JSON.parse(out)); } catch { reject(new Error(err || out)); } });
+});
+
+test('audit: a nunjucks symbol that is not a name (a\\) is refused: it ended a string literal and ran as code when the module loaded', { timeout: 60_000 }, async () => {
+  const dir = views({ 'load.njk': `{{ [a\\, ")])} catch (e) {} } globalThis.pwned = 1; function zz() { try { //"] }}` });
+  try {
+    const r = await build(dir);
+    assert.equal(r.code, 2, r.err);
+    assert.match(r.err, /load\.njk:1: "a\\\\" is not a valid name/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("audit: templates see neither this module's names (require, module, the other templates) nor can they replace one", { timeout: 60_000 }, async () => {
+  const dir = views({
+    'scope.ejs': '<%= typeof require %>/<%= typeof module %>/<%= typeof templates %>/<%= typeof render %>/<%= typeof options %>',
+    'hijack.ejs': '<% try { templates["x.ejs"] = () => "HIJACKED" } catch (e) {} %>tried',
+    'x.ejs': 'x',
+  });
+  try {
+    assert.equal((await build(dir)).code, 0);
+    const r = await renderAll(dir, { scope: ['scope'], hijack: ['hijack'], after: ['x'] });
+    assert.deepEqual(r, { scope: 'undefined/undefined/undefined/undefined/undefined', hijack: 'tried', after: 'x' });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('audit: nunjucks relative includes ("./x.njk") resolve as the engine resolves them', { timeout: 60_000 }, async () => {
+  const dir = views({ 'sub/page.njk': '{% include "./part.njk" %}|{% include "./none.njk" ignore missing %}|ok', 'sub/part.njk': 'part' });
+  try {
+    assert.equal((await build(dir, '--engine', 'nunjucks')).code, 0);
+    assert.deepEqual(await renderAll(dir, { page: ['sub/page.njk'] }), { page: 'part||ok' });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('audit: a pug include outside the views folder fails the build (it brought in a path of the build machine); file names use /', { timeout: 60_000 }, async () => {
+  const outer = views({ 'secret.pug': 'p outside\n', 'views/page.pug': 'include ../secret.pug\n', 'views/sub/a.pug': 'p a\n', 'views/ok.pug': 'include sub/a.pug\n' });
+  const ok = views({ 'sub/a.pug': 'p= missing.x\n', 'page.pug': 'include sub/a.pug\n' });
+  try {
+    const r = await build(path.join(outer, 'views'));
+    assert.equal(r.code, 2);
+    assert.match(r.err, /holds a path of this machine/);
+    assert.equal((await build(ok)).code, 0);
+    const text = readFileSync(path.join(ok, 'out.compiled.cjs'), 'utf8');
+    assert.ok(text.includes('"sub/a.pug"') && !text.includes('sub\\\\a.pug'), 'file names with / on every OS');
+  } finally {
+    rmSync(outer, { recursive: true, force: true });
+    rmSync(ok, { recursive: true, force: true });
+  }
+});
+
+test('audit: --options is data: "__proto__" stays a key (it set a prototype and turned autoescape off), and unsupported options are refused', { timeout: 60_000 }, async () => {
+  const dir = views({ 'plain.njk': '{{ x }}', 'opts.json': '{"__proto__":{"autoescape":false}}', 'self.json': '{"self":true}', 'src.json': '{"srcName":"a.hbs"}' });
+  const hbs = views({ 'a.hbs': '{{x}}', 'src.json': '{"srcName":"a.hbs"}', '__proto__.hbs': 'x' });
+  try {
+    assert.equal((await build(dir, '--options', path.join(dir, 'opts.json'))).code, 0);
+    assert.deepEqual(await renderAll(dir, { plain: ['plain.njk', { x: '<a>' }] }), { plain: '&lt;a&gt;' });
+    assert.match((await build(dir, '--engine', 'pug', '--options', path.join(dir, 'self.json'))).err, /"self" is not supported|no pug templates/);
+    const reserved = await build(hbs);
+    assert.equal(reserved.code, 2);
+    assert.match(reserved.err, /may not be named/);
+    rmSync(path.join(hbs, '__proto__.hbs'));
+    const src = await build(hbs, '--options', path.join(hbs, 'src.json'));
+    assert.equal(src.code, 2);
+    assert.match(src.err, /returned object, not code/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(hbs, { recursive: true, force: true });
   }
 });
