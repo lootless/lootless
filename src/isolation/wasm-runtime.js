@@ -68,14 +68,18 @@ process.on('message', (m) => {
 
 // Load the file once before taking requests: the app reports a syntax error, a missing handlers object, or a route
 // naming a handler the file does not define, at startup and with a location, instead of failing every request.
-const probe = await engines.acquire();
+// A resource limit hit while loading may be load on the machine, not the file: tried up to three times.
 let loaded;
-try {
-  loaded = inspect(probe, text, cfg);
-} catch (e) {
-  loaded = { e: String(e?.message ?? e) };
-} finally {
-  probe.end();
-  engines.release(probe, false);
+for (let attempt = 0; attempt < 3; attempt++) {
+  const probe = await engines.acquire();
+  try {
+    loaded = inspect(probe, text, cfg);
+  } catch (e) {
+    loaded = { e: String(e?.message ?? e) };
+  } finally {
+    probe.end();
+    engines.release(probe, false);
+  }
+  if (!loaded.limit) break;
 }
-send({ t: 'ready', handlers: loaded.h, error: loaded.e, logs: loaded.l });
+send({ t: 'ready', handlers: loaded.h, error: loaded.e, at: loaded.at, logs: loaded.l });

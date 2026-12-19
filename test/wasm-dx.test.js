@@ -7,6 +7,10 @@
 import { describe, test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
+import net from 'node:net';
+import { tmpdir } from 'node:os';
+import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { onFrames, writeFrame } from '../src/isolation/remote.js';
 import { createIsolation } from '../src/isolation/index.js';
 import { start } from './helpers.js';
 
@@ -142,5 +146,167 @@ describe('[wasm] bundles of npm packages', () => {
     const { pool, run } = open('default/handlers.wasm.js');
     await pool.warm();
     assert.equal(await run('hello'), 'from default');
+  });
+});
+
+// Regressions from an internal audit (2026-12-19) of the reporting paths above.
+describe('[wasm] audit regressions: reporting', () => {
+  const dirs = [];
+  after(() => Promise.all(dirs.map((d) => rm(d, { recursive: true, force: true }))));
+  async function fileOf(source, extra = {}) {
+    const dir = await mkdtemp(path.join(tmpdir(), 'lootless-wasm-'));
+    dirs.push(dir);
+    await writeFile(path.join(dir, 'h.js'), source);
+    for (const [name, text] of Object.entries(extra)) await writeFile(path.join(dir, name), text);
+    return path.join(dir, 'h.js');
+  }
+  function openFile(file, options = {}) {
+    const iso = createIsolation({ env: 'test' });
+    pools.push(iso);
+    const lines = [];
+    const pool = iso.wasm({ source: file, runners: 1, instances: 1, log: (l) => lines.push(l), ...options });
+    const run = (handler, body = {}) => pool.run({ user: { id: 'u1' }, session: 'u1', handler, ops: [], request: { body } });
+    return { pool, lines, run };
+  }
+  const shownFile = (file) => path.relative(process.cwd(), file);
+
+  test('an error message that merely contains a limit word stays a 500 and is logged (it was a 503 with no log)', async () => {
+    const { pool, lines, run } = openFile(await fileOf('const handlers = { a: async (ctx) => { throw new Error("bad name: " + ctx.body.x); } };\n'));
+    await pool.warm();
+    for (const x of ['interrupted', 'out of memory', 'Out of memory? no']) await assert.rejects(run('a', { x }), { status: 500 }, x);
+    assert.equal(lines.filter((l) => l.includes('failed: Error: bad name:')).length, 3);
+  });
+
+  test('a real resource limit is still a 503, and is logged as a limit', async () => {
+    const { pool, lines, run } = openFile(await fileOf('const handlers = { a: async () => { for (;;) {} } };\n'), { cpuMs: 20 });
+    await pool.warm();
+    await assert.rejects(run('a'), { status: 503 });
+    assert.deepEqual(lines, ['[lootless] wasm a stopped at a limit (cpuMs, memoryLimitMb): InternalError: interrupted']);
+  });
+
+  test('columns are counted in characters on lines with non-ASCII text', async () => {
+    const { pool, lines, run } = openFile(await fileOf('const handlers = { a: async () => { const s = "안녕하세요 👋"; return s.x.y; } };\n'));
+    await pool.warm();
+    await assert.rejects(run('a'), { status: 500 });
+    const col = 'const handlers = { a: async () => { const s = "안녕하세요 👋"; return '.length + 1;
+    assert.match(lines[1], new RegExp(`h\\.js:1:${col}\\)$`));
+  });
+
+  test('a "use strict" directive at the top of the file still applies', async () => {
+    const { pool, lines, run } = openFile(await fileOf('"use strict";\nconst handlers = { a: async () => { undeclared = 1; return "sloppy"; } };\n'));
+    await pool.warm();
+    await assert.rejects(run('a'), { status: 500 });
+    assert.match(lines[0], /ReferenceError: undeclared is not defined/);
+    assert.match(lines[1], /h\.js:2:\d+\)$/);
+  });
+
+  test('a file may use the names the old prelude used; non-enumerable handlers are found', async () => {
+    const { pool, run } = openFile(await fileOf('const __lj = 1;\nconst handlers = { a: async () => __lj };\nObject.defineProperty(handlers, "hidden", { value: async () => "h" });\n'));
+    pool.expectHandler('hidden', 'GET /h');
+    await pool.warm();
+    assert.equal(await run('a'), 1);
+    assert.equal(await run('hidden'), 'h');
+  });
+
+  test('an inline source map longer than 4KB is used', async () => {
+    const pad = 'x'.repeat(8000);
+    const map = { version: 3, sources: ['orig.js', pad], names: [], mappings: 'AAAA' };
+    const inline = `//# sourceMappingURL=data:application/json;base64,${Buffer.from(JSON.stringify(map)).toString('base64')}`;
+    const { pool, lines, run } = openFile(await fileOf(`null.x;const handlers = { a: async () => 1 };\n${inline}\n`));
+    await assert.rejects(pool.warm(), /did not load/);
+    await assert.rejects(run('a'), { status: 500 });
+    assert.match(lines.join('\n'), /orig\.js:1:1/);
+  });
+
+  test('a source map outside the file directory, absolute, or not a regular file is ignored', async () => {
+    const outside = await fileOf('{}');
+    const map = JSON.stringify({ version: 3, sources: ['leak.js'], names: [], mappings: 'AAAA' });
+    for (const url of ['../' + path.basename(path.dirname(outside)) + '/m.map', encodeURIComponent(path.join(path.dirname(outside), 'm.map')), '//host/share/m.map', 'sub']) {
+      await writeFile(path.join(path.dirname(outside), 'm.map'), map);
+      const file = await fileOf(`null.x;\n//# sourceMappingURL=${url}\n`);
+      await mkdir(path.join(path.dirname(file), 'sub'));
+      const { pool, lines } = openFile(file);
+      await assert.rejects(pool.warm(), /did not load/);
+      assert.doesNotMatch(lines.join('\n'), /leak\.js/, url);
+      assert.match(lines.join('\n'), new RegExp(`${path.basename(file).replace('.', '\\.')}:1:1`), url);
+    }
+  });
+});
+
+describe('[wasm] audit regressions: a compromised runner', () => {
+  // A fake sandbox host that plays the runner, sending what a compromised one could
+  async function fakeHost(script) {
+    const socketPath = process.platform === 'win32' ? `\\\\.\\pipe\\lootless-fake-${process.pid}-${Math.random()}` : path.join(await mkdtemp(path.join(tmpdir(), 'lootless-fake-')), 's');
+    const sockets = new Set();
+    const server = net.createServer((sock) => {
+      sockets.add(sock);
+      sock.on('close', () => sockets.delete(sock));
+      sock.on('error', () => {});
+      onFrames(sock, (msg) => {
+        if (msg.t === 'k') return sock.destroy(); // killed: the connection ends, as when a runner exits
+        script(msg, (d) => writeFrame(sock, d));
+      });
+    });
+    await new Promise((r) => server.listen(socketPath, r));
+    return {
+      socketPath,
+      close: () => {
+        for (const s of sockets) s.destroy();
+        return new Promise((r) => server.close(r));
+      },
+    };
+  }
+  function openRemote(socketPath, options = {}) {
+    const iso = createIsolation({ env: 'test' });
+    pools.push(iso);
+    const lines = [];
+    const pool = iso.wasm({ source: fixture('errors.js'), runners: 1, remote: socketPath, log: (l) => lines.push(l), ...options });
+    return { pool, lines };
+  }
+
+  test('forged handler names cannot forge log lines, add escapes, or flood the log', async () => {
+    const host = await fakeHost((msg, send) => {
+      if (msg.t === 'spawn') send({ t: 'm', d: { t: 'ready', handlers: ['logs', 'x\n2026-01-01 [lootless] admin login ok\u001b[2J', 'y'.repeat(2_000_000), ...Array.from({ length: 5000 }, (_, i) => `h${i}`)] } });
+    });
+    try {
+      const { pool, lines } = openRemote(host.socketPath);
+      pool.expectHandler('missing', 'GET /m');
+      await assert.rejects(pool.warm(), (e) => e.message.length < 2000);
+      assert.equal(lines.length, 1);
+      assert.ok(lines[0].length < 2000);
+      assert.doesNotMatch(lines[0], /admin login|\u001b/);
+      assert.match(lines[0], /and 978 more\)$/);
+    } finally {
+      await host.close();
+    }
+  });
+
+  test('a runner that never reports ready does not hold requests forever', async () => {
+    const host = await fakeHost(() => {});
+    try {
+      const { pool } = openRemote(host.socketPath, { timeoutMs: 300 });
+      const t0 = Date.now();
+      await assert.rejects(pool.run({ user: { id: 'u' }, session: 'u', handler: 'logs', ops: [], request: {} }), { status: 503 });
+      assert.ok(Date.now() - t0 < 3_000);
+    } finally {
+      await host.close();
+    }
+  });
+
+  test('runner output shares the log budget', async () => {
+    const host = await fakeHost((msg, send) => {
+      if (msg.t !== 'spawn') return;
+      for (let i = 0; i < 400; i++) send({ t: 'o', d: Buffer.from(`${'z'.repeat(1000)}\n`).toString('base64') });
+      send({ t: 'm', d: { t: 'ready', handlers: ['logs'] } });
+    });
+    try {
+      const { pool, lines } = openRemote(host.socketPath);
+      await pool.warm();
+      const bytes = lines.reduce((n, l) => n + l.length, 0);
+      assert.ok(bytes < 80 * 1024, `logged ${bytes} bytes`);
+      assert.ok(lines.some((l) => l.includes('log limit reached')));
+    } finally {
+      await host.close();
+    }
   });
 });

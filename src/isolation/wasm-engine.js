@@ -23,28 +23,43 @@ export function engineModule() {
   return compiled;
 }
 
+// Internal name for the prelude's helpers: a file defining the same top-level name would clash with it.
+const L = '__lootless_prelude_9f2c';
+
 /**
  * Runs before the handler file, on its first line (so line numbers in stack traces stay those of the file; the host
- * subtracts PRELUDE.length from columns on line 1). Defines console, which collects output for the host to log, and
- * helpers for the wrappers below. Everything here is inside the sandbox: the host treats what it reports as untrusted.
+ * subtracts head(source).length from columns on line 1). Defines console, which collects output for the host to log,
+ * and helpers for the wrappers below. Everything here is inside the sandbox: the host treats what it reports as untrusted.
  */
-export const PRELUDE = 'const __lj=(()=>{const logs=[];let left=8192;const fmt=(a)=>{if(typeof a==="string")return a;if(a instanceof Error)return String(a);try{const j=JSON.stringify(a);return j===undefined?String(a):j}catch{return String(a)}};const out=(level)=>(...a)=>{if(left<=0||logs.length>=100)return;const s=String(level+a.map(fmt).join(" ")).slice(0,Math.min(1000,left));left-=s.length;logs.push(s)};const describe=(e)=>e instanceof Error?String(e)+"\\n"+String(e.stack||""):"Uncaught "+fmt(e);const pick=(h)=>h&&typeof h==="object"&&h.default&&typeof h.default==="object"&&!Object.keys(h).some((k)=>typeof h[k]==="function")?h.default:h;globalThis.console=Object.freeze({log:out(""),info:out(""),debug:out(""),warn:out("warn: "),error:out("error: ")});return Object.freeze({logs,describe,pick})})();';
+export const PRELUDE = `const ${L}=(()=>{const logs=[];let left=8192;const fmt=(a)=>{if(typeof a==="string")return a;if(a instanceof Error)return String(a);try{const j=JSON.stringify(a);return j===undefined?String(a):j}catch{return String(a)}};const out=(level)=>(...a)=>{if(left<=0||logs.length>=100)return;const s=String(level+a.map(fmt).join(" ")).slice(0,Math.min(1000,left));left-=s.length;logs.push(s)};const describe=(e)=>e instanceof Error?String(e)+"\\n"+String(e.stack||""):"Uncaught "+fmt(e);const pick=(h)=>h&&typeof h==="object"&&h.default&&typeof h.default==="object"&&!Object.keys(h).some((k)=>typeof h[k]==="function")?h.default:h;globalThis.console=Object.freeze({log:out(""),info:out(""),debug:out(""),warn:out("warn: "),error:out("error: ")});return Object.freeze({logs,describe,pick})})();`;
+
+// A file that starts with a "use strict" directive keeps it: the prelude would otherwise push it out of the prologue.
+const STRICT = /^\s*(['"])use strict\1/;
+/** What precedes the file on its first line. */
+export function head(source) {
+  return (STRICT.test(source) ? '"use strict";' : '') + PRELUDE;
+}
 
 // Failures the wrappers report themselves start with this marker and carry JSON: { e: error text, l: console lines }.
 // Anything else in a failure is QuickJS's own message (a resource limit, or an error thrown while loading the file).
 export const REPORT = '\u0001';
+
+// QuickJS's own messages for resource limits, matched whole: a handler's error message that merely contains these words
+// (for example echoing request data) stays a 500 with its log, instead of becoming a 503 without one.
+const LIMIT = /^(?:InternalError|RangeError): (?:interrupted|out of memory|stack overflow|Maximum call stack size exceeded|string too long|invalid string length|invalid array length)$/;
+export const isLimit = (firstLine) => LIMIT.test(firstLine);
 
 /**
  * The handler file is plain JavaScript that defines `const handlers = { name: async (ctx) => ... }`, or a bundle that
  * assigns its exports to `handlers` (esbuild --format=iife --global-name=handlers). Output: JSON { v: value, l: logs }.
  */
 export function wrap(source) {
-  return `${PRELUDE}${source}
+  return `${head(source)}${source}
 ;(async () => {
   const req = JSON.parse(__input);
-  const all = __lj.pick(typeof handlers === 'undefined' ? undefined : handlers);
+  const all = ${L}.pick(typeof handlers === 'undefined' ? undefined : handlers);
   const fn = all && Object.hasOwn(all, req.handler) ? all[req.handler] : undefined;
-  if (typeof fn !== 'function') throw '${REPORT}' + JSON.stringify({ e: 'Error: no handler "' + req.handler + '" in the file', l: __lj.logs });
+  if (typeof fn !== 'function') throw '${REPORT}' + JSON.stringify({ e: 'Error: no handler "' + req.handler + '" in the file', l: ${L}.logs });
   const call = __call;
   const broker = Object.freeze({
     call: (op, args) => call(String(op), JSON.stringify(args ?? {})).then(JSON.parse, (reason) => { throw new Error(String(reason)); }),
@@ -53,43 +68,61 @@ export function wrap(source) {
   try {
     value = await fn(Object.freeze({ ...req.request, user: req.user, broker }));
   } catch (e) {
-    throw '${REPORT}' + JSON.stringify({ e: __lj.describe(e), l: __lj.logs });
+    throw '${REPORT}' + JSON.stringify({ e: ${L}.describe(e), l: ${L}.logs });
   }
-  return JSON.stringify({ v: value === undefined ? null : value, l: __lj.logs });
+  return JSON.stringify({ v: value === undefined ? null : value, l: ${L}.logs });
 })()`;
 }
 
-/**
- * Loads the file once without a request (in a runner, at startup): reports a syntax error or an error thrown while
- * loading, with its location, or the names of the handlers it defines. The file is evaluated by indirect eval so a
- * syntax error has a location (QuickJS reports none for the outer script); locations then read <input>:line:col.
- */
-const INSPECT = `${PRELUDE}
+// Loading check, in the same form as a request (so what loads here loads for requests): the handler names, or an error.
+const LIST = `
 ;(async () => {
-  let h;
   try {
-    h = (0, eval)(__input + '\\n;typeof handlers === "undefined" ? undefined : handlers');
+    const all = ${L}.pick(typeof handlers === 'undefined' ? undefined : handlers);
+    if (!all || typeof all !== 'object') return JSON.stringify({ e: 'no_handlers', l: ${L}.logs });
+    return JSON.stringify({ h: Object.getOwnPropertyNames(all).filter((k) => typeof all[k] === 'function').slice(0, 1000), l: ${L}.logs });
   } catch (e) {
-    return JSON.stringify({ e: __lj.describe(e), l: __lj.logs });
+    return JSON.stringify({ e: ${L}.describe(e), l: ${L}.logs });
   }
-  h = __lj.pick(h);
-  if (!h || typeof h !== 'object') return JSON.stringify({ e: 'no_handlers', l: __lj.logs });
-  return JSON.stringify({ h: Object.keys(h).filter((k) => typeof h[k] === 'function').slice(0, 1000), l: __lj.logs });
 })()`;
 
-export function inspect(engine, source, { memoryLimit, cpuMs }) {
-  engine.uses++;
-  const state = engine.start(INSPECT, source, memoryLimit, cpuMs * 1000);
-  const out = engine.output();
-  if (state === LJ.OK) {
-    try {
-      return JSON.parse(out);
-    } catch {
-      return { e: 'unreadable result' };
-    }
+// The same file by indirect eval, only for a location: QuickJS reports none for a syntax error in the outer script.
+// Locations then read <input>:line:col.
+const LOCATE = `${PRELUDE}
+;(async () => {
+  try {
+    (0, eval)(__input + '\\n;void 0');
+  } catch (e) {
+    return JSON.stringify({ e: ${L}.describe(e), l: ${L}.logs });
   }
-  if (state === LJ.PENDING) return { e: 'the file calls the broker while loading; call it from handlers' };
-  return { e: LIMIT_REASON.test(out.split('\n')[0]) ? `${out.split('\n')[0]} (while loading the file: within cpuMs and memoryLimitMb?)` : out };
+  return JSON.stringify({});
+})()`;
+
+/**
+ * Load the file once without a request (in a runner, at startup): { h: handler names } or { e: error text, limit?, at? }.
+ * at: 'input' when the error comes from the eval form (its frames read <input>; the eval wrapper's own read <handler>).
+ */
+export function inspect(engine, source, { memoryLimit, cpuMs }) {
+  const once = (script, input) => {
+    engine.uses++;
+    const state = engine.start(script, input, memoryLimit, cpuMs * 1000);
+    const out = engine.output();
+    if (state === LJ.OK) {
+      try {
+        return JSON.parse(out);
+      } catch {
+        return { e: 'unreadable result' };
+      }
+    }
+    if (state === LJ.PENDING) return { e: 'the file calls the broker while loading; call it from handlers' };
+    const first = out.split('\n')[0];
+    return isLimit(first) ? { e: `${first} (while loading the file: within cpuMs and memoryLimitMb?)`, limit: true } : { e: out };
+  };
+  const loaded = once(head(source) + source + LIST, '{}');
+  if (loaded.e === undefined || loaded.limit || loaded.e === 'no_handlers') return loaded;
+  const located = once(LOCATE, source);
+  // If the eval form loads, the error is specific to the real form: report that one, without a location
+  return located.e !== undefined && !located.limit ? { e: located.e, l: located.l ?? loaded.l, at: 'input' } : loaded;
 }
 
 export class Engine {
@@ -242,7 +275,6 @@ export class EnginePool {
   }
 }
 
-const LIMIT_REASON = /interrupted|out of memory|stack overflow|call stack size|string too long|invalid string length|invalid array length/i;
 
 /**
  * Run one request to completion in an engine.
@@ -299,7 +331,7 @@ export async function execute(engine, source, input, { memoryLimit, cpuMs, timeo
   }
   // Only QuickJS's own first line decides: a stack frame or message further down must not turn an error into a 503
   const first = reason.split('\n')[0];
-  if (LIMIT_REASON.test(first)) throw Object.assign(new HttpError(503, 'Service unavailable'), { limit: first.slice(0, 80), logs });
+  if (isLimit(first)) throw Object.assign(new HttpError(503, 'Service unavailable'), { limit: first.slice(0, 80), logs });
   // The reason is attacker-influenced text: kept for operators (500 messages are never sent to clients)
   throw Object.assign(new HttpError(500, 'Internal Server Error'), { detail: reason.slice(0, 4000), logs });
 }

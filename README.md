@@ -143,7 +143,7 @@ const w = iso.wasm({ source: new URL('./handlers.wasm.js', import.meta.url) });
 app.get('/notes', { isolate: { pool: w, handler: 'listNotes', ops: ['notes.list'] } });
 ```
 
-When a handler throws, the error and its location (`handlers.wasm.js:12:5`) go to the pool's `log`, and `console.log` output from handlers goes there too; clients only see a 500. The file is loaded once when each runner starts: a syntax error, a missing `handlers` object, or a route naming a handler the file does not define is logged then, and `await w.warm()` rejects with it. Sandbox output is untrusted, so it is stripped of control characters and capped (8KB per request, 64KB per minute per pool).
+When a handler throws, the error and its location (`handlers.wasm.js:12:5`) go to the pool's `log`, as do requests stopped at a limit (a 503) and `console.log` output from handlers; clients only see the status. The file is loaded once when each runner starts: a syntax error, a missing `handlers` object, or a route naming a handler the file does not define is logged then, and `await w.warm()` rejects with it. Sandbox output is untrusted, so it is stripped of control characters and capped (8KB per request, 64KB per minute per pool).
 
 **npm packages.** Pure-JS packages (no Node built-ins, no native code) work once bundled into the handler file:
 
@@ -361,7 +361,7 @@ Limits: Shield is a filter, not isolation. A vulnerability whose request looks n
 ## Running
 
 ```bash
-npm test          # 273 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
+npm test          # 283 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
 npm run test:os   # Docker: attack suite against a network-less sandbox host (network and memory isolation)
 npm run bench     # isolation performance
 npm run bench:per-request   # per-request isolation: wasm vs cell vs process

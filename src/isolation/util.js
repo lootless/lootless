@@ -14,9 +14,12 @@ export function minimalEnv() {
   return env;
 }
 
-/** Sanitize sandbox output: strip control characters (ANSI escapes, CR, line separators) -> prevents fake log lines and terminal manipulation */
+/**
+ * Sanitize sandbox output: strip control characters (C0 and C1, including 8-bit CSI; CR; line separators) and bidi
+ * controls -> prevents fake log lines, terminal manipulation, and text that displays differently from what it is
+ */
 export function sanitizeLogText(text) {
-  return text.replace(/[\x00-\x08\x0b-\x1f\x7f\u2028\u2029]/g, '');
+  return text.replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/g, '');
 }
 
 const SECRET_FILES = [

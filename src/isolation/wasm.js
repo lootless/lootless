@@ -21,7 +21,7 @@ import { HttpError } from '../errors.js';
 import { positiveInt } from '../ratelimit.js';
 import { engineModule } from './wasm-engine.js';
 import { remoteLauncher } from './remote.js';
-import { sourceReporter, logBudget, consoleLines } from './wasm-report.js';
+import { sourceReporter, logBudget, consoleLines, handlerNames, summarize } from './wasm-report.js';
 import { minimalEnv, sanitizeLogText, assertNoSecretsReadable } from './util.js';
 
 export { ENGINE_SHA256 } from './wasm-engine.js';
@@ -44,7 +44,8 @@ export class WasmPool {
   #closed = false;
   #report;
   #emit;
-  #loaded = null; // { handlers: Set } or { error: string[] }, from the first runner that loaded the file
+  #handlers = null; // Set of handler names, from the first runner that loaded the file
+  #failure = null; // log lines of the last load failure reported by a runner
   #expected = new Map(); // handler name → routes that use it
 
   // production defaults to true, as for the other pools
@@ -93,14 +94,15 @@ export class WasmPool {
     const runner = { index, child, pending: new Map(), dead: false };
     for (const s of [child.stdout, child.stderr]) {
       s.on('data', (c) => {
-        for (const line of sanitizeLogText(c.toString('utf8', 0, 4096)).split('\n')) if (line) this.#o.log(`[wasm#${index}] ${line}`);
+        // runner output shares the sandbox log budget: a compromised runner could otherwise flood the log
+        this.#emit(sanitizeLogText(c.toString('utf8', 0, 4096)).split('\n').filter(Boolean).map((line) => `[wasm#${index}] ${line}`));
       });
     }
     runner.ready = new Promise((resolve, reject) => {
       const onMsg = (m) => {
         if (m?.t === 'ready') {
           child.off('message', onMsg);
-          this.#onLoaded(m);
+          this.#onLoaded(runner, m);
           resolve();
         }
       };
@@ -124,7 +126,8 @@ export class WasmPool {
   /** Wait until the runners are up. Rejects if the file did not load or a route names a handler it does not define. */
   async warm() {
     await Promise.all(this.#runners.map((r) => r.ready));
-    const problems = this.#problems();
+    const failed = this.#runners.find((r) => r.loadError);
+    const problems = failed ? [this.#failureText(failed.loadError)] : this.#missing();
     if (problems.length) throw new Error(problems.join('\n'));
   }
 
@@ -133,32 +136,43 @@ export class WasmPool {
     const routes = this.#expected.get(name) ?? [];
     routes.push(where);
     this.#expected.set(name, routes);
-    if (this.#loaded?.handlers) this.#logLines(this.#problems([name]));
+    if (this.#handlers) this.#logLines(this.#missing([name]));
   }
 
-  #problems(names = [...this.#expected.keys()]) {
-    if (!this.#loaded) return [];
-    if (this.#loaded.error) return [`[lootless] wasm: ${this.#report.file} did not load: ${this.#loaded.error.join('\n')}`];
-    const defined = [...this.#loaded.handlers].join(', ') || 'none';
+  #failureText(lines) {
+    return `[lootless] wasm: ${this.#report.file} did not load: ${lines.join('\n')}`;
+  }
+
+  #missing(names = [...this.#expected.keys()]) {
+    if (!this.#handlers) return [];
+    const defined = summarize([...this.#handlers]);
     return names
-      .filter((n) => !this.#loaded.handlers.has(n))
+      .filter((n) => !this.#handlers.has(n))
       .map((n) => `[lootless] wasm: ${this.#expected.get(n).join(', ')}: no handler "${n}" in ${this.#report.file} (defined: ${defined})`);
   }
 
-  // The first runner to load the file reports for all: every runner loads the same file.
-  #onLoaded(m) {
-    if (this.#loaded) return;
+  // Each runner loads the file when it starts. A runner whose load failed refuses requests (fail closed); the others,
+  // and runners started later, are unaffected, so a load that failed on a busy machine does not disable the pool.
+  // Reports are untrusted (the runner may be compromised): names are filtered and every line is sanitized and budgeted.
+  #onLoaded(runner, m) {
     const top = consoleLines(m.logs).map((l) => `[lootless] wasm ${this.#report.file} (loading): ${l}`);
-    if (top.length) this.#emit(top);
-    if (Array.isArray(m.handlers) && m.error === undefined) {
-      this.#loaded = { handlers: new Set(m.handlers.filter((h) => typeof h === 'string').slice(0, 1000)) };
-    } else {
-      const error = m.error === 'no_handlers'
-        ? ['the file defines no handlers (const handlers = { name: async (ctx) => ... }, or a bundle built with --global-name=handlers)']
-        : this.#report.format(typeof m.error === 'string' ? m.error : 'unknown error', 'input');
-      this.#loaded = { error };
+    if (top.length && !this.#handlers && !this.#failure) this.#emit(top);
+    const names = m.error === undefined ? handlerNames(m.handlers) : null;
+    if (names) {
+      if (!this.#handlers) {
+        this.#handlers = new Set(names);
+        this.#logLines(this.#missing());
+      }
+      return;
     }
-    this.#logLines(this.#problems());
+    runner.loadError = m.error === 'no_handlers'
+      ? ['the file defines no handlers (const handlers = { name: async (ctx) => ... }, or a bundle built with --global-name=handlers)']
+      : this.#report.format(typeof m.error === 'string' ? m.error : 'unknown error', [m.at === 'input' ? 'input' : 'handler']);
+    const text = this.#failureText(runner.loadError);
+    if (text !== this.#failure) {
+      this.#failure = text;
+      this.#emit(text.split('\n'));
+    }
   }
 
   #logLines(problems) {
@@ -204,8 +218,15 @@ export class WasmPool {
   async run({ user, session, handler, ops, request }) {
     if (this.#closed) throw new HttpError(503, 'Service unavailable');
     const runner = this.#pick();
-    await runner.ready;
-    if (this.#loaded?.error) throw new HttpError(500, 'Internal Server Error'); // reported once, when the file loaded
+    // A runner that never reports ready (hung, or a compromised sandbox host) must not hold requests forever
+    let startTimer;
+    await Promise.race([
+      runner.ready,
+      new Promise((_, reject) => {
+        startTimer = setTimeout(() => reject(new HttpError(503, 'Service unavailable')), this.#cfg.timeoutMs);
+      }),
+    ]).finally(() => clearTimeout(startTimer));
+    if (runner.loadError) throw new HttpError(500, 'Internal Server Error'); // logged when the runner loaded the file
     // The capability stays in this process: runners only see op names.
     const cap = this.#issue({ sub: user.id, sid: session, ops, aud: 'data-broker' });
     const id = ++this.#seq;
@@ -246,6 +267,8 @@ export class WasmPool {
       if (m.ok !== true && typeof m.error === 'string') {
         const [message, ...frames] = this.#report.format(m.error);
         out.push(`${tag} failed: ${message}`, ...frames);
+      } else if (m.ok !== true && m.limit) {
+        out.push(`${tag} stopped at a limit (cpuMs, memoryLimitMb): ${sanitizeLogText(String(m.limit).slice(0, 80))}`);
       }
       if (out.length) this.#emit(out);
       if (m.ok === true) p.resolve(m.value ?? null);
