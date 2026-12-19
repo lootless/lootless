@@ -105,13 +105,13 @@ Most remote code execution in Node apps passes through one of a few steps: a str
 
 | Step | After lockdown |
 |---|---|
-| `eval`, `new Function`, and the async and generator function constructors | throw `EvalError` (`instanceof Function` keeps working) |
-| Adding a property to `Object.prototype` or another built-in prototype | throws (overriding an inherited method on your own objects still works) |
-| Loading `child_process`, `vm`, `worker_threads`, `inspector`, `repl`, `wasi` after startup (`import`, `require`, `process.getBuiltinModule`) | refused; modules imported before `listen()` keep working |
+| `eval`, `new Function`, the async and generator function constructors, and `Module.prototype._compile` on a string | throw `EvalError` (`instanceof Function` keeps working; a CommonJS file required later still loads) |
+| Adding a property to a built-in prototype: JavaScript's (`Object.prototype`, `Array.prototype`, ...) and Node's (`Buffer`, `EventEmitter`, streams, `URL`, `Headers`, `Intl`, ...) | throws (overriding an inherited method on your own objects still works; replacing an existing member such as `toString` through pollution is not refused, and only breaks things) |
+| Loading `child_process`, `cluster`, `vm`, `worker_threads`, `inspector`, `repl`, `wasi` after startup (`import`, `require`, `process.getBuiltinModule`), or registering module hooks (`module.registerHooks`, `module.register`) | refused; modules imported before `listen()` keep working |
 | `import()` of `data:`, `http:`, or other non-file URLs | refused |
-| `process.binding`, `process.dlopen`, starting the inspector (`process._debugProcess`, SIGUSR1) | refused |
+| `process.binding`, `process.dlopen`, `process.execve`, starting the inspector (`process._debugProcess`, SIGUSR1 to this process or its group) | refused |
 
-It is enforced in production, reported in development (what production would refuse is logged, so you find an incompatible library before deploying; prototype pollution is refused in both), and off in test. Exceptions, for libraries that compile templates or validators at runtime:
+It is enforced in production, reported in development (what production would refuse is logged, so you find an incompatible library before deploying; prototype pollution is refused in both; `eval` is not reported, only refused in production), and off in test. Exceptions keep the environment's mode; `lockdown: true` enforces everywhere. For libraries that compile templates or validators at runtime, compile them before `listen()` where the library allows it (most template engines can precompile), or keep code generation:
 
 ```js
 createApp({ lockdown: { allowCodeGeneration: true, allowModules: ['vm'] } });   // or lockdown: false
@@ -119,13 +119,19 @@ createApp({ lockdown: { allowCodeGeneration: true, allowModules: ['vm'] } });   
 
 [`test/lockdown.test.js`](test/lockdown.test.js) attacks a deliberately vulnerable app (`new Function` on input, `eval`, a constructor chain, a naive deep merge, `import()` of input) twice: without lockdown every attack runs its payload, with lockdown none does. Shield and the key server lock their processes down too.
 
-For a second layer enforced by Node rather than by JavaScript, start the app with `lootless-start`: Node's permission model (read the project, write nowhere unless allowed, no processes, workers, or native addons), code generation disabled in V8, `__proto__` disabled, and SIGUSR1 ignored.
+For a second layer enforced by Node rather than by JavaScript, start the app with `lootless-start`: Node's permission model (read the project, write nowhere unless allowed, no processes, workers, or native addons), `eval` and `Function` disabled in V8, `__proto__` disabled, and SIGUSR1 ignored. The project is the outermost folder above the app with a `package.json` and `node_modules` or a lockfile (a workspace root), never the home folder or a filesystem root; it is printed at startup, and `--root` sets it. Permission options in `NODE_OPTIONS` are ignored.
 
 ```sh
 npx lootless-start --allow-write ./data app.js     # --allow-child-process, --allow-addons, ... when an app needs them
 ```
 
-Lockdown makes it much harder to turn a bug into code execution; it is not a sandbox. Code that already runs can use what the app's modules hold, memory corruption (in V8, Node, or a native addon) is out of reach of anything inside the process, and the permission model does not cover the network. Isolation and Vault limit what such a bug can take.
+What lockdown stops is a single gadget: one `eval` of input, one polluting merge, one `import()` of input. It is not a sandbox:
+
+- Code that already runs can use what the app's modules hold. A module that imported `vm` or `child_process` before `listen()` still has it, and a library that kept its own reference to `Function` before `listen()` still compiles strings (lodash's `_.template` does: never pass it input as template or options).
+- `import()` of a file path still loads files that exist; with `lootless-start`, the app cannot write files where it can load them from unless you allow it.
+- Memory corruption (in V8, Node, or a native addon) is out of reach of anything inside the process, and the permission model does not cover the network.
+
+Isolation and Vault limit what such a bug can take.
 
 ## Isolation (experimental): limit what a breach can reach
 

@@ -170,6 +170,7 @@ export interface SqlIdentifier {
 
 /** A query with bound parameters. The runtime class is not exported. */
 export interface Sql {
+  /** The text between parameters, identifiers in double quotes. Run a query with `.text` or `.mysql`, which quote identifiers for the dialect. */
   readonly chunks: string[];
   readonly params: SqlScalar[];
   /** PostgreSQL placeholders ($1, $2, ...). */
@@ -196,7 +197,6 @@ export declare const sql: SqlTag;
 
 // ───────────────────────── errors ─────────────────────────
 
-/** An HTTP error that is safe to show the client. 5xx messages are hidden unless `expose` is true. */
 export interface LockdownExceptions {
   /** Keep eval / new Function (libraries that compile templates or validators). */
   allowCodeGeneration?: boolean;
@@ -221,6 +221,7 @@ export declare function lockdown(options?: LockdownOptions): LockdownStatus;
 /** null until `lockdown()` has run. */
 export declare function lockdownStatus(): LockdownStatus | null;
 
+/** An HTTP error that is safe to show the client. 5xx messages are hidden unless `expose` is true. */
 export declare class HttpError extends Error {
   constructor(status: number, message?: string, options?: { expose?: boolean });
   status: number;
@@ -440,7 +441,8 @@ export interface AppOptions<U = unknown> {
   /**
    * What `listen()` locks down in this process (eval and Function, prototype pollution, late loads of child_process,
    * vm, worker_threads, inspector, code from URLs, native bindings). Default: enforced in production, reported in
-   * development, off in test. `false` turns it off; an object keeps it on with exceptions.
+   * development, off in test. `false` turns it off, `true` enforces it in every environment, and an object adds
+   * exceptions to the environment's mode.
    */
   lockdown?: boolean | LockdownExceptions;
 }

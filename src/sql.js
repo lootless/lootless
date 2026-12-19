@@ -41,18 +41,28 @@ export function checkValue(v) {
   throw new TypeError(`sql: values of type ${Array.isArray(v) ? 'array' : t} cannot be bound; use sql.in() for lists`);
 }
 
+let rawChunks; // (sql) => its chunks with identifier markers; for the sql tag only
+
 export class Sql {
+  #chunks; // length = params.length + 1; identifiers as markers until rendered
+  static {
+    rawChunks = (q) => q.#chunks;
+  }
   constructor(chunks, params) {
-    this.chunks = chunks; // length = params.length + 1
+    this.#chunks = chunks;
     this.params = params;
+  }
+  /** The text between parameters, identifiers in double quotes (ANSI). Render with .text or .mysql to run it. */
+  get chunks() {
+    return this.#chunks.map((c) => render(c, '"'));
   }
   /** PostgreSQL style ($1, $2, ...); identifiers in double quotes */
   get text() {
-    return render(this.chunks.reduce((acc, chunk, i) => `${acc}$${i}${chunk}`), '"');
+    return render(this.#chunks.reduce((acc, chunk, i) => `${acc}$${i}${chunk}`), '"');
   }
   /** MySQL/SQLite style (?); identifiers in backticks (MySQL reads "x" as a string; SQLite accepts both) */
   get mysql() {
-    return render(this.chunks.join('?'), '`');
+    return render(this.#chunks.join('?'), '`');
   }
   get values() {
     return [...this.params];
@@ -67,10 +77,11 @@ export function sql(strings, ...values) {
   const params = [];
   values.forEach((v, i) => {
     if (v instanceof Sql) {
-      chunks[chunks.length - 1] += v.chunks[0];
+      const inner = rawChunks(v);
+      chunks[chunks.length - 1] += inner[0];
       v.params.forEach((p, j) => {
         params.push(p);
-        chunks.push(v.chunks[j + 1]);
+        chunks.push(inner[j + 1]);
       });
     } else if (v instanceof Identifier) {
       chunks[chunks.length - 1] += v.marked;

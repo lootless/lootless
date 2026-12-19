@@ -184,3 +184,150 @@ test('[lockdown] lootless-start runs the app under the permission model and hard
     rmSync(writable, { recursive: true, force: true });
   }
 });
+
+// Regressions from an internal audit (2026-12-19) of lockdown.
+async function runScript(script, { env = process.env, args = [] } = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [...args, '--input-type=module', '-e', script], { stdio: ['ignore', 'pipe', 'pipe'], env });
+    let text = '';
+    let err = '';
+    child.stdout.on('data', (c) => { text += c; });
+    child.stderr.on('data', (c) => { err += c; });
+    child.on('exit', (code) => (code === 0 ? resolve(JSON.parse(text)) : reject(new Error(`exit ${code}: ${err}`))));
+  });
+}
+const SRC = (file) => JSON.stringify(new URL(`../src/${file}`, import.meta.url).href);
+
+describe('[lockdown] audit regressions', () => {
+  test('process.kill keeps working (it recursed forever); SIGUSR1 to this process or its group is refused', async () => {
+    const out = await runScript(`
+      import { lockdown } from ${SRC('lockdown.js')};
+      lockdown();
+      const r = (f) => { try { return String(f()); } catch (e) { return e.message.includes('lockdown') ? 'refused' : e.constructor.name; } };
+      console.log(JSON.stringify({ alive: r(() => process.kill(process.pid, 0)), self: r(() => process.kill(process.pid, 'SIGUSR1')), group: r(() => process.kill(0, 'SIGUSR1')), negative: r(() => process.kill(-process.pid, 'SIGUSR1')) }));`);
+    assert.deepEqual(out, { alive: 'true', self: 'refused', group: 'refused', negative: 'refused' });
+  });
+
+  test('strings cannot become modules: Module._compile, late module hooks, cluster, execve', async () => {
+    const dir2 = mkdtempSync(path.join(tmpdir(), 'lootless-cjs-'));
+    writeFileSync(path.join(dir2, 'late.cjs'), 'module.exports = 41 + 1;');
+    try {
+      const out = await runScript(`
+        import module from 'node:module';
+        import { registerHooks } from 'node:module';
+        import { lockdown } from ${SRC('lockdown.js')};
+        lockdown();
+        const r = (f) => { try { const v = f(); return v === undefined ? 'ran' : String(v); } catch (e) { return /lockdown/.test(e.message) ? 'refused' : e.constructor.name + ': ' + e.message; } };
+        const req = module.createRequire(import.meta.url);
+        console.log(JSON.stringify({
+          compileString: r(() => { const m = new module.Module('x'); m._compile('module.exports = 1', '/nonexistent.js'); return m.exports; }),
+          requireFromDisk: r(() => req(${JSON.stringify(path.join(dir2, 'late.cjs'))})),
+          registerHooks: r(() => module.registerHooks({ resolve: (s, c, n) => n(s, c) })),
+          namedRegisterHooks: r(() => registerHooks({ resolve: (s, c, n) => n(s, c) })),
+          register: r(() => module.register('data:text/javascript,')),
+          cluster: r(() => process.getBuiltinModule('cluster')),
+          execve: r(() => process.execve?.(process.execPath, [process.execPath, '-e', '0'])) ,
+        }));`);
+      assert.equal(out.compileString, 'refused');
+      assert.equal(out.requireFromDisk, '42', 'a file read from disk still loads');
+      assert.equal(out.registerHooks, 'refused');
+      assert.equal(out.namedRegisterHooks, 'refused');
+      assert.equal(out.register, 'refused');
+      assert.equal(out.cluster, 'refused');
+      assert.ok(out.execve === 'refused' || out.execve === 'ran', out.execve); // 'ran' only where Node has no execve (undefined)
+    } finally {
+      rmSync(dir2, { recursive: true, force: true });
+    }
+  });
+
+  test("Node's own prototypes cannot be extended either", async () => {
+    const out = await runScript(`
+      import { EventEmitter } from 'node:events';
+      import { Readable } from 'node:stream';
+      import { lockdown } from ${SRC('lockdown.js')};
+      lockdown();
+      const r = (o) => { try { o.polluted = 1; return 'allowed'; } catch { return 'refused'; } };
+      console.log(JSON.stringify([Buffer.prototype, EventEmitter.prototype, Readable.prototype, URLSearchParams.prototype, Headers.prototype, Intl.DateTimeFormat.prototype].map(r)));`);
+    assert.deepEqual(out, Array(6).fill('refused'));
+  });
+
+  test('an exceptions object keeps the environment mode (it forced enforce in development and test)', async () => {
+    const out = await runScript(`
+      import { createApp, lockdownStatus } from ${SRC('index.js')};
+      const base = { secret: 'x'.repeat(48), allowedHosts: ['a.test'], logger: { info() {}, warn() {} } };
+      const s = await createApp({ ...base, env: process.argv.at(-1), lockdown: { allowModules: ['vm'] } }).listen(0);
+      s.close();
+      console.log(JSON.stringify(lockdownStatus()));`, { args: [] }).catch((e) => e);
+    // run once per environment
+    const run = (env) => new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, ['--input-type=module', '-e', `
+        import { createApp, lockdownStatus } from ${SRC('index.js')};
+        const base = { secret: 'x'.repeat(48), allowedHosts: ['a.test'], logger: { info() {}, warn() {} } };
+        const s = await createApp({ ...base, env: ${JSON.stringify(env)}, lockdown: { allowModules: ['vm'] } }).listen(0);
+        s.close();
+        console.log(JSON.stringify(lockdownStatus()));`], { stdio: ['ignore', 'pipe', 'inherit'] });
+      let text = '';
+      child.stdout.on('data', (c) => { text += c; });
+      child.on('exit', (code) => (code === 0 ? resolve(JSON.parse(text)) : reject(new Error(`exit ${code}`))));
+    });
+    void out;
+    assert.equal((await run('development')).mode, 'report');
+    assert.equal(await run('test'), null);
+    assert.equal((await run('production')).mode, 'enforce');
+  });
+});
+
+describe('[lockdown] lootless-start audit regressions', () => {
+  const START = fileURLToPath(new URL('../bin/lootless-start.js', import.meta.url));
+  const runStart = (args, opts = {}) => new Promise((resolve) => {
+    const child = spawn(process.execPath, [START, ...args], { stdio: ['ignore', 'pipe', 'pipe'], ...opts });
+    let out = '';
+    let err = '';
+    child.stdout.on('data', (c) => { out += c; });
+    child.stderr.on('data', (c) => { err += c; });
+    child.on('exit', (code, signal) => resolve({ code, signal, out, err }));
+  });
+
+  test('a workspace: the root with node_modules is readable, not only the nearest package.json', async () => {
+    const ws = mkdtempSync(path.join(tmpdir(), 'lootless-ws-'));
+    try {
+      const { mkdirSync } = await import('node:fs');
+      writeFileSync(path.join(ws, 'package.json'), '{"private":true,"workspaces":["packages/*"]}');
+      mkdirSync(path.join(ws, 'node_modules', 'dep'), { recursive: true });
+      writeFileSync(path.join(ws, 'node_modules', 'dep', 'package.json'), '{"name":"dep"}');
+      mkdirSync(path.join(ws, 'packages', 'app', 'dist'), { recursive: true });
+      writeFileSync(path.join(ws, 'packages', 'app', 'package.json'), '{"name":"app"}');
+      writeFileSync(path.join(ws, 'packages', 'app', 'dist', 'package.json'), '{"type":"module"}');
+      writeFileSync(path.join(ws, 'packages', 'app', 'dist', 'main.js'), `import { readFileSync } from 'node:fs';\nconsole.log(JSON.parse(readFileSync(${JSON.stringify(path.join(ws, 'node_modules', 'dep', 'package.json'))}, 'utf8')).name);`);
+      const r = await runStart([path.join(ws, 'packages', 'app', 'dist', 'main.js')]);
+      assert.equal(r.out.trim(), 'dep', r.err);
+      assert.match(r.err, /project root \(readable\): /);
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  test('permission options in NODE_OPTIONS do not widen the flags', async () => {
+    const probe = fileURLToPath(new URL('./fixtures/start-probe.js', import.meta.url));
+    const writable = mkdtempSync(path.join(tmpdir(), 'lootless-writable-'));
+    try {
+      const r = await runStart([probe, path.join(dir, 'nothing'), writable], { env: { ...process.env, NODE_OPTIONS: '--permission --allow-fs-read=* --allow-child-process --allow-fs-write=*' } });
+      const out = JSON.parse(r.out);
+      assert.equal(out.shell, 'ERR_ACCESS_DENIED', r.err);
+      assert.equal(out.writeProject, 'ERR_ACCESS_DENIED');
+      assert.match(r.err, /ignoring permission options in NODE_OPTIONS/);
+    } finally {
+      rmSync(writable, { recursive: true, force: true });
+    }
+  });
+
+  test('a signal ends lootless-start like it ended the app (it exited 0)', { skip: process.platform === 'win32' && 'POSIX signals' }, async () => {
+    const app = path.join(dir, 'wait.mjs');
+    writeFileSync(app, 'setInterval(() => {}, 1000); console.log("up");');
+    const child = spawn(process.execPath, [START, '--root', dir, app], { stdio: ['pipe', 'pipe', 'pipe'] });
+    await new Promise((r) => child.stdout.once('data', r));
+    child.kill('SIGTERM');
+    const code = await new Promise((r) => child.on('exit', (c) => r(c)));
+    assert.equal(code, 143);
+  });
+});

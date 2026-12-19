@@ -1,24 +1,32 @@
 // Lockdown: make the main process a poor place to turn a bug into code execution.
 //
 // Most remote code execution in Node apps goes through one of a few steps, each of which a running process can refuse:
-//   - turning a string into code: eval, new Function and its async/generator siblings (template-engine SSTI,
-//     unsafe deserializers, prototype chains reaching Function via constructor.constructor);
+//   - turning a string into code: eval, new Function and its async/generator siblings, Module.prototype._compile
+//     (template-engine SSTI, unsafe deserializers, prototype chains reaching Function via constructor.constructor);
 //   - prototype pollution: adding a property to Object.prototype (or another built-in prototype) that a gadget reads
 //     later (child_process options such as shell or env, template compiler options);
-//   - loading what the app never needed: child_process, vm, worker_threads, inspector after startup, code from data:
-//     or http: URLs, native bindings (process.binding, process.dlopen), or activating the debugger.
+//   - loading what the app never needed: child_process, cluster, vm, worker_threads, inspector after startup, code from
+//     data: or http: URLs, module hooks, native bindings (process.binding, process.dlopen), process.execve, or
+//     activating the debugger.
 //
 // lockdown() refuses all of these for the rest of the process's life. It is meant to run once the app has loaded
 // (app.listen() calls it): modules imported before it keep working, only new loads are refused.
 //
-// Not a sandbox: code that already runs can still use whatever the app's modules hold (a module that imported
-// child_process before lockdown still has it). The point is that an attacker rarely gets to run code at all. Memory
-// corruption is out of reach of anything in-process; isolation and the vault limit what such a bug can take. For
-// defense in depth start the process with bin/lootless-start (Node's permission model and flags).
+// What it is: protection against a single gadget (one eval of input, one polluting merge, one import of input). What it
+// is not: a sandbox. Code that already runs can use whatever the app's modules hold (a module that imported vm or
+// child_process before lockdown still has it; a library that kept a reference to Function before lockdown, such as
+// lodash's _.template, still compiles strings), and memory corruption is out of reach of anything in-process. Isolation
+// and the vault limit what such a bug can take. For a layer enforced by Node itself, start the process with
+// bin/lootless-start (the permission model and flags).
 import module from 'node:module';
+import { readFileSync } from 'node:fs';
+import { constants as osConstants } from 'node:os';
+import { EventEmitter } from 'node:events';
+import { Readable, Writable, Duplex, Transform, Stream } from 'node:stream';
 
-const DENIED_MODULES = new Set(['child_process', 'vm', 'worker_threads', 'inspector', 'inspector/promises', 'repl', 'wasi']);
+const DENIED_MODULES = new Set(['child_process', 'cluster', 'vm', 'worker_threads', 'inspector', 'inspector/promises', 'repl', 'wasi']);
 const ALLOWED_SCHEMES = new Set(['file:', 'node:']);
+const SIGUSR1 = osConstants.signals.SIGUSR1; // 10 on Linux, 30 on macOS; undefined on Windows
 
 let state = null; // { mode, allowCodeGeneration, allowModules }
 
@@ -26,51 +34,75 @@ function report(log, what) {
   log?.(`[lootless] lockdown (report mode): ${what}; this is refused in production`);
 }
 
+const define = (obj, name, value) => Object.defineProperty(obj, name, { value, writable: false, configurable: false, enumerable: false });
+
 function tameCodeGeneration(mode, log) {
-  const original = Function;
   const ctors = [
-    original,
+    Function,
     Object.getPrototypeOf(async function () {}).constructor,
     Object.getPrototypeOf(function* () {}).constructor,
     Object.getPrototypeOf(async function* () {}).constructor,
   ];
   for (const C of ctors) {
     const name = C.name;
-    // Same prototype, so instanceof Function and typeof keep working; calling or constructing it is refused
-    // a function expression, not a method: it must stay constructible (new Function in report mode)
+    // A function expression, not a method: it must stay constructible (new Function in report mode). Same prototype,
+    // so instanceof Function and typeof keep working; calling or constructing it is refused.
     const tamed = function (...args) {
       if (mode === 'enforce') throw new EvalError(`[lootless] lockdown: code generation from strings is disabled (${name}). Pass lockdown: { allowCodeGeneration: true } to createApp if a library needs it.`);
       report(log, `${name} constructor called`);
       return new.target ? Reflect.construct(C, args, new.target) : C(...args);
     };
     Object.defineProperty(tamed, 'name', { value: name });
+    Object.defineProperty(tamed, 'length', { value: 1 });
     Object.defineProperty(tamed, 'prototype', { value: C.prototype, writable: false });
-    Object.defineProperty(C.prototype, 'constructor', { value: tamed, writable: false, configurable: false, enumerable: false });
-    if (globalThis[name] === C) Object.defineProperty(globalThis, name, { value: tamed, writable: false, configurable: false, enumerable: false });
+    define(C.prototype, 'constructor', tamed);
+    if (globalThis[name] === C) define(globalThis, name, tamed);
   }
-  // eval: replacing it turns direct eval into a plain call, which changes scoping; report mode leaves it alone
+  // eval: replacing it turns direct eval into a plain call, which changes scoping, so report mode leaves it alone (and
+  // therefore does not report it)
   if (mode === 'enforce') {
-    const evalDenied = {
+    define(globalThis, 'eval', {
       eval() {
         throw new EvalError('[lootless] lockdown: code generation from strings is disabled (eval). Pass lockdown: { allowCodeGeneration: true } to createApp if a library needs it.');
       },
-    }.eval;
-    Object.defineProperty(globalThis, 'eval', { value: evalDenied, writable: false, configurable: false, enumerable: false });
+    }.eval);
   }
+  // Module.prototype._compile turns a string into a CommonJS module. The loader passes it the file it read; anything else
+  // (process.mainModule._compile(input), new Module()._compile(input)) is code from a string.
+  const Module = module.Module;
+  const compile = Module.prototype._compile;
+  define(Module.prototype, '_compile', function _compile(content, filename, ...rest) {
+    let fromDisk = false;
+    try {
+      fromDisk = typeof filename === 'string' && readFileSync(filename, 'utf8') === content;
+    } catch {
+      fromDisk = false;
+    }
+    if (!fromDisk) {
+      if (mode === 'enforce') throw new EvalError('[lootless] lockdown: compiling a module from a string is disabled (Module.prototype._compile)');
+      report(log, 'Module.prototype._compile called with content that is not the file');
+    }
+    return compile.call(this, content, filename, ...rest);
+  });
 }
 
-/** Built-in prototypes and namespaces: nothing can be added to them (overriding an inherited method on an instance still works). */
+/** Built-in prototypes and namespaces, JavaScript's and Node's: nothing can be added to them. */
 function intrinsics() {
-  const protos = [
+  const ctors = [
     Object, Function, Array, String, Number, Boolean, Symbol, BigInt, RegExp, Date, Promise, Map, Set, WeakMap, WeakSet,
     WeakRef, FinalizationRegistry, ArrayBuffer, SharedArrayBuffer, DataView,
     Error, TypeError, RangeError, SyntaxError, ReferenceError, EvalError, URIError, AggregateError,
-  ].map((C) => C.prototype);
-  const TypedArray = Object.getPrototypeOf(Uint8Array);
-  protos.push(TypedArray.prototype);
-  for (const C of [Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array, Uint32Array, Float32Array, Float64Array, BigInt64Array, BigUint64Array]) protos.push(C.prototype);
+    Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array, Uint32Array, Float32Array, Float64Array, BigInt64Array, BigUint64Array,
+    Object.getPrototypeOf(Uint8Array),
+    // Node's own: gadgets also read options from these
+    Buffer, EventEmitter, Stream, Readable, Writable, Duplex, Transform, URL, URLSearchParams, AbortController, AbortSignal,
+    globalThis.Headers, globalThis.Request, globalThis.Response, globalThis.FormData, globalThis.Blob, TextEncoder, TextDecoder,
+    ...Object.getOwnPropertyNames(Intl).map((k) => Intl[k]), // not enumerable: Object.values(Intl) is empty
+  ].filter((C) => typeof C === 'function' && C.prototype);
+  const protos = ctors.map((C) => C.prototype);
   const IteratorProto = Object.getPrototypeOf(Object.getPrototypeOf([][Symbol.iterator]()));
   protos.push(IteratorProto, Object.getPrototypeOf([][Symbol.iterator]()), Object.getPrototypeOf(new Map()[Symbol.iterator]()), Object.getPrototypeOf(new Set()[Symbol.iterator]()), Object.getPrototypeOf(''[Symbol.iterator]()));
+  if (globalThis.Iterator?.from) protos.push(Object.getPrototypeOf(globalThis.Iterator.from([]))); // iterator helpers
   for (const fn of [async function () {}, function* () {}, async function* () {}]) {
     const p = Object.getPrototypeOf(fn);
     protos.push(p);
@@ -80,66 +112,66 @@ function intrinsics() {
 }
 
 function denyLoads(allowModules, mode, log) {
+  const refuse = (what) => {
+    if (mode === 'enforce') throw Object.assign(new Error(`[lootless] lockdown: ${what} is refused`), { code: 'ERR_LOOTLESS_LOCKDOWN' });
+    report(log, what);
+  };
+  const deniedName = (id) => {
+    const bare = String(id).replace(/^node:/, '');
+    return DENIED_MODULES.has(bare) && !allowModules.has(bare) ? bare : null;
+  };
   module.registerHooks({
     resolve(specifier, context, next) {
-      const bare = specifier.startsWith('node:') ? specifier.slice(5) : specifier;
-      if (DENIED_MODULES.has(bare) && !allowModules.has(bare)) {
-        if (mode === 'enforce') throw Object.assign(new Error(`[lootless] lockdown: loading ${specifier} after startup is refused. Import it before app.listen(), or list it in lockdown: { allowModules }.`), { code: 'ERR_LOOTLESS_LOCKDOWN' });
-        report(log, `${specifier} loaded after startup`);
-      }
+      const bare = deniedName(specifier);
+      if (bare) refuse(`loading ${bare} after startup (import it before app.listen(), or list it in lockdown: { allowModules })`);
       const scheme = /^[a-z][a-z0-9+.-]*:/i.exec(specifier)?.[0].toLowerCase();
-      if (scheme && scheme.length > 2 && !ALLOWED_SCHEMES.has(scheme)) {
-        if (mode === 'enforce') throw Object.assign(new Error(`[lootless] lockdown: loading code from ${scheme} URLs is refused`), { code: 'ERR_LOOTLESS_LOCKDOWN' });
-        report(log, `code loaded from a ${scheme} URL`);
-      }
+      if (scheme && scheme.length > 2 && !ALLOWED_SCHEMES.has(scheme)) refuse(`loading code from a ${scheme} URL`);
       return next(specifier, context);
     },
   });
+  // Hooks registered later run first and could resolve to a denied module or supply any source: no more hooks
+  if (mode === 'enforce') {
+    for (const name of ['registerHooks', 'register']) {
+      if (typeof module[name] !== 'function') continue;
+      define(module, name, function () {
+        refuse(`module.${name} after startup`);
+      });
+    }
+    module.syncBuiltinESMExports(); // named imports of node:module see the replacements too
+  }
   // process.getBuiltinModule loads built-ins without going through resolve hooks
   const getBuiltin = process.getBuiltinModule;
   if (typeof getBuiltin === 'function') {
-    Object.defineProperty(process, 'getBuiltinModule', {
-      value: function getBuiltinModule(id) {
-        const bare = String(id).replace(/^node:/, '');
-        if (DENIED_MODULES.has(bare) && !allowModules.has(bare)) {
-          if (mode === 'enforce') throw Object.assign(new Error(`[lootless] lockdown: loading ${bare} after startup is refused`), { code: 'ERR_LOOTLESS_LOCKDOWN' });
-          report(log, `${bare} loaded after startup (getBuiltinModule)`);
-        }
-        return getBuiltin.call(process, id);
-      },
-      writable: false,
-      configurable: false,
-      enumerable: false,
+    define(process, 'getBuiltinModule', function getBuiltinModule(id) {
+      const bare = deniedName(id);
+      if (bare) refuse(`loading ${bare} after startup (getBuiltinModule)`);
+      return getBuiltin.call(process, id);
     });
   }
 }
 
 function denyNative(mode, log) {
-  for (const name of ['binding', '_linkedBinding', 'dlopen', '_debugProcess', '_debugEnd']) {
+  for (const name of ['binding', '_linkedBinding', 'dlopen', '_debugProcess', '_debugEnd', 'execve']) {
     const original = process[name];
     if (typeof original !== 'function') continue;
-    const replacement = {
+    define(process, name, {
       [name](...args) {
         if (mode === 'enforce') throw new Error(`[lootless] lockdown: process.${name} is disabled`);
         report(log, `process.${name} called`);
         return original.apply(process, args);
       },
-    }[name];
-    Object.defineProperty(process, name, { value: replacement, writable: false, configurable: false, enumerable: false });
+    }[name]);
   }
-  // SIGUSR1 starts the inspector (a debugger anyone reaching its port can drive)
-  const kill = process.kill;
-  Object.defineProperty(process, 'kill', {
-    value: function kill(pid, signal) {
-      if ((signal === 'SIGUSR1' || signal === 10) && Number(pid) === process.pid) {
-        if (mode === 'enforce') throw new Error('[lootless] lockdown: activating the inspector is disabled');
-        report(log, 'SIGUSR1 sent to this process');
-      }
-      return kill.call(process, pid, signal);
-    },
-    writable: false,
-    configurable: false,
-    enumerable: false,
+  // SIGUSR1 starts the inspector (a debugger anyone reaching its port can drive). pid 0 and negative pids signal a
+  // process group, which includes this process.
+  const realKill = process.kill;
+  define(process, 'kill', function kill(pid, signal) {
+    const usr1 = signal === 'SIGUSR1' || (SIGUSR1 !== undefined && signal === SIGUSR1);
+    if (usr1 && (Number(pid) <= 0 || Number(pid) === process.pid)) {
+      if (mode === 'enforce') throw new Error('[lootless] lockdown: activating the inspector is disabled');
+      report(log, 'SIGUSR1 sent to this process');
+    }
+    return realKill.call(process, pid, signal);
   });
 }
 
@@ -156,12 +188,12 @@ export function lockdown({ mode = 'enforce', allowCodeGeneration = false, allowM
     if (JSON.stringify(state) !== JSON.stringify(wanted)) throw new Error('[lootless] lockdown already applied with other options');
     return status();
   }
-  state = wanted;
+  // Prototype pollution is never legitimate: refused in both modes. First, so that nothing below can be polluted.
+  for (const o of intrinsics()) Object.preventExtensions(o);
   if (!wanted.allowCodeGeneration) tameCodeGeneration(mode, log);
   denyLoads(new Set(wanted.allowModules), mode, log);
   denyNative(mode, log);
-  // Prototype pollution is never legitimate: refused in both modes
-  for (const o of intrinsics()) Object.preventExtensions(o);
+  state = wanted; // only once every step applied
   return status();
 }
 

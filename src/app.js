@@ -11,6 +11,7 @@ import { parseBoundary, parseMultipart, UPLOAD_TYPES } from './multipart.js';
 import { compileCors, applyCors, isAllowedOrigin } from './cors.js';
 import { RateLimiter, positiveInt, checkKeys } from './ratelimit.js';
 import { serveStatic } from './static.js';
+import { lockdown } from './lockdown.js';
 import { deriveKey, hmac, randomToken, resolveSecret, safeEqual } from './crypto.js';
 
 const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
@@ -676,7 +677,8 @@ function lockdownPlan(option, env) {
   checkKeys('lockdown', extra, LOCKDOWN_KEYS);
   if (extra.allowCodeGeneration !== undefined && typeof extra.allowCodeGeneration !== 'boolean') throw new TypeError('[lootless] lockdown.allowCodeGeneration must be a boolean');
   if (extra.allowModules !== undefined && (!Array.isArray(extra.allowModules) || extra.allowModules.some((m) => typeof m !== 'string'))) throw new TypeError('[lootless] lockdown.allowModules must be an array of module names');
-  if (env === 'test' && option === undefined) return null;
-  return { mode: env === 'development' && option === undefined ? 'report' : 'enforce', allowCodeGeneration: extra.allowCodeGeneration === true, allowModules: extra.allowModules ?? [] };
-}import { lockdown } from './lockdown.js';
+  // An exceptions object keeps the environment's mode; only true forces enforcement everywhere
+  if (env === 'test' && option !== true) return null;
+  return { mode: env === 'development' && option !== true ? 'report' : 'enforce', allowCodeGeneration: extra.allowCodeGeneration === true, allowModules: extra.allowModules ?? [] };
+}
 

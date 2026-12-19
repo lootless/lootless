@@ -73,3 +73,9 @@ test('sql.ident is quoted for the dialect the query is rendered for', async () =
   const sorted = sql`SELECT title FROM ${sql.ident('notes')} ORDER BY ${sql.ident('title')}`;
   assert.deepEqual(db.prepare(sorted.mysql).all().map((r) => r.title), ['a', 'b', 'c']);
 });
+
+test('sql: chunks and JSON never expose the identifier marker', () => {
+  const q = sql`SELECT ${sql.ident('title')} FROM t WHERE a = ${1}`;
+  assert.deepEqual(q.chunks, ['SELECT "title" FROM t WHERE a = ', '']);
+  assert.doesNotMatch(JSON.stringify(q) + q.chunks.join(''), /\u0000/);
+});
