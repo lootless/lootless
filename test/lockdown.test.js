@@ -243,6 +243,26 @@ describe('[lockdown] audit regressions', () => {
     assert.deepEqual(out, { alive: 'true', self: 'refused', group: 'refused', negative: 'refused' });
   });
 
+  // audit (2026-12-19): the raw binding converts its arguments again in C++ (Int32Value), so a check on one value
+  // and a call with another let an object with valueOf through
+  test('process._kill, the raw binding, refuses SIGUSR1 however the arguments are written', { skip: process.platform === 'win32' && 'no SIGUSR1' }, async () => {
+    const out = await runScript(`
+      import { lockdown } from ${SRC('lockdown.js')};
+      lockdown({ strict: true });
+      const r = (f) => { try { return String(f()); } catch (e) { return e.message.includes('lockdown') ? 'refused' : e.constructor.name; } };
+      const usr1 = (await import('node:os')).constants.signals.SIGUSR1;
+      let calls = 0;
+      const flip = { valueOf: () => (calls++ ? usr1 : 0) };
+      console.log(JSON.stringify({
+        number: r(() => process._kill(process.pid, usr1)),
+        string: r(() => process._kill(process.pid, String(usr1))),
+        valueOf: r(() => process._kill(process.pid, { valueOf: () => usr1 })),
+        flipping: r(() => process._kill(process.pid, flip)),
+        pidObject: r(() => process._kill({ valueOf: () => process.pid }, usr1)),
+      }));`);
+    assert.deepEqual(out, { number: 'refused', string: 'refused', valueOf: 'refused', flipping: 'refused', pidObject: 'refused' });
+  });
+
   test('strings cannot become modules: Module._compile, late module hooks, cluster, execve', async () => {
     const dir2 = mkdtempSync(path.join(tmpdir(), 'lootless-cjs-'));
     writeFileSync(path.join(dir2, 'late.cjs'), 'module.exports = 41 + 1;');
