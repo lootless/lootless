@@ -52,6 +52,7 @@ await app.listen(3000);   // binds to 127.0.0.1 by default
 | **CSRF** | On by default for state-changing methods. Fetch Metadata (`Sec-Fetch-Site`) check, `Origin` check, HMAC-signed double-submit token (`__Host-` cookie, SameSite=Strict) |
 | **SQL injection** | `sql` tagged template. Values are always bound parameters, only scalars can be bound (no object/array expansion), and calling `sql(string)` is not possible. Identifiers only through `sql.ident()` with an allow-list. With mysql2, run queries with `execute(q.mysql, q.values)`: its `query()` substitutes values on the client |
 | **SSRF** | Outbound connections are checked where the socket connects, after DNS: cloud metadata and link-local addresses are refused in any spelling, and an allow list refuses everything else ([Egress](#egress-where-the-app-may-connect)) |
+| **Leaked secrets** | A response that contains one of the app's secrets (its key, secret-named environment variables, given values; raw or encoded) is replaced with a 500 and reported; logs have them redacted ([Secrets](#secrets-tripwires-on-responses-and-logs)) |
 | **Mass assignment** | Fields not in the schema → 400 |
 | **Prototype pollution** | `__proto__`/`constructor`/`prototype` keys are dropped while parsing JSON |
 | **HTTP parameter pollution** | Duplicate query keys → 400 (unless the schema is an array) |
@@ -157,6 +158,19 @@ createApp({ egress: { allowMetadata: true } });   // with AWS, require IMDSv2 an
 A refused connection fails with `ERR_LOOTLESS_EGRESS`, and `onSecurityEvent` receives `egress_refused` with the request that made it. Reported instead of refused in development, off in test, `egress: false` to turn it off. `guardEgress()` does the same in a process without `app.listen()` (a custom server such as `https.createServer(app.handle)`, which should also call `lockdown()`). Tracing tools that wrap sockets must load before `listen()`.
 
 Not covered: worker threads (each has its own `net`), child processes (a headless browser, curl, ImageMagick: run those in a sandbox without a network), UDP, and the destination behind an HTTP proxy (`NODE_USE_ENV_PROXY`, proxy agents), where only the proxy's address is checked. Unix sockets and named pipes are not network egress. [`test/egress.test.js`](test/egress.test.js) covers the encodings, rebinding, allow lists, and these limits' edges.
+
+## Secrets: tripwires on responses and logs
+
+Most leaks of configuration end in a response or a log line: an error page with the environment, a debug endpoint left on, an injection that dumps `process.env`, a template that renders a config object. The app knows its secrets: its own key, environment variables named like secrets (`*_PASSWORD`, `*_SECRET`, `*_TOKEN`, `*_KEY`, `DATABASE_URL` and the password inside it; values of 16 characters or more), and any it is given. From `app.listen()` on:
+
+- A response body that contains one, raw or base64 (at any offset in a larger blob), hex, URL- or JSON-escaped, is not sent: the client gets a 500, and `onSecurityEvent` receives `secret_leak` with the secret's name (never its value).
+- The app's log lines have them replaced with `[redacted]`, in messages and error stacks.
+
+```js
+createApp({ secrets: { values: [process.env.PAYMENT_WEBHOOK_SIGNING_SECRET] } });   // more secrets; env: false to skip the environment
+```
+
+Enforced in production, reported in development, off in test; `secrets: false` turns it off. Checking costs microseconds for ordinary responses and about half a millisecond for a 200KB body. It is a tripwire for the plain leak, not a boundary: code an attacker already runs can encode or split a value, streamed responses (static files) are not checked, and only the app's logger is redacted.
 
 ## Isolation (experimental): limit what a breach can reach
 

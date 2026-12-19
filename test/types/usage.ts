@@ -507,3 +507,9 @@ void eg; void guardEgress;
 const tw = createIsolation({ env: 'test' }).transformer({ source: new URL('./render.wasm.js', import.meta.url) });
 const twPool: WasmPool = tw.pool;
 void twPool;
+
+// secrets
+createApp({ secrets: { values: ['a-long-webhook-secret', Buffer.from('x')], env: false } });
+createApp({ secrets: false });
+// @ts-expect-error values must be strings or Buffers
+createApp({ secrets: { values: [1] } });
