@@ -38,6 +38,7 @@ import tls from 'node:tls';
 import vm from 'node:vm';
 import workerThreads from 'node:worker_threads';
 import { loadPolicy, packageOf, canonical, inside } from './policy.js';
+import { withHint, SEE, FIX_LINE, packageFromPath } from './hints.js';
 
 const NODE_CLASSES = [http.Agent, http.ClientRequest, http.IncomingMessage, http.OutgoingMessage, http.ServerResponse, http.Server, https.Agent, https.Server, net.Socket, net.Server, tls.TLSSocket, tls.Server];
 
@@ -47,9 +48,15 @@ const SIGUSR1 = osConstants.signals.SIGUSR1; // 10 on Linux, 30 on macOS; undefi
 
 let state = null; // { mode, allowCodeGeneration, allowModules }
 
-function report(log, what) {
-  log?.(`[lootless] lockdown (report mode): ${what}; this is refused in production`);
+// report mode is what a developer sees first: it carries the same fix as the refusal
+function report(log, what, fix, see) {
+  log?.(withHint(`[lootless] lockdown (report mode): ${what}; this is refused in production`, fix, see));
 }
+
+const refusal = (what, fix, see) => Object.assign(new Error(withHint(`[lootless] lockdown: ${what} is refused`, fix, see)), { code: 'ERR_LOOTLESS_LOCKDOWN' });
+const evalRefusal = (message, fix, see) => Object.assign(new EvalError(withHint(message, fix, see)), { code: 'ERR_LOOTLESS_LOCKDOWN' });
+
+const CODEGEN_FIX = `compile templates and schemas before app.listen(), or ahead of time with lootless-build${FIX_LINE}or name the package under lootless-start: allow.codeGeneration in lootless.policy.json, with a recorded lock${FIX_LINE}or lockdown: { strict: true, allowCodeGeneration: true } in createApp, which allows it for every library`;
 
 const define = (obj, name, value) => Object.defineProperty(obj, name, { value, writable: false, configurable: false, enumerable: false });
 
@@ -65,8 +72,8 @@ function tameCodeGeneration(mode, log) {
     // A function expression, not a method: it must stay constructible (new Function in report mode). Same prototype,
     // so instanceof Function and typeof keep working; calling or constructing it is refused.
     const tamed = function (...args) {
-      if (mode === 'enforce') throw new EvalError(`[lootless] lockdown: code generation from strings is disabled (${name}). Pass lockdown: { allowCodeGeneration: true } to createApp if a library needs it.`);
-      report(log, `${name} constructor called`);
+      if (mode === 'enforce') throw evalRefusal(`[lootless] lockdown: code generation from strings is disabled (${name})`, CODEGEN_FIX, SEE.codegen);
+      report(log, `${name} constructor called`, CODEGEN_FIX, SEE.codegen);
       return new.target ? Reflect.construct(C, args, new.target) : C(...args);
     };
     Object.defineProperty(tamed, 'name', { value: name });
@@ -80,7 +87,7 @@ function tameCodeGeneration(mode, log) {
   if (mode === 'enforce') {
     define(globalThis, 'eval', {
       eval() {
-        throw new EvalError('[lootless] lockdown: code generation from strings is disabled (eval). Pass lockdown: { allowCodeGeneration: true } to createApp if a library needs it.');
+        throw evalRefusal('[lootless] lockdown: code generation from strings is disabled (eval)', CODEGEN_FIX, SEE.codegen);
       },
     }.eval);
   }
@@ -105,8 +112,9 @@ function tameCompile(mode, log) {
       fromDisk = false;
     }
     if (!fromDisk) {
-      if (mode === 'enforce') throw new EvalError('[lootless] lockdown: compiling a module from a string is disabled (Module.prototype._compile)');
-      report(log, 'Module.prototype._compile called with content that is not the file');
+      const fix = 'load the module from its file (require or import), or bundle it ahead of time; there is no exception for this';
+      if (mode === 'enforce') throw evalRefusal('[lootless] lockdown: compiling a module from a string is disabled (Module.prototype._compile)', fix, SEE.inProcess);
+      report(log, 'Module.prototype._compile called with content that is not the file', fix, SEE.inProcess);
     }
     return compile.call(this, content, filename, ...rest);
   });
@@ -127,8 +135,9 @@ function tameVmContexts(mode, log) {
     const cg = given[key];
     if (cg !== undefined && (cg === null || typeof cg !== 'object')) return o;
     if (cg?.strings === true) {
-      if (mode === 'enforce') throw new EvalError(`[lootless] lockdown: a vm context with code generation from strings is disabled (${key}.strings)`);
-      report(log, `a vm context asked for ${key}: { strings: true }`);
+      const fix = 'code that is not the app\'s runs in an isolate: iso.transformer(), not a vm context';
+      if (mode === 'enforce') throw evalRefusal(`[lootless] lockdown: a vm context with code generation from strings is disabled (${key}.strings)`, fix, SEE.isolation);
+      report(log, `a vm context asked for ${key}: { strings: true }`, fix, SEE.isolation);
       return o;
     }
     if (mode !== 'enforce') return o;
@@ -160,9 +169,9 @@ const TAMED = Symbol('lootless.tamed');
 export function tameWorkers(mode = 'enforce', log = null) {
   const Original = workerThreads.Worker;
   if (Original[TAMED]) return;
-  const refuse = (what) => {
-    if (mode === 'enforce') throw Object.assign(new Error(`[lootless] lockdown: ${what} is refused`), { code: 'ERR_LOOTLESS_LOCKDOWN' });
-    report(log, what);
+  const refuse = (what, fix, see = SEE.inProcess) => {
+    if (mode === 'enforce') throw refusal(what, fix, see);
+    report(log, what, fix, see);
   };
   const writable = String(process.env.LOOTLESS_WRITABLE ?? '').split(path.delimiter).filter(Boolean).map((p) => {
     try {
@@ -178,11 +187,11 @@ export function tameWorkers(mode = 'enforce', log = null) {
   const target = (filename) => {
     if (typeof filename === 'string') return filename;
     if (filename instanceof URL) return new URL(Reflect.apply(hrefOf, filename, []));
-    refuse('a worker from an object that is not a URL or a path');
+    refuse('a worker from an object that is not a URL or a path', "new Worker(new URL('./worker.js', import.meta.url)), or a path string");
     return filename;
   };
   const check = (filename, options) => {
-    if (options?.eval) return refuse('a worker from a string (eval: true)');
+    if (options?.eval) return refuse('a worker from a string (eval: true)', "put the worker's code in a file and pass its path or file: URL");
     let url = null;
     if (filename instanceof URL) url = filename;
     else if (typeof filename === 'string' && /^[a-z][a-z0-9+.-]+:/i.test(filename)) {
@@ -190,13 +199,13 @@ export function tameWorkers(mode = 'enforce', log = null) {
         url = new URL(filename);
       } catch {}
     }
-    if (url && url.protocol !== 'file:') return refuse(`a worker from a ${url.protocol} URL`);
+    if (url && url.protocol !== 'file:') return refuse(`a worker from a ${url.protocol} URL`, "put the worker's code in a file of the project and pass its path or file: URL");
     if (!writable.length) return;
     let file = url ? fileURLToPath(url) : path.resolve(String(filename));
     try {
       file = canonical(file);
     } catch {}
-    if (writable.some((d) => inside(file, d))) refuse(`a worker from a writable directory (${file})`);
+    if (writable.some((d) => inside(file, d))) refuse(`a worker from a writable directory (${file})`, 'move the worker file out of the folders in allow.write: the app may not run code it can write', SEE.policy);
   };
   class Worker extends Original {
     constructor(filename, options) {
@@ -255,17 +264,17 @@ function intrinsics() {
 }
 
 function denyLoads(allowModules, mode, log, strict) {
-  const refuse = (what) => {
-    if (mode === 'enforce') throw Object.assign(new Error(`[lootless] lockdown: ${what} is refused`), { code: 'ERR_LOOTLESS_LOCKDOWN' });
-    report(log, what);
+  const refuse = (what, fix, see = SEE.inProcess) => {
+    if (mode === 'enforce') throw refusal(what, fix, see);
+    report(log, what, fix, see);
   };
   const deniedName = (id) => {
     if (!strict) return null; // module refusals are strict-only; code from URLs is refused always
     const bare = String(id).replace(/^node:/, '');
     return DENIED_MODULES.has(bare) && !allowModules.has(bare) ? bare : null;
   };
-  const always = (what) => {
-    throw Object.assign(new Error(`[lootless] lockdown: ${what} is refused`), { code: 'ERR_LOOTLESS_LOCKDOWN' });
+  const always = (what, fix) => {
+    throw refusal(what, fix, SEE.inProcess);
   };
   // Directories the app may write (lootless-start passes them): a module there could have been planted by a file-write bug
   // compared by canonical names: on Windows ./DATA and ./data, or a short name, are the same folder
@@ -280,18 +289,18 @@ function denyLoads(allowModules, mode, log, strict) {
   module.registerHooks({
     resolve(specifier, context, next) {
       const bare = deniedName(specifier);
-      if (bare) refuse(`loading ${bare} after startup (import it before app.listen(), or list it in lockdown: { allowModules })`);
+      if (bare) refuse(`loading ${bare} after startup`, `import ${bare} at the top of the app, before app.listen()${FIX_LINE}or lockdown: { strict: true, allowModules: ['${bare}'] } in createApp`);
       const scheme = /^[a-z][a-z0-9+.-]*:/i.exec(specifier)?.[0].toLowerCase();
       // code from URLs: refused in every mode (no app imports those at run time; V8's flag does not stop them)
-      if (scheme && scheme.length > 2 && !ALLOWED_SCHEMES.has(scheme)) always(`loading code from a ${scheme} URL`);
+      if (scheme && scheme.length > 2 && !ALLOWED_SCHEMES.has(scheme)) always(`loading code from a ${scheme} URL`, 'load code from files of the project; there is no exception for this');
       const resolved = next(specifier, context);
       if (resolved?.url?.startsWith('file:')) {
         const u = new URL(resolved.url);
         // a query or hash loads a file again as a new module: the app entry re-run, a module evaluated twice
-        if (u.search || u.hash) refuse('loading a file URL with a query or hash after startup');
+        if (u.search || u.hash) refuse('loading a file URL with a query or hash after startup', 'import the file without ?query or #hash (reloading a module after startup is not allowed)');
         if (writable.length) {
           const file = canon(fileURLToPath(u));
-          if (writable.some((d) => inside(file, d))) always(`loading code from a writable directory (${file})`);
+          if (writable.some((d) => inside(file, d))) always(`loading code from a writable directory (${file})`, 'keep modules out of the folders in allow.write: the app writes data there, not code');
         }
       }
       return resolved;
@@ -303,7 +312,7 @@ function denyLoads(allowModules, mode, log, strict) {
     for (const name of ['registerHooks', 'register']) {
       if (typeof module[name] !== 'function') continue;
       define(module, name, function () {
-        refuse(`module.${name} after startup`);
+        refuse(`module.${name} after startup`, `call module.${name}() before app.listen()`);
       });
     }
     module.syncBuiltinESMExports(); // named imports of node:module see the replacements too
@@ -313,7 +322,7 @@ function denyLoads(allowModules, mode, log, strict) {
   if (typeof getBuiltin === 'function') {
     define(process, 'getBuiltinModule', function getBuiltinModule(id) {
       const bare = deniedName(id);
-      if (bare) refuse(`loading ${bare} after startup (getBuiltinModule)`);
+      if (bare) refuse(`loading ${bare} after startup (getBuiltinModule)`, `import ${bare} at the top of the app, before app.listen()${FIX_LINE}or lockdown: { strict: true, allowModules: ['${bare}'] } in createApp`);
       return getBuiltin.call(process, id);
     });
   }
@@ -349,8 +358,10 @@ export function limitAddons(packages, root, mode = 'enforce', log = null) {
   const original = process.dlopen;
   define(process, 'dlopen', function dlopen(...args) {
     if (installedAddon(args[1])) return original.apply(process, args);
-    if (mode === 'enforce') throw new Error(`[lootless] lockdown: native addon ${String(args[1]).slice(0, 200)} is not from a package in allow.addons of the policy`);
-    report(log, `native addon ${String(args[1]).slice(0, 200)} loaded, not from a package in allow.addons`);
+    const pkg = packageFromPath(args[1]);
+    const fix = pkg ? `add { "package": "${pkg}", "reason": "what it is for" } to allow.addons in lootless.policy.json` : 'install the addon as a package in node_modules and name it in allow.addons of lootless.policy.json';
+    if (mode === 'enforce') throw Object.assign(new Error(withHint(`[lootless] lockdown: native addon ${String(args[1]).slice(0, 200)} is not from a package in allow.addons of the policy`, fix, SEE.policy)), { code: 'ERR_LOOTLESS_LOCKDOWN' });
+    report(log, `native addon ${String(args[1]).slice(0, 200)} loaded, not from a package in allow.addons`, fix, SEE.policy);
     return original.apply(process, args);
   });
 }
@@ -365,8 +376,9 @@ function denyNative(mode, log) {
         // An addon installed in node_modules may still load (better-sqlite3 loads its binary on first use, after
         // startup). Planting one there takes writing to node_modules, which read-only code and lootless-start prevent.
         if (name === 'dlopen' && installedAddon(args[1])) return original.apply(process, args);
-        if (mode === 'enforce') throw new Error(`[lootless] lockdown: process.${name} is disabled`);
-        report(log, `process.${name} called`);
+        const fix = name === 'dlopen' ? 'install the addon as a package: addons in node_modules load (require it as usual)' : `process.${name} is a Node internal; use the public API that does the same`;
+        if (mode === 'enforce') throw Object.assign(new Error(withHint(`[lootless] lockdown: process.${name} is disabled`, fix, SEE.inProcess)), { code: 'ERR_LOOTLESS_LOCKDOWN' });
+        report(log, `process.${name} called`, fix, SEE.inProcess);
         return original.apply(process, args);
       },
     }[name]);
@@ -395,8 +407,9 @@ function denyNative(mode, log) {
   const checkUsr1 = (pid, signal) => {
     const usr1 = signal === 'SIGUSR1' || (SIGUSR1 !== undefined && typeof signal !== 'string' && Number(signal) === SIGUSR1) || (SIGUSR1 !== undefined && typeof signal === 'string' && signal.trim() !== '' && Number(signal) === SIGUSR1);
     if (!usr1 || !(Number(pid) <= 0 || Number(pid) === process.pid)) return;
-    if (mode === 'enforce') throw new Error('[lootless] lockdown: activating the inspector is disabled');
-    report(log, 'SIGUSR1 sent to this process');
+    const fix = 'start Node with --inspect while developing; the inspector cannot be turned on at run time';
+    if (mode === 'enforce') throw Object.assign(new Error(withHint('[lootless] lockdown: activating the inspector is disabled', fix, SEE.inProcess)), { code: 'ERR_LOOTLESS_LOCKDOWN' });
+    report(log, 'SIGUSR1 sent to this process', fix, SEE.inProcess);
   };
   const realKill = process.kill;
   const rawKill = process._kill;

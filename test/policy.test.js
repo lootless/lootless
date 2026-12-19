@@ -470,7 +470,10 @@ describe('[policy] lootless.codegen.lock: only code that was recorded is generat
     const dir = project(files);
     try {
       const r = await run(dir, 'return 1');
-      assert.match(r.out, /^refused: .*not in lootless\.codegen\.lock.*--codegen record/, r.err);
+      assert.match(r.out, /^refused: .*not in lootless\.codegen\.lock \(sha256 [0-9a-f]{12}\)\n {2}fix: if the app generated it .*npx lootless-start --codegen record app\.js/, r.err);
+      // a source built from input is named as an injection, not something to record
+      assert.match(r.out, /\n {7}if it was built from input .*it is an injection: do not record it/);
+      assert.match(r.out, /\n {2}see: https:\/\/github\.com\/lootless\/lootless#code-generation-for-named-packages-lootlesscodegenlock$/m);
       assert.match(r.err, /no lootless\.codegen\.lock/);
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -506,6 +509,7 @@ describe('[policy] lootless.codegen.lock: only code that was recorded is generat
       const r = await run(dir, 'return 5', '--codegen', 'report');
       assert.equal(r.out.trim(), '5', r.err);
       assert.match(r.err, /code generation \(report\): a source from gen is not in lootless\.codegen\.lock/);
+      assert.match(r.err, /\n {2}fix: record what the app generates: npx lootless-start --codegen record app\.js/);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

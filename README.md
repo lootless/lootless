@@ -64,6 +64,8 @@ Failing closed should cost one restart, not one per setting. `createApp`, each r
 
 `error.problems` holds the same list as `{ message, fix }` objects.
 
+Refusals at run time (lockdown, egress, code generation) end the same way: a `fix:` line with what to change, in report mode too, and a `see:` link to the section of this README that explains it.
+
 ## Attacks blocked by default
 
 | Attack | Defense |
@@ -135,6 +137,8 @@ npx lootless-start --allow-write ./data app.js     # --allow-code-generation, --
 
 The project is the outermost folder above the app with a `package.json` and `node_modules` or a lockfile (a workspace root), never the home folder or a filesystem root; it is printed at startup, and `--root` sets it. A directory the app may write, it may read. Permission options in `NODE_OPTIONS` are ignored.
 
+### The policy file: `lootless.policy.json`
+
 **`lootless.policy.json`** is where an app declares what it needs beyond that, each with a reason. Every protection stays on; the policy lists only exceptions, so a reviewer reads one file to see what the app may do, and a pull request that widens it changes that file. `lootless-start`, lockdown, and `lootless-check` read it from the project root, and when it exists it is the only source of exceptions (`lootless-start` refuses its `--allow-*` options).
 
 ```json
@@ -157,6 +161,8 @@ The project is the outermost folder above the app with a `package.json` and `nod
 
 The policy is read from the project root only: a copy in a folder below it, which the app might have written, is ignored. Unknown keys, a missing reason, and paths that do not exist stop the app before it starts, naming the field. Paths are compared by their canonical names (case and Windows short names resolved). A write path may not hold code: the project root, `package.json`, `node_modules`, the entry file or a folder above it, or a package (a folder with a `package.json` or `node_modules`, up to four levels down). Native addons load only from the packages under `allow.addons`, from the app's first line: a package installed under `node_modules/<name>`, not a folder of that name inside another package. `allow.worker` lets the app start worker threads (`createTemplates` needs it). Their code must be a file, as for other modules: a worker from a string (`eval: true`), from a `data:` or `http:` URL, or from a directory the app may write is refused from the app's first line.
 
+### Templates compiled ahead of time: `lootless-build`
+
 **Compile templates when the app is built: `lootless-build`.** A template engine generates code only to compile templates, and templates can be compiled before the app runs. Then no package needs code generation, and V8's refusal covers the whole process with no exception:
 
 ```sh
@@ -172,6 +178,8 @@ views.render('emails/welcome', { name });    // or directly
 
 The compiled module renders exactly what the engine renders: [`test/compat/build.test.js`](test/compat/build.test.js) compares the output of all four engines, with includes, layouts, and escaping, in a process that refuses code generation. ejs and pug templates render without the engine; handlebars and nunjucks use their runtimes, which generate no code, and the module exports `handlebars` and `env` for helpers and filters. `--options` passes compiler options (ejs `async`, `delimiter`; pug `pretty`). Schemas compile ahead of time the same way, with [Ajv's standalone code](https://ajv.js.org/standalone.html) and fastify's standalone validator and serializer compilers. Code generated from what an app is given at run time cannot be compiled ahead of time: fastify's router (`find-my-way`) builds functions from the routes, and better-sqlite3 builds row objects from a query's columns. For that, there is the policy:
 
+### Code generation for named packages: `lootless.codegen.lock`
+
 **Code generation for named packages, of recorded code only.** V8 keeps refusing `eval` and `Function` for the whole process. Each package under `allow.codeGeneration` gets, as its modules load, the `Function` of a separate realm, and that realm compiles a string only when its hash is in `lootless.codegen.lock`, next to the policy. A template engine, a schema compiler, or a router generates the same source from the same template, schema, or routes, so the app records what it generates and the lock pins it:
 
 ```sh
@@ -184,6 +192,8 @@ A template injection in an allowed engine (`<%= process.env.SECRET %>`, `<%= thi
 Inside the realm, generated code sees that realm's globals, not Node's: there is no `process`, `require`, or `Buffer`, and `import()` is refused (in code that was not recorded, before it compiles: Node would reject it with an error of the main realm). The realm's global bindings cannot be replaced and its built-ins are frozen, and `Error.prepareStackTrace` gets call sites without their receivers. Lootless's own hooks and checks use built-ins and Node functions (`crypto.hash`, `fs.realpathSync`) captured at startup, so they do not change if another one does. Worker threads get the same preload (native addons only from `allow.addons`; code generation enforced). A package linked into `node_modules` from elsewhere (a workspace) does not get the realm, since Node loads it from where it really is: install it, or compile its templates ahead of time. This limits what recorded code can do, and what code that reached the realm anyway could do (under `--codegen report`), but the realm is not a sandbox. Objects the app passes in, such as a template's data and helpers, lead to the main realm's built-ins, and code that reached the realm could change those for the rest of the app. From a function of the app written in sloppy mode (CommonJS without `'use strict'`), it can also follow `.caller` to that function's arguments. The lock is what keeps such code out.
 
 `eval` inside generated code is indirect: it sees globals, not the generated function's locals. Name the packages that call `Function`, which may be a dependency (fastify's router, `find-my-way`; pug's `promise`); the error's stack shows which. With such a policy and a recorded lock, every library in the table above works except lodash's `_.template`, which takes `Function` from `globalThis`; `allow.codeGenerationEverywhere` is the whole-process exception, for that. Objects made by generated code belong to the realm: a better-sqlite3 row is a plain object, but `row instanceof Object` is false, and a refusal is the realm's `EvalError`, so check `e.name`.
+
+### Templates compiled at run time: `createTemplates`
 
 **Templates compiled at run time: `createTemplates`.** For a views folder without a build step, or templates that users write, the engine can run outside the app's process entirely. It runs in a worker, inside a sealed realm that has no Node and no object of the app:
 
@@ -199,6 +209,8 @@ The engine and its dependencies are loaded into the realm file by file, with Nod
 Each distinct string template gets a realm of its own, so one cannot see what another left; up to `maxStrings` (one per 8MB of `memoryMb`) are kept. A render that runs past `timeoutMs` (1000), or a worker that goes over `memoryMb` (64), fails that render alone, and the worker is replaced; past `maxQueue` (256) renders waiting, a render fails at once. The worker itself is built as if a template could get out of its realm: it can turn no string into code, and its built-ins are frozen. [`test/templates.test.js`](test/templates.test.js) attacks a realm with `fs` in hand, and [`test/compat/templates.test.js`](test/compat/templates.test.js) runs ejs and pug payloads.
 
 Each engine renders exactly what it renders in the app, with includes, layouts, and partials; the compat suite compares all four. With ejs, a render costs about 0.15ms more than in the app (0.2ms against 0.05ms for a page with two includes). The first render costs about 130ms, to start the worker and load the engine, and the first render of a new string template about 9ms, for its realm. Under `lootless-start`, declare `allow.worker`. Helpers and filters written as functions in the app do not reach the realm, and ejs async templates are not supported. The worker shares the process, so it is not a boundary against a bug in V8; for that, use `iso.transformer()` on the wasm tier.
+
+### In the process: `app.listen()`
 
 **`app.listen()`** locks the process down too, with what no ordinary library does at run time and V8's flag does not cover: nothing can be added to JavaScript's or Node's built-in prototypes (`Object.prototype`, `Array.prototype`, `Buffer`, `EventEmitter`, streams, `URL`, `Headers`, `Intl`, ...), so a polluting merge fails instead of planting a gadget; code is not loaded from `data:` or `http:` URLs, from a file URL with a query or hash (which re-runs a module), or from a directory `lootless-start` lets the app write; `Module.prototype._compile` does not compile strings; and a worker's code is a file, not a string, a `data:` or `http:` URL, or a file in such a directory. `vm` is not refused, since some libraries use it at run time (`lootless-check` finds it in your code), but where eval and `Function` are refused (under `lootless-start`, or strict), a context made with `vm` refuses them too: Node otherwise allows them in every new context, whatever V8's flag says. Overriding an inherited method on your own objects still works; replacing an existing member such as `toString` through pollution is not refused, and only breaks things. `lockdown: false` turns it off.
 
