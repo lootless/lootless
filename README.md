@@ -1,6 +1,9 @@
-# Lootless
-
-> **Get breached. Lose nothing.**
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/lootless/lootless/main/.github/assets/hero-dark.png">
+    <img src="https://raw.githubusercontent.com/lootless/lootless/main/.github/assets/hero-light.png" alt="Lootless. Get breached. Lose nothing. A secure-by-default web framework and isolation layer for Node.js." width="100%">
+  </picture>
+</h1>
 
 **A secure-by-default web framework and isolation layer for Node.js.** No npm dependencies (Node ≥ 24). The wasm tier ships a QuickJS engine built reproducibly from pinned sources ([`wasm/build.sh`](wasm/build.sh)); CI rebuilds it and fails if the committed binary differs.
 
