@@ -109,11 +109,29 @@ export function secretScanner({ secrets = [], fromEnv = true, env = process.env 
 
 const isPlain = (v) => v !== null && typeof v === 'object' && (Object.getPrototypeOf(v) === Object.prototype || Object.getPrototypeOf(v) === null);
 
-/** A copy of a plain object (inside an error) with its strings redacted, a few levels deep. */
-function redactPlain(obj, scanner, depth) {
-  if (depth > 5) return obj;
-  const out = {};
-  for (const [k, v] of Object.entries(obj)) out[k] = typeof v === 'string' ? scanner.redact(v) : isPlain(v) ? redactPlain(v, scanner, depth + 1) : v;
+// how much of a logged object is looked at: deeper than MAX_DEPTH, or past MAX_NODES values in one call, a value is
+// logged as '[not inspected]' rather than passed through unredacted
+const MAX_DEPTH = 6;
+const MAX_NODES = 10_000;
+
+/**
+ * A copy of a plain object or array with its strings redacted (errors inside it as redactError does), circular
+ * references kept as such. Class instances other than errors (a Map, a Buffer, a Date) are passed as they are.
+ */
+function redactPlain(obj, scanner, depth, budget = { left: MAX_NODES }, seen = new Map()) {
+  if (seen.has(obj)) return seen.get(obj);
+  if (depth > MAX_DEPTH || budget.left <= 0) return '[not inspected]';
+  const out = Array.isArray(obj) ? [] : isPlain(obj) && Object.getPrototypeOf(obj) === null ? Object.create(null) : {};
+  seen.set(obj, out);
+  const keys = Array.isArray(obj) ? obj.keys() : Object.keys(obj);
+  for (const k of keys) {
+    if (--budget.left < 0) {
+      out[k] = '[not inspected]';
+      continue;
+    }
+    const v = obj[k];
+    out[k] = typeof v === 'string' ? scanner.redact(v) : v instanceof Error ? redactError(v, scanner, depth + 1) : isPlain(v) || Array.isArray(v) ? redactPlain(v, scanner, depth + 1, budget, seen) : v;
+  }
   return out;
 }
 
@@ -129,7 +147,7 @@ function redactError(err, scanner, depth = 0) {
       let v = d.value;
       if (typeof v === 'string') v = scanner.redact(v);
       else if (v instanceof Error) v = redactError(v, scanner, depth + 1);
-      else if (isPlain(v)) v = redactPlain(v, scanner, depth + 1); // e.g. axios: err.config.headers.Authorization
+      else if (isPlain(v) || Array.isArray(v)) v = redactPlain(v, scanner, depth + 1); // e.g. axios: err.config.headers.Authorization
       else if (key === 'errors' && Array.isArray(v)) v = v.map((e) => (e instanceof Error ? redactError(e, scanner, depth + 1) : e));
       d.value = v;
     }
@@ -139,11 +157,12 @@ function redactError(err, scanner, depth = 0) {
 }
 
 /**
- * A logger whose string arguments, and errors (message, stack, string properties, causes), have secrets replaced.
- * Other objects are passed through unchanged. child() loggers are wrapped too.
+ * A logger whose string arguments, errors (message, stack, string properties, causes), and plain objects and arrays
+ * (their strings, a bounded depth and size) have secrets replaced. Class instances are passed through. child()
+ * loggers are wrapped too.
  */
 export function redactingLogger(logger, scanner) {
-  const clean = (a) => (typeof a === 'string' ? scanner.redact(a) : a instanceof Error ? redactError(a, scanner) : a);
+  const clean = (a) => (typeof a === 'string' ? scanner.redact(a) : a instanceof Error ? redactError(a, scanner) : isPlain(a) || Array.isArray(a) ? redactPlain(a, scanner, 0) : a);
   // The proxy's target is an empty object, not the logger: a frozen logger's methods are non-configurable, and a proxy
   // may not return anything else for those (listen() threw). Every access goes to the real logger.
   return new Proxy(Object.create(null), {

@@ -67,6 +67,27 @@ describe('[secrets] scanner', () => {
     log.level = 'debug';
     assert.equal(base.level, 'debug');
   });
+
+  test('objects and arrays passed to the logger are redacted too: nested, circular, bounded; class instances kept', () => {
+    const lines = [];
+    const log = redactingLogger({ info: (...a) => lines.push(a) }, scanner);
+    const circular = { name: 'cfg', db: { url: `postgres://app:${KEY}@db/app` }, list: [`k=${KEY}`, 1, null], when: new Date(0) };
+    circular.self = circular;
+    log.info({ msg: 'config', config: circular });
+    const [obj] = lines[0];
+    assert.equal(obj.config.db.url, 'postgres://app:[redacted]@db/app');
+    assert.deepEqual(obj.config.list, ['k=[redacted]', 1, null]);
+    assert.equal(obj.config.self, obj.config, 'circular reference kept');
+    assert.ok(obj.config.when instanceof Date);
+    assert.equal(circular.db.url.includes(KEY), true, 'the caller\'s object is not changed');
+    // deeper than 6 levels, or past 10,000 values: not inspected, not passed through
+    let deep = { s: KEY };
+    for (let i = 0; i < 10; i++) deep = { deep };
+    log.info(deep);
+    assert.doesNotMatch(JSON.stringify(lines[1][0]), new RegExp(KEY));
+    log.info(Array.from({ length: 20_000 }, () => KEY));
+    assert.doesNotMatch(JSON.stringify(lines[2][0]), new RegExp(KEY));
+  });
 });
 
 describe('[secrets] in an app', () => {
