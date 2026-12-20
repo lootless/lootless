@@ -13,7 +13,7 @@ import { RateLimiter, positiveInt, checkKeys, normalizeIp } from './ratelimit.js
 import { serveStatic } from './static.js';
 import { unvalidated } from './unvalidated.js';
 import { lockdown } from './lockdown.js';
-import { guardEgress } from './egress.js';
+import { guardEgress, egressInCode } from './egress.js';
 import { secretScanner, redactingLogger } from './secrets.js';
 import { hostChecks } from './hostcheck.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -876,12 +876,19 @@ function secretsPlan(option, env) {
 /**
  * Where listen() lets this process connect (src/egress.js). Default: metadata and link-local addresses refused in
  * production, reported in development, nothing in test. { allow } refuses everything else too. false turns it off.
+ * With a lootless.policy.json, the destinations come from its allow.egress, and allow / allowMetadata here are refused.
  */
 function egressPlan(option, env) {
   if (option === false) return null;
   if (option !== undefined && option !== true && (option === null || typeof option !== 'object' || Array.isArray(option))) throw new TypeError('[lootless] egress must be true, false, or { allow }');
   const extra = typeof option === 'object' ? option : {};
   checkKeys('egress', extra, EGRESS_KEYS);
+  try {
+    egressInCode(extra);
+  } catch (e) {
+    if (!e.policyFix) throw e;
+    throw new ConfigError('createApp', [{ message: `egress: this app has ${e.policyFile}, so its egress destinations go there, each with a reason`, fix: `in "allow" of lootless.policy.json: ${e.policyFix.join(', ')}; and remove egress.allow / allowMetadata here` }]);
+  }
   if (env === 'test' && option !== true) return null;
   if (extra.allowMetadata !== undefined && typeof extra.allowMetadata !== 'boolean') throw new TypeError('[lootless] egress.allowMetadata must be a boolean');
   return { mode: env === 'development' && option !== true ? 'report' : 'enforce', allow: extra.allow, allowMetadata: extra.allowMetadata === true };

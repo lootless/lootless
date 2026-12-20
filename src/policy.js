@@ -14,7 +14,9 @@
 //       "codeGeneration": [{ "package": "ejs", "reason": "templates compiled at run time" }],
 //       "childProcess": { "reason": "image conversion with an external tool" },
 //       "worker":       { "reason": "CPU-heavy reports off the event loop" },
-//       "proto":        { "reason": "an old library reads __proto__" }
+//       "proto":        { "reason": "an old library reads __proto__" },
+//       "egress":       [{ "to": "api.stripe.com:443", "reason": "payments" }, { "to": "10.0.0.0/8:5432", "reason": "the database" }],
+//       "egressMetadata": { "reason": "the AWS SDK takes credentials from the instance role" }
 //     },
 //     "check": {
 //       "ignore": [{ "rule": "dynamic-load", "path": "src/i18n/**", "reason": "locales from a fixed list" }]
@@ -25,12 +27,16 @@
 // to it and compared by their canonical names (case and Windows short names resolved). A write path may not hold
 // code: the project root, package.json, node_modules, the entry file or a folder above it, or a package (a folder
 // with a package.json or node_modules in it); code the app can write is code an attacker can plant.
+//
+// allow.egress is the other way round: without it the app may connect anywhere but cloud metadata; with it, only to
+// the destinations listed (src/egress.js). createApp and guardEgress take it from here when a policy exists.
 import { readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { projectRoot, isTop } from './project.js';
 import { StringPrototypeSplit, StringPrototypeStartsWith, FsRealpathSyncNative } from './primordials.js';
 import { LOCK_FILE } from './codegen-lock.js';
 import { ConfigError, didYouMean } from './errors.js';
+import { parseEgressEntry } from './egress-entry.js';
 
 export const POLICY_FILE = 'lootless.policy.json';
 const PACKAGE_NAME = /^(@[a-z0-9][\w.-]*\/)?[a-z0-9][\w.-]*$/;
@@ -227,7 +233,7 @@ export function loadPolicy(file, { entry } = {}) {
   only(raw, '', ['$schema', 'version', 'allow', 'check']);
   if (raw.version !== 1) note('version', 'must be 1', '"version": 1');
   const allow = section(() => object(raw.allow ?? {}, 'allow')) ?? {};
-  only(allow, 'allow', ['write', 'read', 'addons', 'codeGeneration', 'codeGenerationEverywhere', 'childProcess', 'worker', 'proto']);
+  only(allow, 'allow', ['write', 'read', 'addons', 'codeGeneration', 'codeGenerationEverywhere', 'childProcess', 'worker', 'proto', 'egress', 'egressMetadata']);
   const check = section(() => object(raw.check ?? {}, 'check')) ?? {};
   only(check, 'check', ['ignore']);
 
@@ -243,6 +249,17 @@ export function loadPolicy(file, { entry } = {}) {
     childProcess: section(() => switchEntry(allow.childProcess, 'allow.childProcess')),
     worker: section(() => switchEntry(allow.worker, 'allow.worker')),
     proto: section(() => switchEntry(allow.proto, 'allow.proto')),
+    // null: no list (anywhere but metadata); [] refuses every destination
+    egress: allow.egress === undefined ? null : (section(() => list(allow.egress, 'allow.egress', (e, w) => {
+      only(e, w, ['to', 'reason']);
+      try {
+        parseEgressEntry(e.to);
+      } catch (err) {
+        fail(w, `"to" ${err.message}`, '"to": "api.example.com:443"   (a host, *.domain, IP, or CIDR range, with an optional port)');
+      }
+      return { to: e.to.trim(), reason: reason(e, w) };
+    })) ?? []),
+    egressMetadata: section(() => switchEntry(allow.egressMetadata, 'allow.egressMetadata')),
     ignore: section(() => list(check.ignore, 'check.ignore', (e, w) => {
       only(e, w, ['rule', 'path', 'reason']);
       if (typeof e.rule !== 'string' || !/^[a-z-]+$/.test(e.rule)) fail(w, 'needs a "rule" (a lootless-check rule name)', '"rule": the rule name lootless-check printed, such as "eval"');
@@ -254,6 +271,19 @@ export function loadPolicy(file, { entry } = {}) {
 
   finish();
   return policy;
+}
+
+let current;
+/**
+ * The policy of the running app, loaded once: the one lootless-start named (LOOTLESS_POLICY), else the one in the
+ * project of the entry file (process.argv[1]), so that `node app.js` follows it too; null when there is none. Throws
+ * PolicyError when it is invalid.
+ */
+export function appPolicy() {
+  if (current !== undefined) return current;
+  const file = process.env.LOOTLESS_POLICY || (process.argv[1] ? findPolicy(process.argv[1]) : null);
+  current = file ? loadPolicy(file) : null;
+  return current;
 }
 
 /** A policy glob ('src/**', 'src/*.js', 'a/b.js') as a test on a path relative to the policy folder. */

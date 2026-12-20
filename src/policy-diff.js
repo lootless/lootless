@@ -19,7 +19,11 @@ const SWITCHES = [
   { at: ['allow', 'childProcess'], says: 'the app may start processes' },
   { at: ['allow', 'worker'], says: 'the app may start worker threads' },
   { at: ['allow', 'proto'], says: '__proto__ is no longer refused' },
+  { at: ['allow', 'egressMetadata'], says: 'the app may connect to cloud metadata addresses (they hand out the instance\'s credentials)' },
 ];
+
+// allow.egress is a list the other way round: without it, the app may connect anywhere but cloud metadata
+const EGRESS = { at: ['allow', 'egress'], key: (e) => e?.to, says: (k) => `may connect to ${k}` };
 
 const get = (o, at) => at.reduce((v, k) => (v && typeof v === 'object' ? v[k] : undefined), o);
 const reasonOf = (e) => (e && typeof e === 'object' && typeof e.reason === 'string' ? e.reason : '');
@@ -47,6 +51,22 @@ export function policyChanges(before, after) {
     }
     for (const [k, e] of a) if (!b.has(k)) narrowed.push({ section, says: says(k), reason: reasonOf(e) });
   }
+  {
+    const section = EGRESS.at.join('.');
+    const a = get(before, EGRESS.at);
+    const b = get(after, EGRESS.at);
+    if (a === undefined && b !== undefined) narrowed.push({ section, says: 'the app may connect only to the destinations in allow.egress (it could connect anywhere but cloud metadata)', reason: '' });
+    else if (a !== undefined && b === undefined) widened.push({ section, says: 'the app may connect anywhere but cloud metadata (allow.egress removed, which listed the only destinations)', reason: '' });
+    else if (a !== undefined) {
+      const ka = keyed(a, EGRESS.key);
+      const kb = keyed(b, EGRESS.key);
+      for (const [k, e] of kb) {
+        if (!ka.has(k)) widened.push({ section, says: EGRESS.says(k), reason: reasonOf(e) });
+        else if (reasonOf(ka.get(k)) !== reasonOf(e)) changed.push({ section, says: EGRESS.says(k), reason: reasonOf(e), was: reasonOf(ka.get(k)) });
+      }
+      for (const [k, e] of ka) if (!kb.has(k)) narrowed.push({ section, says: EGRESS.says(k), reason: reasonOf(e) });
+    }
+  }
   for (const { at, says } of SWITCHES) {
     const section = at.join('.');
     const a = get(before, at);
@@ -57,7 +77,7 @@ export function policyChanges(before, after) {
   }
   // a section this version does not know (a newer policy): shown, so that nothing widens unseen
   for (const top of ['allow', 'check']) {
-    const known = new Set([...LISTS, ...SWITCHES].filter((x) => x.at[0] === top).map((x) => x.at[1]));
+    const known = new Set([...LISTS, ...SWITCHES, EGRESS].filter((x) => x.at[0] === top).map((x) => x.at[1]));
     const names = new Set([...Object.keys(get(before, [top]) ?? {}), ...Object.keys(get(after, [top]) ?? {})]);
     for (const name of names) {
       if (known.has(name)) continue;
