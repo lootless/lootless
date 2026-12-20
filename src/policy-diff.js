@@ -105,7 +105,7 @@ export function lockChanges(before, after, sourceOf = null) {
       const entry = by.get(pkg) ?? { package: pkg, sources: 0, files: [], unreadable: [] };
       entry.sources++;
       if (sourceOf) {
-        const state = sourceOf(h);
+        const state = sourceOf(h, pkg);
         if (state === 'ok') entry.files.push(`lootless.codegen.sources/${h}.txt`);
         else entry.unreadable.push({ hash: h, state });
       }

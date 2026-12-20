@@ -80,49 +80,84 @@ export function hashCanonical(kind, args) {
 // ── The recorded sources: lootless.codegen.sources/<hash>.txt, one file per hash, for a reviewer to read ──
 //
 // The lock holds hashes; a hash says nothing to a reviewer. --codegen record also writes each new source as text:
-// the package, the kind of function, and each argument (the last is the body), each after a line with its length, so
-// that the file is read as it is written and the hash can be computed from it again (lootless-check --since does, and
-// names a new hash whose file is missing or does not match). The markers of the project root show as {{ROOT:form}}.
+// the package, the kind of function, then each parameter and the body, each after a line with its number of lines,
+// every line of content prefixed with "| " (so that no content can read as a header), so that the file is read as it
+// is written and the hash can be computed from it again (lootless-check --since does). What a reviewer could not see
+// is shown: the project root as {{ROOT:form}}, and control, line-separator, bidi, and invisible characters as
+// {{U+XXXX}}; a literal "{{" as "{{!". A file holding any of those characters raw is not a source (it could show one
+// thing and hash to another, or show as binary in a diff). Carriage returns are ignored (a checkout may add them).
 // Text, not .js: tools that read a project's .js files (TypeScript, linters, bundlers) leave it alone.
 
 export const SOURCES_DIR = 'lootless.codegen.sources';
-// "{{" in a source is written "{{!" first, so that only a marker reads as {{ROOT:...}}, and the text goes back exactly
-const SHOWN = (m) => StringPrototypeReplaceAll(StringPrototypeReplaceAll(StringPrototypeReplaceAll(m, '{{', '{{!'), '\u0000ROOT:', '{{ROOT:'), '\u0000', '}}');
-const HIDDEN = (t) => t.replace(/\{\{ROOT:([^}\n]{1,16})\}\}/g, '\u0000ROOT:$1\u0000').replaceAll('{{!', '{{');
+// what is escaped as {{U+XXXX}}: C0 controls but \n and \t, DEL and C1, zero-width and bidi controls, line and
+// paragraph separators, the byte-order mark
+const UNSEEN = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g;
+const UNSEEN_RAW = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/;
+const hex = (c) => `{{U+${c.charCodeAt(0).toString(16).toUpperCase().padStart(4, '0')}}}`;
+
+/** A canonical argument as the file shows it. */
+function shown(arg) {
+  let t = StringPrototypeReplaceAll(arg, '{{', '{{!');
+  // the root markers (\0ROOT:form\0) first, then every other character a reader would not see
+  t = t.replace(/\u0000ROOT:([^\u0000\n]{1,16})\u0000/g, '{{ROOT:$1}}');
+  return t.replace(UNSEEN, hex);
+}
+/** A shown argument back to the canonical one: one pass, so that no replacement is read again. */
+function hidden(t) {
+  return t.replace(/\{\{ROOT:([^}\n]{1,16})\}\}|\{\{U\+([0-9A-F]{4,6})\}\}|\{\{!/g, (m, root, code) => (root !== undefined ? `\u0000ROOT:${root}\u0000` : code !== undefined ? String.fromCodePoint(parseInt(code, 16)) : '{{'));
+}
 
 /** The text of one recorded source. */
 export function sourceText(hash, pkg, kind, args) {
-  const shown = [];
-  for (let i = 0; i < args.length; i++) shown.push(SHOWN(args[i]));
   let out = `lootless.codegen.lock source ${hash}\npackage: ${pkg}\nkind: ${kind}\n`;
-  for (let i = 0; i < shown.length; i++) out += `--- ${i === shown.length - 1 ? 'body' : `parameter ${i + 1}`} (${shown[i].length} characters) ---\n${shown[i]}\n`;
+  for (let i = 0; i < args.length; i++) {
+    const lines = shown(args[i]).split('\n');
+    out += `--- ${i === args.length - 1 ? 'body' : `parameter ${i + 1}`} (${lines.length} line${lines.length === 1 ? '' : 's'}) ---\n`;
+    for (const line of lines) out += `| ${line}\n`;
+  }
   return out;
 }
 
 /** { hash, package, kind, args } from a source file's text, or null when it is not one. */
-export function parseSourceText(text) {
+export function parseSourceText(input) {
+  const text = String(input).replace(/\r/g, '');
+  if (UNSEEN_RAW.test(text)) return null;
   const head = /^lootless\.codegen\.lock source ([0-9a-f]{64})\npackage: ([^\n]*)\nkind: ([^\n]*)\n/.exec(text);
   if (!head) return null;
+  const rows = text.slice(head[0].length).split('\n');
+  if (rows.at(-1) !== '') return null; // ends with a line break
+  rows.pop();
   const args = [];
-  let at = head[0].length;
-  const PART = /--- (?:body|parameter \d+) \((\d+) characters\) ---\n/y;
-  while (at < text.length) {
-    PART.lastIndex = at;
-    const m = PART.exec(text);
+  let r = 0;
+  let body = false;
+  while (r < rows.length) {
+    if (body) return null; // nothing after the body
+    const m = /^--- (body|parameter (\d+)) \((\d+) lines?\) ---$/.exec(rows[r]);
     if (!m) return null;
-    const start = at + m[0].length;
-    const end = start + Number(m[1]);
-    if (end > text.length || text[end] !== '\n') return null;
-    args.push(HIDDEN(text.slice(start, end)));
-    at = end + 1;
+    // parameters numbered in order, then the body, last
+    if (m[1] === 'body') body = true;
+    else if (Number(m[2]) !== args.length + 1) return null;
+    const n = Number(m[3]);
+    if (n < 1 || r + 1 + n > rows.length) return null;
+    const content = [];
+    for (let k = r + 1; k <= r + n; k++) {
+      if (!rows[k].startsWith('| ')) return null;
+      content.push(rows[k].slice(2));
+    }
+    args.push(hidden(content.join('\n')));
+    r += 1 + n;
   }
+  if (!body) return null;
   return { hash: head[1], package: head[2], kind: head[3], args };
 }
 
-/** Whether a source file's text is the source of its hash (recomputed, not taken from the file's first line). */
-export function sourceMatches(text, hash) {
+/**
+ * Whether a source file's text is the source of its hash (recomputed, not taken from the file's first line), and,
+ * when the lock's package for it is given, names that package.
+ */
+export function sourceMatches(text, hash, pkg) {
   const parsed = parseSourceText(text);
-  return parsed !== null && parsed.hash === hash && hashCanonical(parsed.kind, parsed.args) === hash;
+  return parsed !== null && parsed.hash === hash && (pkg === undefined || parsed.package === pkg) && hashCanonical(parsed.kind, parsed.args) === hash;
 }
 
 /** The lock's sources (hash → package), or null when there is no lock file. Throws on a malformed one. */

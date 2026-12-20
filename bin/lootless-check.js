@@ -222,12 +222,30 @@ function policySince(dir, base, diff) {
     }
   }
   // each new hash should have its source, as text that hashes to it, in lootless.codegen.sources/
-  const sourceOf = (h) => {
+  // the file of a hash: read only as a file of the project (not through a link), and matching the hash and the lock's
+  // package for it
+  const sourceOf = (h, pkg) => {
     const file = path.join(dir, SOURCES_DIR, `${h}.txt`);
-    if (!existsSync(file)) return 'missing';
-    return sourceMatches(readFileSync(file, 'utf8'), h) ? 'ok' : 'mismatch';
+    try {
+      if (!lstatSync(file).isFile()) return 'mismatch';
+    } catch {
+      return 'missing';
+    }
+    return sourceMatches(readFileSync(file, 'utf8'), h, pkg) ? 'ok' : 'mismatch';
   };
-  return { dir, policy, lock: lockChanges(lock(atRef(LOCK_FILE)), lock(now(LOCK_FILE)), sourceOf) };
+  const lockAfter = lock(now(LOCK_FILE));
+  const changes = lockChanges(lock(atRef(LOCK_FILE)), lockAfter, sourceOf);
+  // every source file the change touched, not only those of new hashes: one rewritten for a hash already locked, or
+  // one for a hash that is in no lock, is what a reviewer would otherwise read as the source
+  const sourcesDir = path.join(dir, SOURCES_DIR);
+  for (const f of diff.files) {
+    const rel = path.relative(sourcesDir, f);
+    if (rel.startsWith('..') || path.isAbsolute(rel) || !/^[0-9a-f]{64}\.txt$/.test(rel)) continue;
+    const h = rel.slice(0, 64);
+    const state = lockAfter?.has(h) ? sourceOf(h, lockAfter.get(h)) : 'not in the lock';
+    if (state !== 'ok') policy.widened.push({ section: SOURCES_DIR, says: `${SOURCES_DIR}/${rel} changed and ${state === 'not in the lock' ? 'is for no hash in the lock' : state === 'missing' ? 'is gone' : 'does not match its hash and package'}: do not read it as the source`, reason: '' });
+  }
+  return { dir, policy, lock: changes };
 }
 
 const widened = changes ? changes.policy.widened.length + changes.lock.added.length : 0;

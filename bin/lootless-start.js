@@ -220,18 +220,43 @@ if (learn) {
   env.LOOTLESS_LEARN_ROOT = realpathSync.native(root);
   process.stderr.write('[lootless-start] --learn: the app runs without the permission model or the refusal of code from strings, and what it uses is written down; run your tests through it, not production traffic\n');
 }
+// the pipe's lines: a line is looked for in the new chunk only (not the whole buffer again), and one longer than
+// MAX_LINE is dropped (any process holding the pipe could send one without end)
+const MAX_LINE = 64 * 2 ** 20;
+let partial = [];
+let partialLength = 0;
+let skipping = false;
+function splitLines(chunk) {
+  const out = [];
+  let from = 0;
+  for (let nl = chunk.indexOf('\n'); nl !== -1; nl = chunk.indexOf('\n', from)) {
+    const piece = chunk.slice(from, nl);
+    if (!skipping && partialLength + piece.length <= MAX_LINE) out.push(partial.join('') + piece);
+    partial = [];
+    partialLength = 0;
+    skipping = false;
+    from = nl + 1;
+  }
+  const rest = chunk.slice(from);
+  if (!skipping) {
+    partialLength += rest.length;
+    if (partialLength > MAX_LINE) {
+      skipping = true;
+      partial = [];
+      partialLength = 0;
+    } else if (rest) partial.push(rest);
+  }
+  return out;
+}
 const piped = codegen === 'record' || learn;
 const child = spawn(process.execPath, [...flags, main, ...argv.slice(i + 1)], { stdio: piped ? ['inherit', 'inherit', 'inherit', 'pipe'] : 'inherit', env });
 const learned = [];
 let learnedDone = Promise.resolve();
 if (learn) {
-  let pending = '';
   learnedDone = new Promise((resolve) => {
     child.stdio[3].setEncoding('utf8');
     child.stdio[3].on('data', (chunk) => {
-      pending += chunk;
-      const lines = pending.split('\n');
-      pending = lines.pop();
+      const lines = splitLines(chunk);
       for (const line of lines) {
         const tab = line.indexOf('\t');
         if (tab < 0 || line.slice(0, tab) !== recordKey) continue;
@@ -262,13 +287,10 @@ function writeLearned() {
 const recorded = new Map();
 let recordedDone = Promise.resolve();
 if (codegen === 'record') {
-  let pending = '';
   recordedDone = new Promise((resolve) => {
     child.stdio[3].setEncoding('utf8');
     child.stdio[3].on('data', (chunk) => {
-      pending += chunk;
-      const lines = pending.split('\n');
-      pending = lines.pop();
+      const lines = splitLines(chunk);
       for (const line of lines) {
         const [key, h, pkg, source] = line.split('\t');
         if (key !== recordKey || !/^[0-9a-f]{64}$/.test(h) || !pkg) continue;
@@ -290,16 +312,31 @@ function writeRecorded() {
   let added = 0;
   let written = 0;
   const dir = path.join(policy.dir, SOURCES_DIR);
+  // the folder is the project's, not a link to elsewhere: a link would have this process write where it points
+  let dirOk = true;
+  try {
+    dirOk = !lstatSync(dir).isSymbolicLink() && lstatSync(dir).isDirectory();
+  } catch {
+    mkdirSync(dir, { recursive: true });
+  }
+  if (!dirOk) process.stderr.write(`[lootless-start] --codegen record: ${dir} is not a folder of the project (a link?): no source written\n`);
+  else {
+    // its files are text as written: a checkout that turns \n into \r\n changes nothing the hash covers, but say so
+    const attributes = path.join(dir, '.gitattributes');
+    try {
+      writeFileSync(attributes, '* -text\n', { flag: 'wx' });
+    } catch {}
+  }
   for (const [h, { pkg, text }] of recorded) {
     if (!sources.has(h)) added++;
     sources.set(h, sources.get(h) ?? pkg);
-    // a reviewer reads these: written for every source recorded, kept as they are when already there
-    const file = path.join(dir, `${h}.txt`);
-    if (text !== null && !existsSync(file)) {
-      mkdirSync(dir, { recursive: true });
-      writeFileSync(file, text);
+    // a reviewer reads these: written for every source recorded, kept as they are when already there ('wx' does not
+    // follow a link left at the name, dangling or not)
+    if (text === null || !dirOk) continue;
+    try {
+      writeFileSync(path.join(dir, `${h}.txt`), text, { flag: 'wx' });
       written++;
-    }
+    } catch {}
   }
   if (added) writeFileSync(path.join(policy.dir, LOCK_FILE), lockText(sources));
   if (written) process.stderr.write(`[lootless-start] --codegen record: ${written} source${written === 1 ? '' : 's'} written to ${SOURCES_DIR}/ (review them with the lock)\n`);
