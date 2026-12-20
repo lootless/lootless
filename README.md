@@ -251,7 +251,7 @@ Liquid itself is the model, not LiquidJS: in 2026 alone LiquidJS published 18 ad
 
 [`test/lockdown.test.js`](test/lockdown.test.js) attacks a deliberately vulnerable app (`new Function` on input, `eval`, a constructor chain, a naive deep merge, `import()` of input, `process.binding`): without protection every payload runs; under `lootless-start` with the default lockdown none does.
 
-`lockdown: { strict: true }` adds the same refusals in JavaScript for processes not started by `lootless-start` (`eval` and `Function`, `Module.prototype._compile` on a string, late loads of `child_process`, `cluster`, `vm`, `worker_threads`, `inspector`, module hooks, `process.binding`, `process.dlopen` outside `node_modules`, `process.execve`, and the inspector), enforced in production and reported in development. It is a deny list: it needs updating as Node adds APIs, and code that already runs can use references taken before it (a library holding its own `Function`, such as lodash's `_.template`). Shield and the key server run strict, since they run only Lootless code.
+`lockdown: { strict: true }` adds the same refusals in JavaScript for processes not started by `lootless-start` (`eval` and `Function`, `Module.prototype._compile` on a string, late loads of `child_process`, `cluster`, `vm`, `worker_threads`, `inspector`, module hooks, `process.binding`, `process.dlopen` outside `node_modules`, `process.execve`, and the inspector), enforced in production and reported in development. It is a deny list: it needs updating as Node adds APIs (a surface audit, [`test/lockdown-surface.test.js`](test/lockdown-surface.test.js), fails when the Node in CI exposes one that was not reviewed), and code that already runs can use references taken before it (a library holding its own `Function`, such as lodash's `_.template`). Shield and the key server run strict, since they run only Lootless code.
 
 Code generation is what conflicts with libraries. Measured with 26 common libraries and TypeScript, in CI on every change ([`test/compat`](test/compat)):
 
@@ -672,7 +672,7 @@ Limits: Shield is a filter, not isolation. A vulnerability whose request looks n
 ## Running
 
 ```bash
-npm test          # 599 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
+npm test          # 600 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
 npm run test:os   # Docker: attack suite against a network-less sandbox host (network and memory isolation)
 npm run bench     # isolation performance
 npm run bench:per-request   # per-request isolation: wasm vs cell vs process
