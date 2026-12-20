@@ -17,6 +17,8 @@
 //     unless allowMetadata is set (cloud SDKs that take credentials from the instance) or an allow entry names the
 //     exact address;
 //   - with allow: everything not listed is refused (host names, *.domains, IPs, CIDR ranges, each with an optional port);
+//   - a *.domain entry does not reach private or loopback addresses (an exact name or an IP/CIDR entry does);
+//   - UDP (dgram send and connect) is checked as TCP is;
 //   - Unix sockets and named pipes are not network egress and are not checked.
 //
 // When the app has a lootless.policy.json, the destinations come from it (allow.egress, allow.egressMetadata), each with
@@ -27,6 +29,7 @@ import { parseEgressEntry } from './egress-entry.js';
 import { appPolicy } from './policy.js';
 import net from 'node:net';
 import dns from 'node:dns';
+import dgram from 'node:dgram';
 
 const ALWAYS = new net.BlockList();
 ALWAYS.addSubnet('169.254.0.0', 16, 'ipv4'); // link-local, AWS/GCP/Azure/OCI metadata
@@ -44,6 +47,20 @@ ALWAYS.addSubnet('::a9fe:0', 112, 'ipv6');
 ALWAYS.addAddress('::6464:64c8', 'ipv6');
 ALWAYS.addSubnet('2002:a9fe::', 32, 'ipv6');
 ALWAYS.addAddress('2002:6464:64c8::', 'ipv6');
+
+// Private and loopback ranges: a *.domain entry does not reach them (whoever controls a subdomain controls where it
+// resolves, and could point it at the app's own network); an exact name, chosen by the app's owner, and an IP or CIDR
+// entry do
+const PRIVATE = new net.BlockList();
+PRIVATE.addSubnet('127.0.0.0', 8, 'ipv4');
+PRIVATE.addSubnet('10.0.0.0', 8, 'ipv4');
+PRIVATE.addSubnet('172.16.0.0', 12, 'ipv4');
+PRIVATE.addSubnet('192.168.0.0', 16, 'ipv4');
+PRIVATE.addSubnet('100.64.0.0', 10, 'ipv4'); // shared address space (carrier NAT, some cloud internals)
+PRIVATE.addSubnet('0.0.0.0', 8, 'ipv4');
+PRIVATE.addAddress('::1', 'ipv6');
+PRIVATE.addAddress('::', 'ipv6');
+PRIVATE.addSubnet('fc00::', 7, 'ipv6');
 
 let state = null;
 
@@ -81,7 +98,17 @@ function makePolicy(allow, allowMetadata) {
   const parsed = allow === undefined ? null : parseAllow(allow);
   const portOk = (entryPort, port) => entryPort === null || entryPort === port;
   const ipListed = (ip, port, exactOnly) => parsed?.ranges.some((r) => (!exactOnly || r.exact) && portOk(r.port, port) && (r.list.check(ip, family(ip)) || (ip !== unmap(ip) && r.list.check(unmap(ip), 'ipv4')))) ?? false;
-  const hostListed = (host, port) => parsed?.hosts.some((h) => portOk(h.port, port) && (h.wildcard ? host.endsWith(`.${h.name}`) : host === h.name)) ?? false;
+  // 'exact', 'wildcard', or false: an exact entry wins over a wildcard that also matches
+  const hostListed = (host, port) => {
+    let kind = false;
+    for (const h of parsed?.hosts ?? []) {
+      if (!portOk(h.port, port)) continue;
+      if (!h.wildcard && host === h.name) return 'exact';
+      if (h.wildcard && host.endsWith(`.${h.name}`)) kind = 'wildcard';
+    }
+    return kind;
+  };
+  const isPrivate = (ip) => PRIVATE.check(ip, family(ip)) || (ip !== unmap(ip) && PRIVATE.check(unmap(ip), 'ipv4'));
   const always = (ip) => ALWAYS.check(ip, family(ip)) || (ip !== unmap(ip) && ALWAYS.check(unmap(ip), 'ipv4'));
   return {
     /** Before DNS: a reason to refuse, or null. IP literals are decided here; names are decided per resolved address. */
@@ -90,7 +117,7 @@ function makePolicy(allow, allowMetadata) {
       if (net.isIP(h)) return this.address(h, port, false);
       return null;
     },
-    /** A resolved (or literal) address: a reason to refuse, or null. named: the host name was on the allow list. */
+    /** A resolved (or literal) address: a reason to refuse, or null. named: how the host name was on the allow list. */
     address(ip, port, named) {
       if (always(ip)) {
         // a metadata address only with allowMetadata, or named exactly in allow
@@ -98,6 +125,7 @@ function makePolicy(allow, allowMetadata) {
         return 'a metadata or link-local address';
       }
       if (ipListed(ip, port, false)) return null;
+      if (named === 'wildcard' && isPrivate(ip)) return 'a private or loopback address, reached through a *.domain entry';
       if (parsed && !named) return 'not on egress.allow';
       return null;
     },
@@ -143,7 +171,9 @@ export function guardEgress({ allow, allowMetadata = false, mode = 'enforce', lo
     const target = `${info.host}:${info.port}`;
     const add = policyFile ? `{ "to": "${target}", "reason": "..." } in allow.egress of ${POLICY_NAME}` : `egress: { allow: [..., '${target}'] } in createApp`;
     const fix =
-      info.reason === 'not on egress.allow'
+      info.reason === 'a private or loopback address, reached through a *.domain entry'
+        ? `if the app should reach ${info.address}: name the host exactly, or list the address ('${info.address}' or its range)${FIX_LINE}a name under a *.domain entry resolved to the app's own network: whoever controls that subdomain chooses where it points`
+        : info.reason === 'not on egress.allow'
         ? `if the app should reach it: ${add}${FIX_LINE}if it came from a request (a URL to fetch, a webhook), this refusal is the SSRF defense working`
         : `if the app needs this address (cloud instance credentials): ${policyFile ? `name it exactly, ${add}, or "egressMetadata": { "reason": "..." } in allow` : `name it exactly in egress.allow ('${target}'), or egress: { allowMetadata: true }`}${FIX_LINE}these addresses hand out cloud credentials: the usual target of SSRF`;
     if (mode === 'report') {
@@ -215,7 +245,72 @@ export function guardEgress({ allow, allowMetadata = false, mode = 'enforce', lo
     configurable: false,
     enumerable: false,
   });
+  guardUdp(policy, refuse);
   state = wanted;
+}
+
+/**
+ * UDP (dgram): a datagram goes where send() or connect() says, checked as a TCP connection is. A name is resolved here
+ * (with the socket's family) and the datagram sent to the address that was checked, so that what is checked is what is
+ * reached. A connected socket's send() was checked at connect().
+ */
+function guardUdp(policy, refuse) {
+  const proto = dgram.Socket.prototype;
+  const originalSend = proto.send;
+  const originalConnect = proto.connect;
+  const fail = (socket, callback, err) =>
+    process.nextTick(() => {
+      if (typeof callback === 'function') callback(err);
+      else socket.emit('error', err);
+    });
+  // checks port and address, then calls go(address as checked) or fails
+  const check = (socket, port, address, callback, go) => {
+    const loopback = socket.type === 'udp6' ? '::1' : '127.0.0.1';
+    const host = address === undefined || address === null || address === '' ? loopback : String(address);
+    const p = Number(port);
+    if (net.isIP(host)) {
+      const reason = policy.address(host, p, false);
+      const err = reason ? refuse(socket, { host, address: host, port: p, reason }) : null;
+      return err ? fail(socket, callback, err) : go(address);
+    }
+    const named = policy.named(host, p);
+    dns.lookup(host, { family: socket.type === 'udp6' ? 6 : 4 }, (lookupErr, ip) => {
+      if (lookupErr) return fail(socket, callback, lookupErr);
+      const reason = policy.address(ip, p, named);
+      const err = reason ? refuse(socket, { host, address: ip, port: p, reason }) : null;
+      if (err) return fail(socket, callback, err);
+      go(ip);
+    });
+  };
+  Object.defineProperty(proto, 'send', {
+    value: function send(...args) {
+      // the two forms Node accepts, told apart as Node does: (msg, offset, length, port, address, cb) or (msg, port, address, cb)
+      const [, offset, length, port, address] = args;
+      const long = Boolean(address || (port && typeof port !== 'function'));
+      const portAt = long ? 3 : 1;
+      let addressAt = long ? 4 : 2;
+      if (typeof args[addressAt] === 'function') addressAt = -1; // (msg, port, cb): no address, the loopback
+      const cb = args.find((a, i) => i > portAt && typeof a === 'function');
+      if (args[portAt] === undefined || typeof args[portAt] === 'function') return Reflect.apply(originalSend, this, args); // connected
+      return check(this, args[portAt], addressAt === -1 ? undefined : args[addressAt], cb, (checked) => {
+        if (addressAt !== -1 && checked !== undefined) args[addressAt] = checked;
+        Reflect.apply(originalSend, this, args);
+      });
+    },
+    writable: false,
+    configurable: false,
+    enumerable: false,
+  });
+  Object.defineProperty(proto, 'connect', {
+    value: function connect(port, address, callback) {
+      const cb = typeof address === 'function' ? address : callback;
+      const addr = typeof address === 'function' ? undefined : address;
+      return check(this, port, addr, cb, (checked) => Reflect.apply(originalConnect, this, [port, checked ?? addr, cb].filter((a) => a !== undefined)));
+    },
+    writable: false,
+    configurable: false,
+    enumerable: false,
+  });
 }
 
 const POLICY_NAME = 'lootless.policy.json';

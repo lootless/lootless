@@ -82,15 +82,19 @@ test('[egress] the resolved address is checked, not the name (DNS rebinding), in
 });
 
 test('[egress] allow list: only listed names, wildcards, IPs, ranges, and ports', async () => {
-  const { out } = await scenario({ allow: ['*.example.test', '10.0.0.0/8', 'db.internal:5432'] }, `return {
+  const { out } = await scenario({ allow: ['*.example.test', '10.0.0.0/8', 'db.internal:5432', 'exact.test'] }, `return {
     wildcard: await viaDns('api.example.test', '127.0.0.1', false),
+    exact: await viaDns('exact.test', '127.0.0.1', false),
     apex: await viaDns('example.test', '127.0.0.1', false),
     unlisted: await viaDns('evil.test', '127.0.0.1', false),
     literal: await viaFetch('http://127.0.0.1:' + port + '/'),
     namedButMetadata: await viaDns('api.example.test', '169.254.169.254', false),
     wrongPort: await viaDns('db.internal', '127.0.0.1', false),
   }`);
-  assert.equal(out.wildcard, 'internal data');
+  // a *.domain entry does not reach loopback or private addresses (whoever controls the subdomain chooses where it
+  // resolves); a name the owner listed exactly does
+  assert.equal(out.wildcard, 'ERR_LOOTLESS_EGRESS');
+  assert.equal(out.exact, 'internal data');
   assert.equal(out.apex, 'ERR_LOOTLESS_EGRESS', '*.example.test does not cover example.test');
   assert.equal(out.unlisted, 'ERR_LOOTLESS_EGRESS');
   assert.equal(out.literal, 'ERR_LOOTLESS_EGRESS');
