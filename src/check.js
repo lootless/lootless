@@ -194,11 +194,18 @@ const trackedModule = (mod) => (isModule(mod, 'vm') ? 'vm' : isModule(mod, 'chil
 
 /**
  * Names a file binds to vm, child_process, and lodash: import declarations, require() bindings and destructuring,
- * with renames. Returns { fns: Map(local → [module, exported]), namespaces: Map(local → module) }.
+ * with renames. Returns { fns: Map(local → [module, exported]), namespaces: Map(local → module), boundAt: Map(local →
+ * [first, last] token of the declaration that binds it) }: a finding through a name depends on that declaration too.
  */
 function importedNames(code, match) {
   const fns = new Map();
   const namespaces = new Map();
+  const boundAt = new Map();
+  let declaration = null;
+  const bind = (map, local, value) => {
+    map.set(local, value);
+    boundAt.set(local, declaration);
+  };
   const bindSpecifiers = (open, close, mod, sep) => {
     // { a, b as c } (import) or { a, b: c } (destructuring)
     for (let j = open + 1; j < close; j++) {
@@ -209,7 +216,7 @@ function importedNames(code, match) {
         local = code[j + 2].v;
         j += 2;
       }
-      fns.set(local, [mod, exported]);
+      bind(fns, local, [mod, exported]);
     }
   };
   for (let k = 0; k < code.length; k++) {
@@ -221,17 +228,18 @@ function importedNames(code, match) {
       const spec = stringValue(code[j]?.v === 'from' ? code[j + 1] : null) ?? '';
       const mod = trackedModule(spec);
       if (!mod) continue;
+      declaration = [tok, code[j + 1]];
       for (let m = k + 1; m < j; m++) {
         if (code[m].v === '{') {
           const close = match[m] > m ? match[m] : j;
           bindSpecifiers(m, close, mod, 'as');
           m = close;
         } else if (code[m].v === '*' && code[m + 1]?.v === 'as' && code[m + 2]?.t === 'id') {
-          namespaces.set(code[m + 2].v, mod);
+          bind(namespaces, code[m + 2].v, mod);
           m += 2;
         } else if (code[m].t === 'id' && code[m].v !== 'type') {
-          if (mod === 'lodash' && /template$/.test(spec)) fns.set(code[m].v, [mod, 'template']);
-          else namespaces.set(code[m].v, mod);
+          if (mod === 'lodash' && /template$/.test(spec)) bind(fns, code[m].v, [mod, 'template']);
+          else bind(namespaces, code[m].v, mod);
         }
       }
     }
@@ -242,21 +250,26 @@ function importedNames(code, match) {
       if (!mod) continue;
       const lhs = code[k - 2];
       if (lhs?.t === 'id') {
-        if (mod === 'lodash' && /template$/.test(spec)) fns.set(lhs.v, [mod, 'template']);
-        else namespaces.set(lhs.v, mod);
+        declaration = [lhs, code[k + 3]];
+        if (mod === 'lodash' && /template$/.test(spec)) bind(fns, lhs.v, [mod, 'template']);
+        else bind(namespaces, lhs.v, mod);
       } else if (lhs?.v === '}') {
         let open = k - 2;
         while (open > 0 && match[open] !== k - 2) open--;
+        declaration = [code[open], code[k + 3]];
         bindSpecifiers(open, k - 2, mod, ':');
       }
     }
   }
-  return { fns, namespaces };
+  return { fns, namespaces, boundAt };
 }
 
 /**
- * Findings in one file's source: [{ rule, line, col, message }]. Lines marked `lootless-ignore <rule>` (on the line
- * or the one above) are skipped.
+ * Findings in one file's source: [{ rule, line, col, message, span, binding? }]. Lines marked
+ * `lootless-ignore <rule>` (on the line or the one above) are skipped. A finding depends on more than its line: span is
+ * [first, last] line of the expression, from its start to the end of the call (the arguments decide most rules), and
+ * binding, when the sink was reached through an imported or required name, is [first, last] line of the declaration
+ * that bound it. `lootless-check --since` counts a finding as new when any of these lines changed.
  */
 export function checkSource(src) {
   const pos = locator(src);
@@ -272,16 +285,21 @@ export function checkSource(src) {
   }
   const code = tokens.filter((t) => t.t !== 'comment');
   const match = bracketMatches(code);
-  const { fns, namespaces } = importedNames(code, match);
+  const { fns, namespaces, boundAt } = importedNames(code, match);
   const findings = [];
   const seen = new Set();
+  // what the finding at code[k] depends on besides its token: from the start of its expression to the end of its call,
+  // and the declaration of the name it was reached through
+  let span = null;
   const report = (rule, tok) => {
     const { line, col } = pos(tok.at);
     if (ignored.get(line)?.includes(rule)) return;
     const key = `${rule}:${line}:${col}`;
     if (seen.has(key)) return;
     seen.add(key);
-    findings.push({ rule, line, col, message: RULES[rule] });
+    const finding = { rule, line, col, message: RULES[rule], span: [Math.min(line, pos(span.first.at).line), Math.max(line, pos(span.last.at).line)] };
+    if (span.binding) finding.binding = [pos(span.binding[0].at).line, pos(span.binding[1].at).line];
+    findings.push(finding);
   };
   // the tokens of a call's first argument (nested brackets included, jumped over in one step)
   const firstArg = (open) => {
@@ -350,6 +368,12 @@ export function checkSource(src) {
     if (callAt > 0 && !member && match[callAt] > 0 && code[match[callAt] + 1]?.v === '{' && ['{', ';', '}', ',', 'static', '*', undefined].includes(prev?.v)) continue;
     const ownerIsGlobal = member && owner?.t === 'id' && GLOBAL_OBJECTS.has(owner.v);
     const [importedModule, importedName] = member ? [] : (fns.get(name) ?? []);
+    const viaRequire = member && !(owner?.t === 'id' && namespaces.has(owner.v)) && requiredBefore(k - 1);
+    span = {
+      first: viaRequire ? code[k - 5] : member && owner ? owner : tok,
+      last: callAt > 0 ? code[match[callAt] > callAt ? match[callAt] : code.length - 1] : tok,
+      binding: (importedModule ? boundAt.get(name) : member && owner?.t === 'id' && namespaces.has(owner.v) ? boundAt.get(owner.v) : null) ?? null,
+    };
 
     if (name === 'eval' && (!member || ownerIsGlobal)) report('eval', tok); // a call, (0, eval)(...), or eval as a value
     else if (name === 'Function' && (!member || ownerIsGlobal) && (callAt > 0 || prev?.v === 'new')) report('function-constructor', tok);

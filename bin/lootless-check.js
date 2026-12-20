@@ -3,11 +3,14 @@
 //
 //   lootless-check [--json | --markdown] [--since <ref> [--fail-on-widening]] [paths...]   (default: the current directory)
 //
-// --since <ref>: also compares the project's lootless.policy.json and lootless.codegen.lock with their versions at a git
-// ref (origin/main in a pull request) and lists what the change allows that was not allowed before, what it narrows,
-// and new recorded code by package. Widening is reported, not failed, unless --fail-on-widening is given: it is often
-// right, and it is what a reviewer should read (docs/ADOPTING.md has the CI recipe). --markdown writes the report for a
-// pull request's summary ($GITHUB_STEP_SUMMARY).
+// --since <ref>: checks a change, as a pull request shows it: the working tree against the merge base of <ref> (origin/main
+// in a pull request) and HEAD. Only findings the change brings in are reported: in a line it changed, in the arguments
+// of a call it changed, or through an import it changed, and every finding in a file git does not track; the others
+// are counted. It also compares the project's lootless.policy.json and lootless.codegen.lock with the merge base and
+// lists what the change allows that was not allowed before, what it narrows, and new recorded code by package.
+// Widening is reported, not failed, unless --fail-on-widening is given: it is often right, and it is what a reviewer
+// should read (docs/ADOPTING.md has the CI recipe). --markdown writes the report for a pull request's summary
+// ($GITHUB_STEP_SUMMARY).
 //
 // Scans .js, .mjs, .cjs, .ts, .mts, .cts, .jsx, .tsx files. While walking directories it skips node_modules,
 // dot-directories, build output (dist, build, coverage, out), symbolic links, and files over 2MB (bundles); a path
@@ -23,6 +26,7 @@ import { findPolicy, loadPolicy, globMatcher, POLICY_FILE } from '../src/policy.
 import { LOCK_FILE, parseLock } from '../src/codegen-lock.js';
 import { projectRoot } from '../src/project.js';
 import { policyChanges, lockChanges, describeChanges } from '../src/policy-diff.js';
+import { changedSince } from '../src/changed-lines.js';
 
 const EXT = /\.(c|m)?(j|t)sx?$/;
 const SKIP_DIRS = new Set(['node_modules', 'dist', 'build', 'coverage', 'out']);
@@ -131,29 +135,29 @@ for (const root of roots) {
   else warnings.push(`${root}: not a JavaScript or TypeScript file, not scanned`);
 }
 
-// --since: the policy and lock of the first path's project, now and at the ref
+// --since: findings the change brings in, and the policy and lock of the first path's project, now and at the merge base
 let changes = null;
+let unchanged = 0;
 if (since) {
   try {
-    changes = policySince(since, roots[0]);
+    const start = path.resolve(roots[0]);
+    const dir = path.dirname(findPolicy(start) ?? path.join(statSync(start).isDirectory() ? projectRoot(path.join(start, '_')) : projectRoot(start), POLICY_FILE));
+    const diff = changedSince(dir, since);
+    const kept = results.filter((r) => diff.isNew(r.file, r));
+    unchanged = results.length - kept.length;
+    results.splice(0, results.length, ...kept);
+    changes = { ...policySince(dir, diff.base), ref: since, base: diff.base };
   } catch (e) {
     errors.push(`--since ${since}: ${e.message}`);
   }
 }
 
-function policySince(ref, from) {
-  const start = path.resolve(from);
-  const dir = path.dirname(findPolicy(start) ?? path.join(statSync(start).isDirectory() ? projectRoot(path.join(start, '_')) : projectRoot(start), POLICY_FILE));
+function policySince(dir, base) {
   const git = (...a) => execFileSync('git', ['-C', dir, ...a], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 64 * 2 ** 20 });
-  try {
-    git('rev-parse', '--verify', '--quiet', `${ref}^{commit}`);
-  } catch {
-    throw new Error(`not a commit in the repository at ${dir} (in CI, fetch it: git fetch origin main, or checkout with fetch-depth: 0)`);
-  }
-  // a file the ref does not have is no policy (or no lock) then: everything in it now is new
+  // a file the base does not have is no policy (or no lock) then: everything in it now is new
   const atRef = (name) => {
     try {
-      return git('show', `${ref}:./${name}`);
+      return git('show', `${base}:./${name}`);
     } catch {
       return null;
     }
@@ -169,27 +173,31 @@ function policySince(ref, from) {
   };
   const lock = (text) => (text === null ? null : parseLock(text));
   return {
-    ref,
     dir,
-    policy: policyChanges(parse(atRef(POLICY_FILE), `at ${ref}`), parse(now(POLICY_FILE), 'in the working tree')),
+    policy: policyChanges(parse(atRef(POLICY_FILE), `at ${base.slice(0, 12)}`), parse(now(POLICY_FILE), 'in the working tree')),
     lock: lockChanges(lock(atRef(LOCK_FILE)), lock(now(LOCK_FILE))),
   };
 }
 
 const widened = changes ? changes.policy.widened.length + changes.lock.added.length : 0;
-if (json) process.stdout.write(`${JSON.stringify({ findings: results, errors, warnings, ignoredByPolicy, ...(changes ? { since: { ref: changes.ref, policy: changes.policy, lock: changes.lock } } : {}) }, null, 2)}\n`);
+const sinceRef = changes ? `${changes.ref} (merge base ${changes.base.slice(0, 12)})` : null;
+const unchangedNote = unchanged ? `${unchanged} finding(s) in code this change did not touch, not reported` : '';
+if (json) process.stdout.write(`${JSON.stringify({ findings: results, errors, warnings, ignoredByPolicy, ...(changes ? { since: { ref: changes.ref, base: changes.base, unchanged, policy: changes.policy, lock: changes.lock } } : {}) }, null, 2)}\n`);
 else if (markdown) {
   // the report for a pull request's summary; findings as code spans (a file name or message renders no markup)
   const span = (t) => `\`${String(t).replace(/[\r\n]+/g, ' ').replaceAll('`', "'")}\``;
-  if (changes) process.stdout.write(`${describeChanges(changes, { markdown: true, ref: changes.ref })}\n\n`);
-  process.stdout.write(`### lootless-check\n\n${results.length ? results.map((r) => `- ${span(`${r.file}:${r.line}:${r.col}  ${r.rule}  ${r.message}`)}`).join('\n') : 'No findings.'}\n`);
+  if (changes) process.stdout.write(`${describeChanges(changes, { markdown: true, ref: sinceRef })}\n\n`);
+  process.stdout.write(`### lootless-check${changes ? ': findings this change brings in' : ''}\n\n${results.length ? results.map((r) => `- ${span(`${r.file}:${r.line}:${r.col}  ${r.rule}  ${r.message}`)}`).join('\n') : 'No findings.'}\n`);
+  if (unchangedNote) process.stdout.write(`\n${unchangedNote}.\n`);
   for (const e of errors) process.stdout.write(`- could not read ${span(e)}\n`);
 } else {
-  if (changes) process.stdout.write(`${describeChanges(changes, { ref: changes.ref })}\n`);
+  if (changes) process.stdout.write(`${describeChanges(changes, { ref: sinceRef })}\n`);
   for (const r of results) process.stdout.write(`${r.file}:${r.line}:${r.col}  ${r.rule}  ${r.message}\n`);
   for (const w of warnings) process.stderr.write(`[lootless-check] warning: ${w}\n`);
   for (const e of errors) process.stderr.write(`[lootless-check] could not read ${e}\n`);
-  const ignoredNote = ignoredByPolicy ? ` (${ignoredByPolicy} ignored by policy)` : '';
-  process.stderr.write(results.length ? `[lootless-check] ${results.length} finding(s)${ignoredNote}\n` : `[lootless-check] no findings${ignoredNote}\n`);
+  const ignoredNote = [ignoredByPolicy ? `${ignoredByPolicy} ignored by policy` : '', unchangedNote].filter(Boolean).join('; ');
+  const notes = ignoredNote ? ` (${ignoredNote})` : '';
+  const what = changes ? ' in this change' : '';
+  process.stderr.write(results.length ? `[lootless-check] ${results.length} finding(s)${what}${notes}\n` : `[lootless-check] no findings${what}${notes}\n`);
 }
 process.exit(errors.length ? 2 : results.length || (failOnWidening && widened) ? 1 : 0);

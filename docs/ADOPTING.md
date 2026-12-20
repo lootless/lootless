@@ -42,7 +42,7 @@ What it refuses: headers that only proxies should set, path tricks (`..%2f`, `;`
 npx lootless-check src        # exit 1 on findings
 ```
 
-Fix what it finds, or mark a reviewed line with `// lootless-ignore <rule>: <reason>`.
+Fix what it finds, or mark a reviewed line with `// lootless-ignore <rule>: <reason>`. An app with many findings can start by failing only new ones: on a pull request, `--since origin/main` reports only the findings the change brings in ([below](#keep-widening-reviewed)), and counts the rest.
 
 **At run time.** Call `lockdown()` after the app has required its modules, before it listens. In development it only reports. In production it refuses:
 
@@ -140,7 +140,7 @@ From here on, the policy and the lock are the list of what the app may do beyond
 /lootless.codegen.lock  @your-org/security-reviewers
 ```
 
-**What changed, in words, on the pull request.** `lootless-check --since` compares both files with the base branch. It lists each widening (`may write to ./tmp (reason: ...)`, `pug: 3 new sources`), each reason that changed, and what was narrowed. `--markdown` writes it for the pull request's summary:
+**What changed, in words, on the pull request.** `lootless-check --since` compares both files with the base branch, from where the pull request started (the merge base), so what the base branch did since is not counted. It lists each widening (`may write to ./tmp (reason: ...)`, `pug: 3 new sources`), each reason that changed, and what was narrowed. `--markdown` writes it for the pull request's summary:
 
 ```yaml
 # .github/workflows/lootless.yml
@@ -163,7 +163,7 @@ jobs:
       - run: npx lootless-check --since "origin/$GITHUB_BASE_REF" --markdown src >> "$GITHUB_STEP_SUMMARY"
 ```
 
-The step fails on findings in `src`, as `lootless-check` always does. Widening alone does not fail it. Add `--fail-on-widening` if there is no code owner to require, so that a person has to look before the check passes.
+The step fails on findings the pull request brings into `src`: in a line it changed, in the arguments of a call it changed, through an import it changed, or in a new file. Findings already on the base branch are counted, not reported, so an app can adopt the check before fixing them all; run `lootless-check src` without `--since` to see them. Widening alone does not fail it. Add `--fail-on-widening` if there is no code owner to require, so that a person has to look before the check passes.
 
 ## Further
 
