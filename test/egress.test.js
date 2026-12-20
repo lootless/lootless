@@ -252,3 +252,22 @@ test('[egress] audit: with two apps in one process, a refusal goes to the app wh
   });
   assert.deepEqual(out, { first: [], second: ['second'] });
 });
+
+test('[egress] audit (0.10.0): a *.domain entry refuses private IPv4 inside IPv6 spellings and the other non-public ranges', async () => {
+  const answers = {
+    nat64: '64:ff9b::a00:5',
+    nat64Loopback: '64:ff9b::7f00:1',
+    compatible: '::7f00:1',
+    siit: '::ffff:0:a00:5',
+    sixToFour: '2002:a00:5::',
+    teredo: '2001:0:4136:e378:8000:63bf:f5ff:fffa',
+    benchmark: '198.18.0.1',
+    siteLocal: 'fec0::1',
+    multicast: '224.0.0.1',
+    broadcast: '255.255.255.255',
+  };
+  const { out } = await scenario({ allow: ['*.example.test'] }, `const r = {};
+    for (const [k, a] of Object.entries(${JSON.stringify(answers)})) r[k] = await viaDns('api.example.test', a, true);
+    return r;`);
+  for (const k of Object.keys(answers)) assert.equal(out[k], 'ERR_LOOTLESS_EGRESS', k);
+});
