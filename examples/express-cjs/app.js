@@ -4,6 +4,7 @@
 const path = require('node:path');
 const fs = require('node:fs');
 const express = require('express');
+const { rateLimit } = require('express-rate-limit');
 const { lockdown } = require('lootless');
 
 const DATA = path.join(__dirname, 'data', 'notes.json');
@@ -24,10 +25,12 @@ app.use(express.urlencoded({ extended: false, limit: '10kb' }));
 
 app.get('/', (req, res) => res.render('index', { notes: read() }));
 
-app.post('/notes', (req, res) => {
+// Shield (step 1) limits requests too; the app keeps its own limit for when it runs without Shield
+const writes = rateLimit({ windowMs: 60_000, limit: 30, standardHeaders: 'draft-8', legacyHeaders: false });
+app.post('/notes', writes, (req, res) => {
   const text = typeof req.body?.text === 'string' ? req.body.text.trim().slice(0, 200) : '';
   if (!text) return res.status(400).json({ error: 'text is required' });
-  const notes = [...read(), { text, at: new Date().toISOString() }];
+  const notes = [...read(), { text, at: new Date().toISOString() }].slice(-100); // the newest 100: the file stays small
   fs.writeFileSync(DATA, JSON.stringify(notes)); // ./data: allow.write in lootless.policy.json
   res.status(201).json({ count: notes.length });
 });
