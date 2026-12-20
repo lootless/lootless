@@ -72,6 +72,16 @@ test('templates an attacker wrote (ejs, pug) reach neither Node nor the app, and
       functionData: 'undefined',
       pugGlobals: 'undefined,undefined,undefined',
       pugFunctionChain: 'undefinedundefined',
+      // the runtime is inlined in each pug template, the engine's exports are frozen, and RegExp's statics, timers,
+      // shared memory, and finalizers are gone
+      pugRuntime: '<p>undefined</p>',
+      pugVictim: '<p>S3CRET</p>',
+      escapeStash: 'undefined',
+      escapeRead: 'undefined',
+      victim: 'tok&gt;SECRET-A',
+      regexpPeek: '["undefined","undefined","undefined","undefined"]',
+      timers: '["undefined","undefined","undefined","undefined"]',
+      iteratorProtos: '[true,true,true]',
       mainRefusesCodeGeneration: true,
       mainPrototypes: ',a',
     });

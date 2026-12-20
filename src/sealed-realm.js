@@ -269,7 +269,9 @@ const BOOT = `(function boot(resolve, readModule, readView, viewKind, listViews,
       },
     },
     pug: {
-      file: (file, data, o) => lib.compileFile(file, { ...o, basedir: '/views', cache: true })(data),
+      // the runtime inlined in each template: shared, it is one object every render uses (escape included), which a
+      // template that ran code could change for the renders after it
+      file: (file, data, o) => lib.compileFile(file, { ...o, basedir: '/views', cache: true, inlineRuntimeFunctions: true })(data),
     },
     handlebars: {
       file: (file, data, o) => {
@@ -339,8 +341,28 @@ const BOOT = `(function boot(resolve, readModule, readView, viewKind, listViews,
   tame(Promise.prototype, ['constructor', 'then']);
   Object.defineProperty(Error, 'prepareStackTrace', { value: undefined, writable: false, configurable: false });
   Error.stackTraceLimit = 0;
-  const intrinsics = [Object, Function, Array, String, Number, Boolean, Symbol, BigInt, Date, RegExp, Error, EvalError, RangeError, ReferenceError, SyntaxError, TypeError, URIError, AggregateError, Promise, Map, Set, WeakMap, WeakSet, WeakRef, FinalizationRegistry, Proxy, Reflect, JSON, Math, Atomics, ArrayBuffer, SharedArrayBuffer, DataView, Intl,
-    (async function () {}).constructor, (function* () {}).constructor, (async function* () {}).constructor, Object.getPrototypeOf(Int8Array), Object.getPrototypeOf([][Symbol.iterator]()), Object.getPrototypeOf(''[Symbol.iterator]())];
+  // What one render could leave for the next: RegExp's legacy statics (RegExp.input, $1, lastMatch) hold the last
+  // match in this realm, which is another render's data; Atomics.waitAsync with a timeout is a timer, which keeps code
+  // running between renders; shared memory and finalizers hold values outside any render. Removed.
+  for (const k of Reflect.ownKeys(RegExp)) {
+    const d = Reflect.getOwnPropertyDescriptor(RegExp, k);
+    if (d && d.get && d.configurable && k !== Symbol.species) delete RegExp[k];
+  }
+  delete Atomics.waitAsync;
+  delete Atomics.wait;
+  for (const k of ['SharedArrayBuffer', 'FinalizationRegistry', 'WeakRef']) delete globalThis[k];
+  // prototypes reached only from instances: freezing the constructors above does not reach them
+  const fromInstances = [Object.getPrototypeOf(new Map().entries()), Object.getPrototypeOf(new Set().values()), Object.getPrototypeOf(''.matchAll(/a/g))];
+  if (typeof Iterator === 'function') {
+    if (typeof Iterator.from === 'function') fromInstances.push(Object.getPrototypeOf(Iterator.from({ next: () => ({ done: true }) })));
+    if (typeof Iterator.prototype.map === 'function') fromInstances.push(Object.getPrototypeOf([].values().map((x) => x)));
+  }
+  if (typeof Intl.Segmenter === 'function') {
+    const segments = new Intl.Segmenter().segment('a');
+    fromInstances.push(Object.getPrototypeOf(segments), Object.getPrototypeOf(segments[Symbol.iterator]()));
+  }
+  const intrinsics = [Object, Function, Array, String, Number, Boolean, Symbol, BigInt, Date, RegExp, Error, EvalError, RangeError, ReferenceError, SyntaxError, TypeError, URIError, AggregateError, Promise, Map, Set, WeakMap, WeakSet, Proxy, Reflect, JSON, Math, Atomics, ArrayBuffer, DataView, Intl,
+    (async function () {}).constructor, (function* () {}).constructor, (async function* () {}).constructor, Object.getPrototypeOf(Int8Array), Object.getPrototypeOf([][Symbol.iterator]()), Object.getPrototypeOf(''[Symbol.iterator]()), ...fromInstances];
   for (const k of Reflect.ownKeys(globalThis)) {
     const v = globalThis[k];
     if (typeof v === 'function' && /^[A-Z]/.test(String(k))) intrinsics.push(v);
@@ -348,6 +370,32 @@ const BOOT = `(function boot(resolve, readModule, readView, viewKind, listViews,
   for (const i of intrinsics) freeze(i);
   freeze(process);
   freeze(shims);
+  // the engine's modules: their exports, and the functions on them (ejs's escape function, shared by every render),
+  // can hold or change what later renders use. Objects an engine keeps state in (its caches) stay writable.
+  // A class's prototype is frozen with its members tamed (as the built-ins' above), so that an instance can still set
+  // a member of its own (pug's Lexer does).
+  const sealFunction = (f) => {
+    if (typeof f !== 'function' || Object.isFrozen(f)) return;
+    const p = f.prototype;
+    if (p && typeof p === 'object' && !Object.isFrozen(p)) {
+      tame(p, Reflect.ownKeys(p));
+      Object.freeze(p);
+    }
+    Object.freeze(f);
+  };
+  // modules whose exports an engine keeps state in (handlebars sets parser.yy for each parse): left writable
+  const STATEFUL = [/[\\\\/]handlebars[\\\\/]dist[\\\\/]cjs[\\\\/]handlebars[\\\\/]compiler[\\\\/]parser\\.js$/];
+  for (const [file, m] of cache) {
+    const e = m.exports;
+    if ((typeof e !== 'object' && typeof e !== 'function') || e === null) continue;
+    if (STATEFUL.some((re) => re.test(file))) continue;
+    sealFunction(e);
+    for (const k of Reflect.ownKeys(e)) {
+      const d = Reflect.getOwnPropertyDescriptor(e, k);
+      if (d && typeof d.value === 'function') sealFunction(d.value);
+    }
+    Object.freeze(e);
+  }
   for (const k of Reflect.ownKeys(globalThis)) {
     const d = Reflect.getOwnPropertyDescriptor(globalThis, k);
     if (!d.configurable) continue;

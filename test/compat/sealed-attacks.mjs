@@ -16,6 +16,15 @@ await t('functionData', { f() {} });
 // pug runs JavaScript in templates too ("- code", "#{expr}")
 await t('pugGlobals', {}, pug);
 await t('pugFunctionChain', {}, pug);
+// release-candidate audit (AUDITS #26): what one render could leave for the next
+await t('pugRuntime', {}, pug);
+await t('pugVictim', { token: 'S3CRET' }, pug);
+await t('escapeStash', { token: 'S3CRET-A' });
+await t('escapeRead');
+await t('victim', { token: 'tok>SECRET-A' });
+await t('regexpPeek');
+await t('timers');
+await t('iteratorProtos');
 await ejs.close();
 await pug.close();
 let refused;

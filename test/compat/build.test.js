@@ -174,6 +174,17 @@ test('audit: a pug include outside the views folder fails the build (it brought 
   }
 });
 
+test('release-candidate audit: an include outside the views folder fails the build when the folder is given in another case (Windows)', { timeout: 60_000, skip: process.platform !== 'win32' && 'paths are case-sensitive elsewhere' }, async () => {
+  const outer = views({ 'secret.pug': 'p outside\n', 'a/b/views/page.pug': 'include ../../../secret.pug\n' });
+  try {
+    const r = await build(path.join(outer, 'a', 'b', 'views').toLowerCase());
+    assert.equal(r.code, 2, r.err);
+    assert.match(r.err, /holds a path of this machine/);
+  } finally {
+    rmSync(outer, { recursive: true, force: true });
+  }
+});
+
 test('audit: --options is data: "__proto__" stays a key (it set a prototype and turned autoescape off), and unsupported options are refused', { timeout: 60_000 }, async () => {
   const dir = views({ 'plain.njk': '{{ x }}', 'opts.json': '{"__proto__":{"autoescape":false}}', 'self.json': '{"self":true}', 'src.json': '{"srcName":"a.hbs"}' });
   const hbs = views({ 'a.hbs': '{{x}}', 'src.json': '{"srcName":"a.hbs"}', '__proto__.hbs': 'x' });

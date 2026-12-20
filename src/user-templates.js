@@ -598,6 +598,7 @@ const num = (v) => {
 const ownElements = (v) => Array.from({ length: v.length }, (_, i) => (own(v, i) ? v[i] : null));
 const arr = (v) => (Array.isArray(v) ? ownElements(v) : v === null || v === undefined ? [] : [v]);
 const integer = (v) => Math.trunc(num(v));
+const SPACE = /\s/;
 
 /** How many times needle (not empty) occurs in s. */
 function occurrences(s, needle) {
@@ -683,10 +684,22 @@ const FILTERS = Object.freeze({
   },
   truncatewords: {
     arity: [0, 2],
-    fn: (v, [n = 15, end = '...'], { fits }) => {
-      const words = str(v).split(/\s+/).filter(Boolean);
+    // the words up to the one past n, each a step: a long text is scanned only as far as it is used
+    fn: (v, [n = 15, end = '...'], { fits, charge }) => {
+      const s = str(v);
       const len = Math.max(1, integer(n));
-      fits(str(v).length + str(end).length);
+      fits(s.length + str(end).length);
+      const words = [];
+      let i = 0;
+      while (i < s.length && words.length <= len) {
+        while (i < s.length && SPACE.test(s[i])) i++;
+        const from = i;
+        while (i < s.length && !SPACE.test(s[i])) i++;
+        if (i > from) {
+          charge(1);
+          words.push(s.slice(from, i));
+        }
+      }
       return words.length <= len ? words.join(' ') : words.slice(0, len).join(' ') + str(end);
     },
   },

@@ -1,0 +1,1 @@
+<%- JSON.stringify([Object.getPrototypeOf(new Map().entries()), Object.getPrototypeOf(new Set().values()), Object.getPrototypeOf(''.matchAll(/a/g))].map((p) => Object.isFrozen(p))) %>

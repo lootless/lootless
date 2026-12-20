@@ -33,6 +33,13 @@ function harden() {
   }
   fixed(globalThis, 'eval', refuse);
   fixed(Error, 'prepareStackTrace', undefined);
+  // RegExp's legacy statics hold the last match of this thread (renderString's escaping runs on users' data), and
+  // Atomics.waitAsync with a timeout is a timer: nothing that got here would find the last render's data or keep running
+  for (const k of Reflect.ownKeys(RegExp)) {
+    const d = Reflect.getOwnPropertyDescriptor(RegExp, k);
+    if (d && d.get && d.configurable && k !== Symbol.species) delete RegExp[k];
+  }
+  delete Atomics.waitAsync;
   const seen = new WeakSet();
   const freeze = (o) => {
     if ((typeof o !== 'object' && typeof o !== 'function') || o === null || seen.has(o)) return;
