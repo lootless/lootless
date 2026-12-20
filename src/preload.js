@@ -84,7 +84,6 @@ import {
 } from './primordials.js';
 
 const SELF = import.meta.url;
-const SELF_PATH = FileURLToPath(SELF);
 const tokens = new SafeMap(); // token → the file it was issued for, until used
 const rewritten = new SafeMap(); // file → the source the loader got for it (lockdown's Module._compile check accepts it)
 const decoder = new SafeTextDecoder();
@@ -380,6 +379,8 @@ function installRealm(packages, root, check) {
     { importModuleDynamically: refuseImport },
   );
   realmFunction = setup.runInContext(realm)(check);
+  // for the CommonJS modules it rewrites; take() checks the token and its caller, as it does when imported
+  ObjectDefineProperty(globalThis, SymbolFor('lootless.take'), { value: take, writable: false, enumerable: false, configurable: false });
   guardStackTraces();
   module.registerHooks({
     load(url, context, next) {
@@ -407,7 +408,9 @@ function installRealm(packages, root, check) {
       const head = StringPrototypeSlice(src, 0, at);
       const rest = StringPrototypeSlice(src, at);
       if (commonjs) {
-        const takeCall = `require(${JSONStringify(SELF_PATH)}).take(${JSONStringify(token)})`;
+        // take through the global this module defined first, not require(): on Node 22.19 a CommonJS module required
+        // by CommonJS gets a require() that fails on an ES module ("reading 'exports'")
+        const takeCall = `globalThis[Symbol.for("lootless.take")](${JSONStringify(token)})`;
         // the leading ; ends a directive written without one ("use strict" followed by a line break); the body runs with
         // the arguments Node gave the module, as it would unwrapped
         const source = `${head};(function (Function, args) { return (function () {${rest}\n}).apply(this, args); }).call(this, ${takeCall}, arguments);`;
