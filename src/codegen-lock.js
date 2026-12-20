@@ -16,29 +16,35 @@
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { CryptoHash, JSONParse, JSONStringify, ReflectOwnKeys, StringPrototypeIncludes, StringPrototypeReplaceAll } from './primordials.js';
+import { CryptoHash, JSONParse, JSONStringify, ObjectSetPrototypeOf, ReflectOwnKeys, StringPrototypeIncludes, StringPrototypeReplaceAll } from './primordials.js';
 
 export const LOCK_FILE = 'lootless.codegen.lock';
 const HASH = /^[0-9a-f]{64}$/;
-// what a project root becomes in a hashed source; it holds NUL, which a recorded source would not
-const ROOT = '\u0000ROOT\u0000';
+// what a project root becomes in a hashed source, one marker per form (each holds NUL, which a recorded source would
+// not): a form put in place of another (the raw root, whose \ escapes the quote after it, for the escaped one) then
+// changes the hash
+const MARK = (form) => `\u0000ROOT:${form}\u0000`;
 
 /**
  * The forms a path inside the project root takes in generated source: the root followed by a separator, as is,
  * escaped in a string literal, with /, and as a URL. Only with the separator: a short root (/app) would otherwise
  * also match unrelated text.
  */
-export function rootForms(roots) {
-  const forms = new Set();
+export function rootForms(roots, platform = process.platform) {
+  const forms = new Map(); // form → its kind
   for (const r of roots) {
     const posix = r.replace(/\\/g, '/');
-    for (const sep of ['/', '\\']) forms.add(r + sep);
-    forms.add(`${JSONStringify(r).slice(1, -1)}\\\\`);
-    forms.add(`${posix}/`);
-    forms.add(`${pathToFileURL(r).href}/`);
+    forms.set(r + '/', 'raw/');
+    // \ separates only on Windows; elsewhere a root followed by \ is the root escaping the next character
+    if (platform === 'win32') {
+      forms.set(r + '\\', 'raw\\');
+      forms.set(`${JSONStringify(r).slice(1, -1)}\\\\`, 'json');
+    }
+    forms.set(`${posix}/`, forms.get(`${posix}/`) ?? 'posix');
+    forms.set(`${pathToFileURL(r).href}/`, 'url');
   }
   // longest first: one form can contain another
-  return [...forms].filter((f) => f.length > 1).sort((a, b) => b.length - a.length);
+  return [...forms].filter(([f]) => f.length > 1).sort((a, b) => b[0].length - a[0].length).map(([form, kind]) => ({ form, mark: MARK(kind) }));
 }
 
 /**
@@ -47,10 +53,14 @@ export function rootForms(roots) {
  */
 export function sourceHash(kind, argsJson, forms) {
   const args = JSONParse(argsJson);
+  // JSON.stringify of an array looks up toJSON through Array.prototype and Object.prototype, which app code can set
+  // (to make any source hash as a recorded one): the array has no prototype, and its elements are strings
+  ObjectSetPrototypeOf(args, null);
   for (let i = 0; i < args.length; i++) {
     let a = args[i];
-    // a source that already holds the marker is hashed as it is, so it cannot pose as another
-    if (!StringPrototypeIncludes(a, ROOT)) for (let j = 0; j < forms.length; j++) a = StringPrototypeReplaceAll(a, forms[j], ROOT);
+    if (typeof a !== 'string') throw new TypeError('[lootless] code generation: arguments must be strings');
+    // a source that already holds a marker is hashed as it is, so it cannot pose as another
+    if (!StringPrototypeIncludes(a, '\u0000ROOT:')) for (let j = 0; j < forms.length; j++) a = StringPrototypeReplaceAll(a, forms[j].form, forms[j].mark);
     args[i] = a;
   }
   return CryptoHash('sha256', `${kind}\u0000${JSONStringify(args)}`, 'hex');

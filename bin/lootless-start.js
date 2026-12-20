@@ -30,12 +30,13 @@
 // and code from writable directories, which it learns from LOOTLESS_WRITABLE, and makes new vm contexts refuse eval and
 // Function too (Node allows them in every new context, whatever the flag). vm itself is not refused: lootless-check finds it.
 import { spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { existsSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { constants as osConstants } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { projectRoot, isTop } from '../src/project.js';
-import { findPolicy, loadPolicy } from '../src/policy.js';
+import { findPolicy, loadPolicy, strayPolicy } from '../src/policy.js';
 import { LOCK_FILE, readLock, lockText } from '../src/codegen-lock.js';
 
 // node-gyp-build and detect-libc read these to choose a prebuilt binary, and fail when they cannot (permission errors
@@ -78,6 +79,9 @@ const mainAsGiven = realpathSync(entry);
 
 // With a policy file, it is the only source of exceptions: the options above would widen it out of review
 const policyFile = findPolicy(main);
+// one below the project root (a workspace package, an app below the repository's lockfile) would be ignored: refused
+const stray = policyFile ? null : strayPolicy(main);
+if (stray) fail(`${stray} is not at the project root (${projectRoot(main)}), so it would be ignored; put it next to the project's lockfile, or pass --root with the folder that holds both`);
 let policy = null;
 if (policyFile) {
   const opened = [...on, ...(writes.length ? ['--allow-write'] : []), ...(reads.length ? ['--allow-read'] : []), ...(rootOption ? ['--root'] : [])];
@@ -109,7 +113,11 @@ if (realm) {
   // (Lootless itself) fails to load: "request for './app.js' is not in cache". Fixed in Node 22.23.
   const [major, minor] = process.versions.node.split('.').map(Number);
   if (major === 22 && minor < 23) process.stderr.write(`[lootless-start] Node ${process.versions.node}: with allow.codeGeneration, a CommonJS module that require()s an ES module (lootless, for one) fails to load (ERR_VM_MODULE_LINK_FAILURE), a bug of Node 22.19 to 22.22; use Node 22.23 or later, or 24\n`);
-  if (codegen === 'record' || codegen === 'report') process.stderr.write(`[lootless-start] --codegen ${codegen}: code not in ${LOCK_FILE} is allowed (development only)\n`);
+  if (codegen === 'record' || codegen === 'report') {
+    // a production log shows only a hash: what runs there must have been recorded and reviewed before
+    if (process.env.NODE_ENV === 'production') fail(`--codegen ${codegen} allows code that is not in ${LOCK_FILE}; not with NODE_ENV=production (record in development or staging, review the lock, then deploy it)`);
+    process.stderr.write(`[lootless-start] --codegen ${codegen}: code not in ${LOCK_FILE} is allowed (development only)\n`);
+  }
 }
 
 const root = rootOption ?? projectRoot(main);
@@ -155,14 +163,42 @@ else delete env.LOOTLESS_POLICY;
 env.LOOTLESS_PRELOAD = '1';
 delete env.LOOTLESS_CODEGEN;
 delete env.LOOTLESS_CODEGEN_FD;
+delete env.LOOTLESS_CODEGEN_KEY;
 if (realm) env.LOOTLESS_CODEGEN = codegen ?? 'enforce';
-// recorded hashes come back on a pipe, and this process writes the lock: the app gets no write access to it
-if (codegen === 'record') env.LOOTLESS_CODEGEN_FD = '3';
+// recorded hashes come back on a pipe, and this process writes the lock: the app gets no write access to it. The
+// app can write to the pipe as well, so a line counts only with this run's key, which the preload takes out of the
+// environment before the app's first line.
+const recordKey = randomBytes(24).toString('base64url');
+if (codegen === 'record') {
+  env.LOOTLESS_CODEGEN_FD = '3';
+  env.LOOTLESS_CODEGEN_KEY = recordKey;
+}
 if (env.NODE_OPTIONS) {
-  const kept = env.NODE_OPTIONS.split(/\s+/).filter((o) => o && !/^--(permission|experimental-permission|allow-)/.test(o));
-  if (kept.length !== env.NODE_OPTIONS.split(/\s+/).filter(Boolean).length) process.stderr.write('[lootless-start] ignoring permission options in NODE_OPTIONS\n');
-  if (kept.length) env.NODE_OPTIONS = kept.join(' ');
+  const all = nodeOptions(env.NODE_OPTIONS);
+  // as Node reads them: quotes removed, and _ in an option's name the same as -
+  const permission = (o) => /^--(permission|experimental-permission|allow-)/.test(o.replace(/^(--[^=]*)/, (n) => n.replace(/_/g, '-')));
+  const kept = all.filter((o) => !permission(o));
+  if (kept.length !== all.length) process.stderr.write('[lootless-start] ignoring permission options in NODE_OPTIONS\n');
+  if (kept.length) env.NODE_OPTIONS = kept.map((o) => (/[\s"\\]/.test(o) ? `"${o.replace(/(["\\])/g, '\\$1')}"` : o)).join(' ');
   else delete env.NODE_OPTIONS;
+}
+
+/** NODE_OPTIONS split as Node splits it: on spaces, with "double quotes" grouping and \ escaping inside them. */
+function nodeOptions(text) {
+  const out = [];
+  let cur = null;
+  for (let k = 0; k < text.length; k++) {
+    const c = text[k];
+    if (c === '"') {
+      cur ??= '';
+      for (k++; k < text.length && text[k] !== '"'; k++) cur += text[k] === '\\' && k + 1 < text.length ? text[++k] : text[k];
+    } else if (/\s/.test(c)) {
+      if (cur !== null) out.push(cur);
+      cur = null;
+    } else cur = (cur ?? '') + c;
+  }
+  if (cur !== null) out.push(cur);
+  return out;
 }
 
 const child = spawn(process.execPath, [...flags, main, ...argv.slice(i + 1)], { stdio: codegen === 'record' ? ['inherit', 'inherit', 'inherit', 'pipe'] : 'inherit', env });
@@ -177,8 +213,8 @@ if (codegen === 'record') {
       const lines = pending.split('\n');
       pending = lines.pop();
       for (const line of lines) {
-        const [h, pkg] = line.split('\t');
-        if (/^[0-9a-f]{64}$/.test(h) && pkg) recorded.set(h, pkg);
+        const [key, h, pkg] = line.split('\t');
+        if (key === recordKey && /^[0-9a-f]{64}$/.test(h) && pkg) recorded.set(h, pkg);
       }
     });
     child.stdio[3].on('close', resolve);

@@ -37,8 +37,11 @@ import net from 'node:net';
 import tls from 'node:tls';
 import vm from 'node:vm';
 import workerThreads from 'node:worker_threads';
-import { loadPolicy, packageOf, canonical, inside } from './policy.js';
+import { loadPolicy, installedPackageOf, canonical, inside } from './policy.js';
 import { withHint, SEE, FIX_LINE, packageFromPath } from './hints.js';
+import { guardWorkers, writableDirs, inWritable, LAUNCH } from './worker-guard.js';
+import { registerHooks } from './module-hooks.js';
+import { StringPrototypeEndsWith, StringPrototypeSplit, StringPrototypeSlice, StringPrototypeStartsWith, ArrayPrototypeIncludes, SetPrototypeHas, FsRealpathSync } from './primordials-core.js';
 
 const NODE_CLASSES = [http.Agent, http.ClientRequest, http.IncomingMessage, http.OutgoingMessage, http.ServerResponse, http.Server, https.Agent, https.Server, net.Socket, net.Server, tls.TLSSocket, tls.Server];
 
@@ -103,7 +106,7 @@ function tameCompile(mode, log) {
   const compile = Module.prototype._compile;
   // modules of packages in allow.codeGeneration load rewritten (src/preload.js), and it keeps what it gave the loader
   // only under lootless-start with a policy, where src/preload.js defined it before any other code ran
-  const rewritten = process.env.LOOTLESS_POLICY ? globalThis[Symbol.for('lootless.rewritten')] : undefined;
+  const rewritten = LAUNCH.policy ? globalThis[Symbol.for('lootless.rewritten')] : undefined;
   define(Module.prototype, '_compile', function _compile(content, filename, ...rest) {
     let fromDisk = false;
     try {
@@ -159,64 +162,9 @@ function tameVmContexts(mode, log) {
   module.syncBuiltinESMExports();
 }
 
-/**
- * A worker's code is a file, as an app's other modules are: not a string (eval: true), not a data: or http: URL, and
- * not a file in a directory the app may write. Under lootless-start a worker is otherwise exactly what allow.worker
- * grants; src/preload.js applies this from the app's first line when the policy allows workers. Applies to Worker as
- * imported later and to named imports (synced); a reference taken before keeps the original.
- */
-const TAMED = Symbol('lootless.tamed');
+/** Workers: see src/worker-guard.js (installed from the first line under lootless-start, here at the latest). */
 export function tameWorkers(mode = 'enforce', log = null) {
-  const Original = workerThreads.Worker;
-  if (Original[TAMED]) return;
-  const refuse = (what, fix, see = SEE.inProcess) => {
-    if (mode === 'enforce') throw refusal(what, fix, see);
-    report(log, what, fix, see);
-  };
-  const writable = String(process.env.LOOTLESS_WRITABLE ?? '').split(path.delimiter).filter(Boolean).map((p) => {
-    try {
-      return canonical(p);
-    } catch {
-      return path.resolve(p);
-    }
-  });
-  // a URL's own href, read through URL.prototype's getter (a subclass or a look-alike object can say anything)
-  const hrefOf = Object.getOwnPropertyDescriptor(URL.prototype, 'href').get;
-  // what the worker will load, as a string or a fresh URL: checked, then handed to Worker as checked. Anything else
-  // (an object with href and protocol, which Worker also takes as a URL) is refused.
-  const target = (filename) => {
-    if (typeof filename === 'string') return filename;
-    if (filename instanceof URL) return new URL(Reflect.apply(hrefOf, filename, []));
-    refuse('a worker from an object that is not a URL or a path', "new Worker(new URL('./worker.js', import.meta.url)), or a path string");
-    return filename;
-  };
-  const check = (filename, options) => {
-    if (options?.eval) return refuse('a worker from a string (eval: true)', "put the worker's code in a file and pass its path or file: URL");
-    let url = null;
-    if (filename instanceof URL) url = filename;
-    else if (typeof filename === 'string' && /^[a-z][a-z0-9+.-]+:/i.test(filename)) {
-      try {
-        url = new URL(filename);
-      } catch {}
-    }
-    if (url && url.protocol !== 'file:') return refuse(`a worker from a ${url.protocol} URL`, "put the worker's code in a file of the project and pass its path or file: URL");
-    if (!writable.length) return;
-    let file = url ? fileURLToPath(url) : path.resolve(String(filename));
-    try {
-      file = canonical(file);
-    } catch {}
-    if (writable.some((d) => inside(file, d))) refuse(`a worker from a writable directory (${file})`, 'move the worker file out of the folders in allow.write: the app may not run code it can write', SEE.policy);
-  };
-  class Worker extends Original {
-    constructor(filename, options) {
-      const what = target(filename);
-      check(what, options);
-      super(what, options);
-    }
-  }
-  define(Worker, TAMED, true);
-  define(workerThreads, 'Worker', Worker);
-  module.syncBuiltinESMExports();
+  guardWorkers({ mode, log });
 }
 
 /** Whether this context refuses eval/Function (V8's flag, as lootless-start sets it). */
@@ -285,8 +233,8 @@ function denyLoads(allowModules, mode, log, strict) {
       return path.resolve(p);
     }
   };
-  const writable = String(process.env.LOOTLESS_WRITABLE ?? '').split(path.delimiter).filter(Boolean).map(canon);
-  module.registerHooks({
+  const writable = writableDirs();
+  registerHooks({
     resolve(specifier, context, next) {
       const bare = deniedName(specifier);
       if (bare) refuse(`loading ${bare} after startup`, `import ${bare} at the top of the app, before app.listen()${FIX_LINE}or lockdown: { strict: true, allowModules: ['${bare}'] } in createApp`);
@@ -294,13 +242,20 @@ function denyLoads(allowModules, mode, log, strict) {
       // code from URLs: refused in every mode (no app imports those at run time; V8's flag does not stop them)
       if (scheme && scheme.length > 2 && !ALLOWED_SCHEMES.has(scheme)) always(`loading code from a ${scheme} URL`, 'load code from files of the project; there is no exception for this');
       const resolved = next(specifier, context);
-      if (resolved?.url?.startsWith('file:')) {
+      // the specifier as the URL parser read it (leading spaces and control characters dropped, tabs and newlines
+      // removed anywhere): ' data:...' resolves to a data: URL, which the test above did not see
+      let resolvedScheme = null;
+      try {
+        resolvedScheme = new URL(resolved.url).protocol;
+      } catch {}
+      if (resolvedScheme && !ALLOWED_SCHEMES.has(resolvedScheme)) always(`loading code from a ${resolvedScheme} URL`, 'load code from files of the project; there is no exception for this');
+      if (resolvedScheme === 'file:') {
         const u = new URL(resolved.url);
         // a query or hash loads a file again as a new module: the app entry re-run, a module evaluated twice
         if (u.search || u.hash) refuse('loading a file URL with a query or hash after startup', 'import the file without ?query or #hash (reloading a module after startup is not allowed)');
         if (writable.length) {
           const file = canon(fileURLToPath(u));
-          if (writable.some((d) => inside(file, d))) always(`loading code from a writable directory (${file})`, 'keep modules out of the folders in allow.write: the app writes data there, not code');
+          if (inWritable(file, writable)) always(`loading code from a writable directory (${file})`, 'keep modules out of the folders in allow.write: the app writes data there, not code');
         }
       }
       return resolved;
@@ -311,6 +266,8 @@ function denyLoads(allowModules, mode, log, strict) {
   if (mode === 'enforce') {
     for (const name of ['registerHooks', 'register']) {
       if (typeof module[name] !== 'function') continue;
+      // under lootless-start the preload sealed them already (src/module-hooks.js)
+      if (!Object.getOwnPropertyDescriptor(module, name)?.configurable && !Object.getOwnPropertyDescriptor(module, name)?.writable) continue;
       define(module, name, function () {
         refuse(`module.${name} after startup`, `call module.${name}() before app.listen()`);
       });
@@ -333,15 +290,17 @@ function denyLoads(allowModules, mode, log, strict) {
 let addonPackages = null;
 let addonRoot = null;
 
+// built-ins captured at startup, not looked up as an addon loads: app code could replace Set.prototype.has or
+// String.prototype.endsWith to make a forbidden addon pass
 function installedAddon(filename) {
-  if (typeof filename !== 'string' || !filename.endsWith('.node')) return false;
+  if (typeof filename !== 'string' || !StringPrototypeEndsWith(filename, '.node')) return false;
   try {
     // Windows passes long-path forms (\\?\C:\...), which realpath does not take
-    const real = realpathSync(filename.replace(/^\\\\\?\\/, ''));
-    if (!real.endsWith('.node') || !real.split(/[\\/]/).includes('node_modules')) return false;
+    const real = FsRealpathSync(StringPrototypeStartsWith(filename, '\\\\?\\') ? StringPrototypeSlice(filename, 4) : filename);
+    if (!StringPrototypeEndsWith(real, '.node') || !ArrayPrototypeIncludes(StringPrototypeSplit(real, path.sep), 'node_modules')) return false;
     if (!addonPackages) return true;
-    // an installed package by its place under the project root, not any folder named node_modules
-    return addonPackages.has(packageOf(canonical(real), addonRoot));
+    // the package installed at the project root by that name: not a copy bundled inside another package
+    return SetPrototypeHas(addonPackages, installedPackageOf(canonical(real), addonRoot));
   } catch {
     return false;
   }
@@ -445,7 +404,7 @@ export function lockdown({ mode = 'enforce', strict = false, allowCodeGeneration
     return status();
   }
   // lootless-start names the app's policy; its exceptions are the only ones (checked before anything changes)
-  const policy = process.env.LOOTLESS_POLICY ? loadPolicy(process.env.LOOTLESS_POLICY) : null;
+  const policy = LAUNCH.policy ? loadPolicy(LAUNCH.policy) : null;
   // Prototype pollution is never legitimate: refused in both modes. First, so that nothing below can be polluted.
   for (const o of intrinsics()) Object.preventExtensions(o);
   // strict: the JavaScript-level refusals. They conflict with libraries that compile at run time and keep needing

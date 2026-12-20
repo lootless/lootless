@@ -37,7 +37,9 @@ import module from 'node:module';
 import vm from 'node:vm';
 import { isMainThread } from 'node:worker_threads';
 import { loadPolicy, packageOf, canonical } from './policy.js';
-import { limitAddons, tameWorkers } from './lockdown.js';
+import { limitAddons } from './lockdown.js';
+import { guardWorkers, LAUNCH, writableDirs, inWritable } from './worker-guard.js';
+import { registerHooks, sealHooks, refuseWritableLoads } from './module-hooks.js';
 import { LOCK_FILE, readLock, rootForms, sourceHash } from './codegen-lock.js';
 import { withHint, SEE, FIX_LINE } from './hints.js';
 import { refuseCodeGeneration, stringsRefused } from './codegen-refusal.js';
@@ -386,7 +388,7 @@ function installRealm(packages, root, check) {
   // for the CommonJS modules it rewrites; take() checks the token and its caller, as it does when imported
   ObjectDefineProperty(globalThis, SymbolFor('lootless.take'), { value: take, writable: false, enumerable: false, configurable: false });
   guardStackTraces();
-  module.registerHooks({
+  registerHooks({
     load(url, context, next) {
       const r = next(url, context);
       if (r.source == null || typeof url !== 'string' || !StringPrototypeStartsWith(url, 'file:')) return r;
@@ -429,12 +431,16 @@ function installRealm(packages, root, check) {
 // Installed only when lootless-start preloads this module (it sets the marker, which is removed here): imported later,
 // by the app or by an import() of input, it installs nothing. In a worker thread the marker is gone (the main thread removed it), but the worker runs the same --import first
 const preloaded = process.env.LOOTLESS_PRELOAD === '1' || (!isMainThread && process.execArgv.includes(`--import=${SELF}`));
-const mode = process.env.LOOTLESS_CODEGEN || 'enforce';
-const recordFd = Number(process.env.LOOTLESS_CODEGEN_FD);
+// a worker is enforced, whatever its environment says: new Worker(file, { env }) sets that environment
+const mode = isMainThread ? process.env.LOOTLESS_CODEGEN || 'enforce' : 'enforce';
+const recordFd = isMainThread ? Number(process.env.LOOTLESS_CODEGEN_FD) : NaN;
+// record lines carry this run's key: the app can write to the pipe too, and lootless-start takes only keyed lines
+const recordKey = isMainThread ? process.env.LOOTLESS_CODEGEN_KEY || '' : '';
 delete process.env.LOOTLESS_PRELOAD;
 delete process.env.LOOTLESS_CODEGEN;
 delete process.env.LOOTLESS_CODEGEN_FD;
-if (preloaded && process.env.LOOTLESS_POLICY) {
+delete process.env.LOOTLESS_CODEGEN_KEY;
+if (preloaded && LAUNCH.policy) {
   // lockdown refuses Module.prototype._compile on anything but the file's own content; a CommonJS module of an allowed
   // package required after lockdown (lazily, by a route) compiles its rewritten source. Defined here first, always
   // (empty without code generation), so that no other code can plant a registry that accepts anything.
@@ -444,10 +450,11 @@ if (preloaded && process.env.LOOTLESS_POLICY) {
     enumerable: false,
     configurable: false,
   });
-  const policy = loadPolicy(process.env.LOOTLESS_POLICY);
+  const policy = loadPolicy(LAUNCH.policy);
   limitAddons(policy.addons.map((a) => a.package), policy.dir);
-  // allow.worker opens worker threads, not code from strings: from the first line, as lockdown would later
-  if (policy.worker) tameWorkers();
+  // allow.worker opens worker threads under the same flags and policy, and not code from strings: from the first line
+  if (policy.worker) guardWorkers();
+  refuseWritableLoads(writableDirs(), inWritable, FileURLToPath);
   const packages = new SafeSet(policy.codeGeneration.map((c) => c.package));
   // after guardStackTraces (below, with a realm), call sites come through it
   if (stringsRefused()) refuseCodeGeneration(packages, { sitesAbove: (fn, limit) => (guarded ? callSitesAbove(fn, limit) : null) });
@@ -461,9 +468,11 @@ if (preloaded && process.env.LOOTLESS_POLICY) {
     } catch {}
     const record = (line) => {
       try {
-        FsWriteSync(recordFd, line);
+        FsWriteSync(recordFd, `${recordKey}\t${line}`);
       } catch {}
     };
     installRealm(packages, policy.dir, makeCheck({ mode, known, forms: rootForms([policy.dir, asGiven]), packages, root: policy.dir, record }));
   }
+  // last: no hook after these (a hook can give any module any source; see src/module-hooks.js)
+  sealHooks();
 }

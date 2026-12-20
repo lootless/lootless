@@ -50,7 +50,7 @@ export const canonical = (p) => FsRealpathSyncNative(p);
 /** Whether p is d or inside it (case-insensitive where the platform's paths are, on Windows). */
 export const inside = (p, d) => {
   const rel = path.relative(d, p);
-  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+  return rel === '' || (!StringPrototypeStartsWith(rel, '..') && !path.isAbsolute(rel));
 };
 
 const exists = (p) => {
@@ -127,6 +127,55 @@ export function packageOf(file, root) {
 }
 
 /**
+ * The package a native addon belongs to, counted only where that package is installed for the project: directly
+ * under the root's node_modules (node_modules/<name>, node_modules/@scope/<name>), or in pnpm's store as the package
+ * itself (node_modules/.pnpm/<name>@<version>/node_modules/<name>). A copy bundled inside another package
+ * (node_modules/other/node_modules/<name>) is that package's code, not the one allow.addons names.
+ */
+export function installedPackageOf(file, root) {
+  const rel = path.relative(root, file);
+  if (!rel || StringPrototypeStartsWith(rel, '..') || path.isAbsolute(rel)) return null;
+  const parts = StringPrototypeSplit(rel, path.sep);
+  if (parts[0] !== 'node_modules') return null;
+  let i = 1;
+  let store = null;
+  if (parts[1] === '.pnpm') {
+    if (parts[3] !== 'node_modules') return null;
+    store = parts[2];
+    i = 4;
+  }
+  const scoped = typeof parts[i] === 'string' && StringPrototypeStartsWith(parts[i], '@');
+  const name = scoped ? `${parts[i]}/${parts[i + 1]}` : parts[i];
+  const after = scoped ? i + 2 : i + 1;
+  if (!name || after >= parts.length) return null;
+  for (let j = after; j < parts.length; j++) if (parts[j] === 'node_modules') return null;
+  // pnpm names a store folder after its package: @scope/name@1.0.0 as @scope+name@1.0.0
+  if (store !== null && !StringPrototypeStartsWith(store, `${scoped ? `${parts[i]}+${parts[i + 1]}` : name}@`)) return null;
+  return name;
+}
+
+/**
+ * A lootless.policy.json in a folder between the entry and the project root: written for this app, but not where
+ * lootless-start and createApp look (a workspace package, an app below a repository's root). Found so that it is not
+ * silently ignored.
+ */
+export function strayPolicy(from) {
+  let dir;
+  try {
+    const start = realpathSync(from);
+    dir = statSync(start).isDirectory() ? start : path.dirname(start);
+  } catch {
+    return null;
+  }
+  const root = projectRoot(path.join(dir, '_'));
+  for (let d = dir; d !== root && inside(d, root); d = path.dirname(d)) {
+    if (exists(path.join(d, POLICY_FILE))) return path.join(d, POLICY_FILE);
+    if (path.dirname(d) === d) break;
+  }
+  return null;
+}
+
+/**
  * Parse and check a policy file. Throws PolicyError naming the field on anything unknown, missing, or unsafe. With
  * the app's entry file, write paths that hold it are refused too.
  */
@@ -191,10 +240,20 @@ export function loadPolicy(file, { entry } = {}) {
   const code = [root, path.join(root, 'package.json'), path.join(root, 'node_modules'), dir, canonical(file), path.join(dir, LOCK_FILE)];
   if (entry) code.push(canonical(entry));
   // a package folder in it (a workspace package, vendored code): its own folder or one up to PACKAGE_DEPTH below,
-  // looking at up to PACKAGE_SCAN folders (a data folder can be large; packages sit near the top)
+  // looking at up to PACKAGE_SCAN folders (a data folder can be large; packages sit near the top). A module file as the
+  // path itself is refused too. Modules inside a writable folder are not looked for here (a file named x.js uploaded
+  // there would stop the app from starting): loading code from a writable folder is refused from the first line.
   const PACKAGE_DEPTH = 4;
   const PACKAGE_SCAN = 5000;
-  const isPackage = (top) => {
+  const CODE_FILE = /\.(c|m)?(j|t)sx?$|\.node$|\.wasm$/i;
+  const codeIn = (top) => {
+    let st;
+    try {
+      st = statSync(top);
+    } catch {
+      return null;
+    }
+    if (st.isFile()) return CODE_FILE.test(top) ? `a module: ${top}` : null;
     const queue = [[top, 0]];
     for (let seen = 0; queue.length && seen < PACKAGE_SCAN; seen++) {
       const [d, depth] = queue.shift();
@@ -204,12 +263,13 @@ export function loadPolicy(file, { entry } = {}) {
       } catch {
         continue;
       }
-      if (entries.some((e) => e.name === 'package.json' || e.name === 'node_modules')) return path.relative(top, d) || '.';
+      const pkg = entries.find((e) => e.name === 'package.json' || e.name === 'node_modules');
+      if (pkg) return `a package: ${d} has a ${pkg.name}`;
       if (depth < PACKAGE_DEPTH) for (const e of entries) if (e.isDirectory()) queue.push([path.join(d, e.name), depth + 1]);
     }
     return null;
   };
-  const holdsCode = (p) => code.find((c) => inside(c, p)) ?? (inside(p, path.join(root, 'node_modules')) ? path.join(root, 'node_modules') : undefined) ?? ((d) => (d ? `a package: ${path.join(p, d)} has a package.json or node_modules` : undefined))(isPackage(p));
+  const holdsCode = (p) => code.find((c) => inside(c, p)) ?? (inside(p, path.join(root, 'node_modules')) ? path.join(root, 'node_modules') : undefined) ?? codeIn(p) ?? undefined;
   const pathEntries = (v, where) =>
     list(v, where, (e, w) => {
       only(e, w, ['path', 'reason']);
@@ -273,15 +333,27 @@ export function loadPolicy(file, { entry } = {}) {
   return policy;
 }
 
+// the policy lootless-start named, as it was when this module loaded (before app code, under lootless-start)
+const LAUNCH_POLICY = process.env.LOOTLESS_POLICY || '';
 let current;
 /**
  * The policy of the running app, loaded once: the one lootless-start named (LOOTLESS_POLICY), else the one in the
- * project of the entry file (process.argv[1]), so that `node app.js` follows it too; null when there is none. Throws
- * PolicyError when it is invalid.
+ * project of the entry file (process.argv[1]), else of the working folder (a launcher or `node -e` outside the
+ * project), so that `node app.js` follows it too; null when there is none. Throws PolicyError when it is invalid,
+ * and an error when a policy file sits below the project root, where it would be ignored.
  */
 export function appPolicy() {
   if (current !== undefined) return current;
-  const file = process.env.LOOTLESS_POLICY || (process.argv[1] ? findPolicy(process.argv[1]) : null);
+  let file = LAUNCH_POLICY;
+  if (!file) {
+    for (const from of [process.argv[1], process.cwd()]) {
+      if (!from) continue;
+      const stray = strayPolicy(from);
+      if (stray) throw new PolicyError(POLICY_FILE, [{ message: `${stray} is not at the project root (${projectRoot(path.join(path.dirname(stray), '_'))}), so it would be ignored`, fix: 'put lootless.policy.json next to the package-lock.json of the project, or start the app with lootless-start from the folder of its own lockfile' }]);
+      file = findPolicy(from);
+      if (file) break;
+    }
+  }
   current = file ? loadPolicy(file) : null;
   return current;
 }
