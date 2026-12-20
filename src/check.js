@@ -371,7 +371,8 @@ export function checkSource(src) {
     const viaRequire = member && !(owner?.t === 'id' && namespaces.has(owner.v)) && requiredBefore(k - 1);
     span = {
       first: viaRequire ? code[k - 5] : member && owner ? owner : tok,
-      last: callAt > 0 ? code[match[callAt] > callAt ? match[callAt] : code.length - 1] : tok,
+      // (0, eval)(x): the call after the parenthesis that holds the name
+      last: callAt > 0 ? code[match[callAt] > callAt ? match[callAt] : code.length - 1] : code[k + 1]?.v === ')' && code[k + 2]?.v === '(' && match[k + 2] > k + 2 ? code[match[k + 2]] : tok,
       binding: (importedModule ? boundAt.get(name) : member && owner?.t === 'id' && namespaces.has(owner.v) ? boundAt.get(owner.v) : null) ?? null,
     };
 

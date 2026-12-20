@@ -3,7 +3,7 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync, mkdirSync, renameSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync, mkdirSync, renameSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -20,13 +20,25 @@ describe('[changed-lines] the lines of a diff', () => {
         '--- a/src/a.js',
         '+++ b/src/a.js',
         '@@ -3 +3 @@ x', // line 3 rewritten, and line 4: the old line 3 may have ended in an ignore comment covering it
+        '-old',
+        '+new',
         '@@ -10,0 +11,2 @@', // lines 11-12 added
+        '+a',
+        '+b',
         '@@ -20,2 +21,0 @@', // two lines deleted after new line 21: line 22 follows them
+        '-c',
+        '-d',
         '@@ -30,3 +29,1 @@', // three lines become one: line 30 follows
+        '-e',
+        '-f',
+        '-g',
+        '\\ No newline at end of file',
+        '+h',
         'diff --git a/gone.js b/gone.js',
         '--- a/gone.js',
         '+++ /dev/null',
         '@@ -1,5 +0,0 @@',
+        '-1', '-2', '-3', '-4', '-5',
       ].join('\n'),
     );
     assert.deepEqual([...files.keys()], ['src/a.js']);
@@ -36,8 +48,14 @@ describe('[changed-lines] the lines of a diff', () => {
   test('file names: a trailing tab (a name with a space) and C quoting (UTF-8 bytes in octal, escapes)', () => {
     assert.equal(unquotePath('src/a.js'), 'src/a.js');
     assert.equal(unquotePath('"src/\\303\\274 \\"q\\"\\\\.js"'), 'src/ü "q"\\.js');
-    const files = parseDiff('+++ b/my file.js\t\n@@ -1 +1 @@\n+++ "b/\\303\\274.js"\n@@ -0,0 +1 @@\n');
+    const files = parseDiff('diff --git a/my file.js b/my file.js\n+++ b/my file.js\t\n@@ -1 +1 @@\n-x\n+y\ndiff --git "a/\\303\\274.js" "b/\\303\\274.js"\n+++ "b/\\303\\274.js"\n@@ -0,0 +1 @@\n+z\n');
     assert.deepEqual([...files.keys()], ['my file.js', 'ü.js']);
+  });
+
+  test('release-candidate audit: a line of a hunk is content, whatever it reads (an added "++ i;" is printed "+++ i;")', () => {
+    const files = parseDiff(['diff --git a/a.js b/a.js', '--- a/a.js', '+++ b/a.js', '@@ -1,0 +2,2 @@', '+++ i;', '++++ /dev/null', '@@ -9,0 +11 @@', '+eval(x);'].join('\n'));
+    assert.deepEqual([...files.keys()], ['a.js']);
+    assert.deepEqual([...files.get('a.js')].sort((a, b) => a - b), [2, 3, 11]);
   });
 
   test('a finding knows the lines it depends on: the whole call, and the import it was reached through', () => {
@@ -62,7 +80,10 @@ describe('[changed-lines] lootless-check --since on a fixture repository', () =>
     return { dir, git };
   }
   function write(dir, files) {
-    for (const [name, content] of Object.entries(files)) writeFileSync(path.join(dir, name), content);
+    for (const [name, content] of Object.entries(files)) {
+      mkdirSync(path.dirname(path.join(dir, name)), { recursive: true });
+      writeFileSync(path.join(dir, name), content);
+    }
   }
   const check = (dir, ...args) => spawnSync(process.execPath, [CHECK, ...args], { cwd: dir, encoding: 'utf8' });
   const found = (r) => JSON.parse(r.stdout).findings.map((f) => `${path.basename(f.file)}:${f.line} ${f.rule}`);
@@ -111,15 +132,16 @@ describe('[changed-lines] lootless-check --since on a fixture repository', () =>
     }
   });
 
-  test('a moved file is not new code; a name with a space and a non-ASCII letter is matched', () => {
-    const { dir, git } = repo({ 'src/moved.js': 'eval(a);\n'.repeat(5), 'src/my file ü.js': 'eval(a);\nexport {};\n' });
+  test('a moved file is new code (where it came from may never have been scanned); a name with a space and a non-ASCII letter is matched', () => {
+    const { dir, git } = repo({ 'docs/moved.js': 'eval(a);\n'.repeat(2), 'src/my file ü.js': 'eval(a);\nexport {};\n' });
     try {
-      renameSync(path.join(dir, 'src/moved.js'), path.join(dir, 'src/renamed.js'));
+      mkdirSync(path.join(dir, 'src'), { recursive: true });
+      renameSync(path.join(dir, 'docs/moved.js'), path.join(dir, 'src/renamed.js'));
       write(dir, { 'src/my file ü.js': 'eval(a);\nexport {};\nnew Function(b);\n' });
       git('add', '-A');
-      const r = check(dir, '--json', '--since', 'main');
-      assert.deepEqual(found(r), ['my file ü.js:3 function-constructor']);
-      assert.equal(JSON.parse(r.stdout).since.unchanged, 6);
+      const r = check(dir, '--json', '--since', 'main', 'src');
+      assert.deepEqual(found(r).sort(), ['my file ü.js:3 function-constructor', 'renamed.js:1 eval', 'renamed.js:2 eval']);
+      assert.equal(JSON.parse(r.stdout).since.unchanged, 1);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -161,5 +183,106 @@ describe('[changed-lines] lootless-check --since on a fixture repository', () =>
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  // release-candidate audit (AUDITS #26): ways a pull request hid code or widening from --since
+  test('a file git would call binary (a NUL, or *.js -diff in .gitattributes) still shows its lines', () => {
+    const { dir, git } = repo({ 'src/old.js': 'export const a = 1;\n' });
+    try {
+      write(dir, { 'src/new.js': '// \u0000\nexport const b = eval(x);\n', '.gitattributes': '*.js -diff\n', 'src/old.js': 'export const a = eval(y);\n' });
+      git('add', '-A');
+      git('commit', '-q', '-m', 'change');
+      const r = check(dir, '--json', '--since', 'main', 'src');
+      assert.deepEqual(found(r).sort(), ['new.js:2 eval', 'old.js:1 eval']);
+      assert.equal(r.status, 1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('an added line that reads "++ i;" does not hide the hunks after it', () => {
+    const { dir, git } = repo({ 'src/a.js': 'let i = 0;\nexport const x = 1;\n' });
+    try {
+      write(dir, { 'src/a.js': 'let i = 0;\n++ i;\nexport const x = 1;\nexport const b = eval(input);\n' });
+      git('commit', '-q', '-am', 'change');
+      assert.deepEqual(found(check(dir, '--json', '--since', 'main', 'src')), ['a.js:4 eval']);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('changed files the walk would skip are scanned: a dot-folder, an "out" folder, a file over 2MB', () => {
+    const { dir, git } = repo({ 'src/a.js': 'export {};\n' });
+    try {
+      write(dir, { 'src/.util/x.js': 'eval(a);\n', 'src/out/y.js': 'new Function(b);\n', 'src/big.js': `${'// pad\n'.repeat(300_000)}eval(c);\n` });
+      git('add', '-A');
+      git('commit', '-q', '-m', 'change');
+      assert.deepEqual(found(check(dir, '--json', '--since', 'main', 'src')).sort(), ['big.js:300001 eval', 'x.js:1 eval', 'y.js:1 function-constructor']);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('a root that is a link is not scanned silently: exit 2; markdown shows warnings', () => {
+    const { dir } = repo({ 'lib/a.js': 'eval(a);\n' });
+    try {
+      rmSync(path.join(dir, 'src'), { recursive: true, force: true });
+      symlinkSync(path.join(dir, 'lib'), path.join(dir, 'src'), 'junction');
+      const r = check(dir, '--since', 'main', '--markdown', 'src', 'package.json');
+      assert.equal(r.status, 2);
+      assert.match(r.stdout, /could not read `src: a symbolic link, not scanned/);
+      assert.match(r.stdout, /- warning: `package\.json: /);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('removing the policy file is a widening', () => {
+    const { dir, git } = repo({ 'package-lock.json': '{}', 'lootless.policy.json': '{"version":1}' });
+    try {
+      git('rm', '-q', 'lootless.policy.json');
+      git('commit', '-q', '-m', 'change');
+      const r = check(dir, '--json', '--since', 'main', '--fail-on-widening', 'src');
+      assert.equal(r.status, 1);
+      assert.match(JSON.parse(r.stdout).since.policy.widened[0].says, /the policy file is removed/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('a write path that the change turns into a link is a widening (the text of the policy is unchanged)', { skip: process.platform === 'win32' && 'git on Windows stores links as files by default' }, () => {
+    const { dir, git } = repo({ 'package-lock.json': '{}', 'data/.keep': '', 'src/routes.js': 'export {};\n', 'lootless.policy.json': JSON.stringify({ version: 1, allow: { write: [{ path: './data', reason: 'uploads' }] } }) });
+    try {
+      git('rm', '-q', '-r', 'data');
+      symlinkSync('src', path.join(dir, 'data'));
+      git('add', '-A');
+      git('commit', '-q', '-m', 'change');
+      const r = check(dir, '--json', '--since', 'main', '--fail-on-widening', 'src');
+      assert.equal(r.status, 1, r.stdout + r.stderr);
+      assert.match(JSON.parse(r.stdout).since.policy.widened[0].says, /\.\/data goes through a symbolic link this change added or changed \(data\)/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('every root\'s project is compared, not only the first', () => {
+    const { dir, git } = repo({
+      'apps/a/package.json': '{}', 'apps/a/package-lock.json': '{}', 'apps/a/src/x.js': 'export {};\n', 'apps/a/lootless.policy.json': '{"version":1}',
+      'apps/b/package.json': '{}', 'apps/b/package-lock.json': '{}', 'apps/b/src/y.js': 'export {};\n', 'apps/b/lootless.policy.json': '{"version":1}',
+    });
+    try {
+      write(dir, { 'apps/b/lootless.policy.json': JSON.stringify({ version: 1, allow: { childProcess: { reason: 'image tool' } } }) });
+      git('commit', '-q', '-am', 'change');
+      const r = check(dir, '--json', '--since', 'main', '--fail-on-widening', 'apps/a/src', 'apps/b/src');
+      assert.equal(r.status, 1);
+      assert.deepEqual(JSON.parse(r.stdout).since.policy.widened.map((w) => w.section), ['apps/b: allow.childProcess']);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('(0, eval)(x): a change to the argument counts', () => {
+    const [f] = checkSource('(0, eval)(\n  x,\n);\n');
+    assert.deepEqual(f.span, [1, 3]);
   });
 });
