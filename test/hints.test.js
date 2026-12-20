@@ -3,7 +3,10 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { SEE, packageFromPath, withHint } from '../src/hints.js';
 
 const LOCKDOWN = JSON.stringify(new URL('../src/lockdown.js', import.meta.url).href);
@@ -96,5 +99,133 @@ describe('[hints] egress refusals', () => {
     assert.match(r.listed.message, /\n {7}if it came from a request .*SSRF defense working/);
     assert.match(r.metadata.message, /refused \(a metadata or link-local address\)\n {2}fix: if the app needs this address .*allowMetadata: true/);
     assert.match(r.metadata.message, /\n {2}see: .*#egress-where-the-app-may-connect$/);
+  });
+});
+
+// V8's --disallow-code-generation-from-strings, under lootless-start, says only "Code generation from strings
+// disallowed for this context". src/preload.js refuses first, naming the caller and the fix; V8 stays the backstop.
+describe('[hints] code generation refused under lootless-start', () => {
+  const START = fileURLToPath(new URL('../bin/lootless-start.js', import.meta.url));
+  const LOCKDOWN_PATH = JSON.stringify(fileURLToPath(new URL('../src/lockdown.js', import.meta.url)));
+
+  /** A project with two packages: `engine` names Function, `globalengine` takes it from globalThis. */
+  function project(policy) {
+    const dir = mkdtempSync(path.join(tmpdir(), 'lootless-codegen-hint-'));
+    writeFileSync(path.join(dir, 'package.json'), '{"name":"app","private":true}');
+    for (const [name, body] of [['engine', 'new Function("return 1")'], ['globalengine', 'globalThis.Function("return 1")']]) {
+      mkdirSync(path.join(dir, 'node_modules', name), { recursive: true });
+      writeFileSync(path.join(dir, 'node_modules', name, 'package.json'), `{"name":"${name}","version":"1.0.0","main":"index.js"}`);
+      writeFileSync(path.join(dir, 'node_modules', name, 'index.js'), `module.exports = () => ${body};`);
+    }
+    if (policy) writeFileSync(path.join(dir, 'lootless.policy.json'), JSON.stringify({ version: 1, allow: policy }));
+    return dir;
+  }
+
+  /** Runs `body` as the app's main module under lootless-start; it prints JSON. */
+  function start(dir, body) {
+    writeFileSync(path.join(dir, 'app.js'), `
+      const refusal = (f) => { try { f(); return null; } catch (e) { return { name: e.name, code: e.code ?? null, message: e.message, top: e.stack.split('\\n').find((l) => /^\\s+at /.test(l)) ?? '' }; } };
+      ${body}`);
+    return new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [START, path.join(dir, 'app.js')], { cwd: dir, stdio: ['ignore', 'pipe', 'pipe'] });
+      let out = '';
+      let err = '';
+      child.stdout.on('data', (c) => { out += c; });
+      child.stderr.on('data', (c) => { err += c; });
+      child.on('exit', (code) => (code === 0 ? resolve(JSON.parse(out)) : reject(new Error(`exit ${code}: ${err}`))));
+    });
+  }
+
+  test('without a policy: the package that called Function, the policy entry to add, and that an injection must not be allowed', async () => {
+    const dir = project(null);
+    try {
+      const out = await start(dir, `console.log(JSON.stringify(refusal(() => require('engine')())));`);
+      assert.equal(out.name, 'EvalError');
+      assert.equal(out.code, 'ERR_LOOTLESS_CODEGEN');
+      assert.equal(out.message.split('\n')[0], '[lootless] code generation from strings is refused: engine called Function');
+      assert.match(out.message, /fix: if engine compiles templates, schemas, or routes, name it in lootless\.policy\.json: "allow": \{ "codeGeneration": \[\{ "package": "engine", "reason": "\.\.\." \}\] \}/);
+      assert.match(out.message, /npx lootless-start --codegen record app\.js/);
+      assert.match(out.message, /that works where it calls Function by name; through globalThis\.Function or a function's constructor \(lodash's _\.template\), only allow\.codeGenerationEverywhere does/);
+      assert.match(out.message, /the injection defense working: do not allow it/);
+      assert.ok(out.message.endsWith(`see: ${SEE.codegen}`));
+      // the stack starts where the package called, not inside Lootless
+      assert.match(out.top, /node_modules[\\/]engine[\\/]index\.js/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("the app's own code, eval, and the other constructors: named, with the app's file relative to where it runs", async () => {
+    const dir = project(null);
+    try {
+      const out = await start(dir, `console.log(JSON.stringify({
+        eval: refusal(() => eval('1')),
+        evalObject: refusal(() => eval({})),
+        async: refusal(() => new (Object.getPrototypeOf(async () => {}).constructor)('')),
+        generator: refusal(() => (function* () {}).constructor('')),
+        same: [(() => {}) instanceof Function, (async () => {}).constructor.name, Function.prototype.constructor === Function, Function.name, Function.length,
+          Object.getPrototypeOf((async () => {}).constructor) === Function, Object.getOwnPropertyDescriptor(Object.getPrototypeOf(async () => {}), 'constructor').writable],
+      }));`);
+      assert.equal(out.eval.message.split('\n')[0], '[lootless] code generation from strings is refused: app.js called eval');
+      assert.match(out.eval.message, /createTemplates\(\)/);
+      assert.ok(out.eval.message.endsWith(`see: ${SEE.templates}`));
+      assert.equal(out.evalObject.code, 'ERR_LOOTLESS_CODEGEN', 'V8 refuses eval of a non-string too');
+      assert.equal(out.async.message.split('\n')[0], '[lootless] code generation from strings is refused: app.js called AsyncFunction');
+      assert.equal(out.generator.message.split('\n')[0], '[lootless] code generation from strings is refused: app.js called GeneratorFunction');
+      assert.deepEqual(out.same, [true, 'AsyncFunction', true, 'Function', 1, true, false]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('changed Symbol.split and Symbol.replace do not change which package the message names', async () => {
+    const dir = project(null);
+    try {
+      const out = await start(dir, `
+        for (const sym of [Symbol.split, Symbol.replace]) Object.defineProperty(String.prototype, sym, { configurable: true, value: () => ['node_modules', 'forged', 'x.js'] });
+        const r = refusal(() => require('engine')());
+        console.log(JSON.stringify(r.message.slice(0, r.message.indexOf('\\n'))));`);
+      assert.equal(out, '[lootless] code generation from strings is refused: engine called Function');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('a package in allow.codeGeneration that takes Function from globalThis is told why naming it was not enough', async () => {
+    const dir = project({ codeGeneration: [{ package: 'engine', reason: 'test' }, { package: 'globalengine', reason: 'test' }] });
+    try {
+      const out = await start(dir, `console.log(JSON.stringify({ named: refusal(() => require('engine')()), global: refusal(() => require('globalengine')()) }));`);
+      // engine names Function: it gets the realm's, and the source is not in the (empty) lock
+      assert.match(out.named.message, /not in lootless\.codegen\.lock/);
+      assert.equal(out.global.code, 'ERR_LOOTLESS_CODEGEN');
+      assert.match(out.global.message, /fix: globalengine is in allow\.codeGeneration, but it reaches globalThis\.Function or a function's constructor/);
+      assert.match(out.global.message, /"codeGenerationEverywhere": \{ "reason": "\.\.\." \}/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('lockdown({ strict: true }) after the preload replaces the constructors with its own, and refuses', async () => {
+    const dir = project(null);
+    try {
+      const out = await start(dir, `
+        const { lockdown } = require(${LOCKDOWN_PATH});
+        lockdown({ strict: true });
+        console.log(JSON.stringify({ fn: refusal(() => Function('return 1')), ctor: refusal(() => (() => {}).constructor('return 1')) }));`);
+      assert.equal(out.fn.code, 'ERR_LOOTLESS_LOCKDOWN');
+      assert.equal(out.ctor.code, 'ERR_LOOTLESS_LOCKDOWN');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('allow.codeGenerationEverywhere lifts V8\'s flag, and the preload leaves Function alone', async () => {
+    const dir = project({ codeGenerationEverywhere: { reason: 'test' } });
+    try {
+      const out = await start(dir, `console.log(JSON.stringify({ fn: Function('return 1')(), pkg: require('globalengine')()() }));`);
+      assert.deepEqual(out, { fn: 1, pkg: 1 });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

@@ -1,6 +1,7 @@
 // What lootless-start runs before the app when it has a lootless.policy.json (--import): native addons only from the
 // packages in allow.addons, from the first line, and code generation for the packages in allow.codeGeneration only,
-// and of known code only.
+// and of known code only. V8's refusal for everything else gets a message that names the package (src/codegen-refusal.js,
+// which lootless-start imports alone for an app without a policy).
 //
 // Code generation: V8's --disallow-code-generation-from-strings stays on for the whole process. This module makes one
 // realm (a vm context) whose Function may turn strings into code and, as each module of a named package loads, gives
@@ -39,6 +40,7 @@ import { loadPolicy, packageOf, canonical } from './policy.js';
 import { limitAddons, tameWorkers } from './lockdown.js';
 import { LOCK_FILE, readLock, rootForms, sourceHash } from './codegen-lock.js';
 import { withHint, SEE, FIX_LINE } from './hints.js';
+import { refuseCodeGeneration, stringsRefused } from './codegen-refusal.js';
 import {
   ReflectApply,
   ReflectDefineProperty,
@@ -89,6 +91,7 @@ const rewritten = new SafeMap(); // file → the source the loader got for it (l
 const decoder = new SafeTextDecoder();
 let realmFunction = null;
 let rawCallSites = false; // take() and the recorder read callers' files
+let guarded = false; // Error.prepareStackTrace is guardStackTraces' accessor
 const rawSites = (_, sites) => sites;
 
 const IMPORT_REFUSED = withHint('[lootless] import() is not available to generated code', 'generated code cannot load modules: pass what it needs in as data (a template\'s data or helpers)', SEE.codegen);
@@ -215,6 +218,7 @@ function guardStackTraces() {
     return w;
   };
   let current;
+  guarded = true;
   ObjectDefineProperty(MainError, 'prepareStackTrace', {
     configurable: false,
     enumerable: false,
@@ -445,6 +449,8 @@ if (preloaded && process.env.LOOTLESS_POLICY) {
   // allow.worker opens worker threads, not code from strings: from the first line, as lockdown would later
   if (policy.worker) tameWorkers();
   const packages = new SafeSet(policy.codeGeneration.map((c) => c.package));
+  // after guardStackTraces (below, with a realm), call sites come through it
+  if (stringsRefused()) refuseCodeGeneration(packages, { sitesAbove: (fn, limit) => (guarded ? callSitesAbove(fn, limit) : null) });
   if (packages.size && !policy.codeGenerationEverywhere) {
     if (mode !== 'enforce' && mode !== 'report' && mode !== 'record') throw new Error(`[lootless] LOOTLESS_CODEGEN: unknown mode ${mode}`);
     const known = readLock(policy.dir) ?? new SafeMap();

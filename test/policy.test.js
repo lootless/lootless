@@ -797,6 +797,60 @@ describe('[policy] audit (2026-12-20): the realm, the lock, and what the checks 
   });
 });
 
+// split and replaceAll look up Symbol.split and Symbol.replace on a string argument through String.prototype: an
+// unrecorded source hashed as a recorded one, and another package was taken for an allowed one.
+describe('[policy] audit (2026-12-20): Symbol.split and Symbol.replace', () => {
+  const PRIMORDIALS = JSON.stringify(new URL('../src/primordials.js', import.meta.url).href);
+  const LOCK = JSON.stringify(new URL('../src/codegen-lock.js', import.meta.url).href);
+  const POLICY = JSON.stringify(new URL('../src/policy.js', import.meta.url).href);
+  const node = (script) => {
+    const r = spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8' });
+    if (r.status !== 0) throw new Error(r.stderr);
+    return JSON.parse(r.stdout);
+  };
+
+  test('the captured split and replaceAll give what the built-ins give, and look nothing up', () => {
+    const out = node(`
+      import { StringPrototypeSplit as split, StringPrototypeReplaceAll as replaceAll } from ${PRIMORDIALS};
+      const cases = [['a/b//c/', '/'], ['', '/'], ['abc', ''], ['abc', 'x'], ['xx', 'x'], ['a\\\\b', '\\\\']];
+      const same = cases.every(([s, sep]) => JSON.stringify(split(s, sep)) === JSON.stringify(s.split(sep)))
+        && [['a-b-c', '-', '+'], ['aaa', 'aa', 'b'], ['x', 'y', 'z'], ['C:/app/x C:/app', 'C:/app', '\\0R\\0']].every(([s, f, r]) => replaceAll(s, f, r) === s.replaceAll(f, r));
+      const hits = [];
+      for (const sym of [Symbol.split, Symbol.replace]) Object.defineProperty(String.prototype, sym, { configurable: true, value: () => { hits.push(String(sym)); return 'forged'; } });
+      const after = [split('a/b', '/'), replaceAll('a/b', '/', '-')];
+      console.log(JSON.stringify({ same, after, hits }));`);
+    assert.deepEqual(out, { same: true, after: [['a', 'b'], 'a-b'], hits: [] });
+  });
+
+  test('a changed Symbol.replace does not make an unrecorded source hash as a recorded one', () => {
+    const out = node(`
+      import { sourceHash, rootForms } from ${LOCK};
+      const forms = rootForms([process.cwd()]);
+      const recorded = sourceHash('Function', '["return 1"]', forms);
+      Object.defineProperty(String.prototype, Symbol.replace, { configurable: true, value: () => 'return 1' });
+      console.log(JSON.stringify({ same: sourceHash('Function', '["return process.env"]', forms) === recorded }));`);
+    assert.deepEqual(out, { same: false });
+  });
+
+  test('a changed Symbol.split does not make another package an allowed one', () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'lootless-split-'));
+    try {
+      mkdirSync(path.join(root, 'node_modules', 'evil'), { recursive: true });
+      const file = path.join(root, 'node_modules', 'evil', 'index.js');
+      writeFileSync(file, '');
+      const out = node(`
+        import { packageOf, canonical } from ${POLICY};
+        const root = canonical(${JSON.stringify(root)});
+        const file = canonical(${JSON.stringify(file)});
+        Object.defineProperty(String.prototype, Symbol.split, { configurable: true, value: () => ['node_modules', 'engine', 'index.js'] });
+        console.log(JSON.stringify({ pkg: packageOf(file, root) }));`);
+      assert.deepEqual(out, { pkg: 'evil' });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
 // On Node 22.19, a CommonJS module required by CommonJS got a require() that failed on an ES module, so the rewritten
 // module's require(preload.js).take() threw "Cannot read properties of undefined (reading 'exports')" and the app
 // crashed loading any allowed CommonJS package (ejs) from a CommonJS app.

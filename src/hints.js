@@ -9,6 +9,7 @@ export const SEE = Object.freeze({
   lockdown: `${README}lockdown-refuse-the-usual-steps-from-a-bug-to-code-execution`,
   policy: `${README}the-policy-file-lootlesspolicyjson`,
   codegen: `${README}code-generation-for-named-packages-lootlesscodegenlock`,
+  templates: `${README}templates-compiled-at-run-time-createtemplates`,
   inProcess: `${README}in-the-process-applisten`,
   egress: `${README}egress-where-the-app-may-connect`,
   isolation: `${README}isolation-experimental-limit-what-a-breach-can-reach`,
