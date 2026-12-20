@@ -796,3 +796,47 @@ describe('[policy] audit (2026-12-20): the realm, the lock, and what the checks 
     assert.notEqual(sourceHash('Function', inside, forms), sourceHash('Function', marker, forms));
   });
 });
+
+// On Node 22.19, a CommonJS module required by CommonJS got a require() that failed on an ES module, so the rewritten
+// module's require(preload.js).take() threw "Cannot read properties of undefined (reading 'exports')" and the app
+// crashed loading any allowed CommonJS package (ejs) from a CommonJS app.
+describe('[policy] a CommonJS app requiring an allowed CommonJS package (Node 22.19)', () => {
+  const files = {
+    'package.json': '{"name":"app","private":true}',
+    'node_modules/engine/package.json': '{"name":"engine","version":"1.0.0","main":"index.js"}',
+    'node_modules/engine/index.js': "'use strict';\nmodule.exports = (n) => new Function('n', 'return n * 2')(n);",
+    'lootless.policy.json': { version: 1, allow: { codeGeneration: [{ package: 'engine', reason: 'compiles templates at run time' }] } },
+    'app.js': "try { console.log(JSON.stringify({ value: require('engine')(21) })); } catch (e) { console.log(JSON.stringify({ error: e.message.split('\\n')[0] })); }",
+  };
+
+  test('it loads, records, and runs what was recorded', async () => {
+    const dir = project(files);
+    try {
+      const enforced = await runStart([path.join(dir, 'app.js')], { cwd: dir });
+      assert.match(JSON.parse(enforced.out).error, /not in lootless\.codegen\.lock/, enforced.err);
+      const recorded = await runStart(['--codegen', 'record', path.join(dir, 'app.js')], { cwd: dir });
+      assert.deepEqual(JSON.parse(recorded.out), { value: 42 }, recorded.err);
+      const again = await runStart([path.join(dir, 'app.js')], { cwd: dir });
+      assert.deepEqual(JSON.parse(again.out), { value: 42 }, again.err);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('the take() it reaches is fixed, and refuses a caller other than the module it issued the token for', async () => {
+    const dir = project({ ...files, 'app.js': `
+      const key = Symbol.for('lootless.take');
+      const d = Object.getOwnPropertyDescriptor(globalThis, key);
+      let replaced = 'no';
+      try { globalThis[key] = () => 'mine'; replaced = globalThis[key]() === 'mine' ? 'yes' : 'no'; } catch {}
+      let refused = null;
+      try { globalThis[key]('not-a-token'); } catch (e) { refused = e.message; }
+      console.log(JSON.stringify({ writable: d.writable, configurable: d.configurable, replaced, refused }));` });
+    try {
+      const r = await runStart([path.join(dir, 'app.js')], { cwd: dir });
+      assert.deepEqual(JSON.parse(r.out), { writable: false, configurable: false, replaced: 'no', refused: '[lootless] code generation: not a module of a package in allow.codeGeneration' }, r.err);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
