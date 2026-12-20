@@ -149,6 +149,8 @@ npx lootless-start --allow-write ./data app.js     # --allow-code-generation, --
 
 The project is the outermost folder above the app with a `package.json` and `node_modules` or a lockfile (a workspace root), never the home folder or a filesystem root; it is printed at startup, and `--root` sets it. A directory the app may write, it may read, and code is never loaded from it, from the app's first line. Permission options in `NODE_OPTIONS` are ignored, however they are written (quoted, or with `_`). After the preload, `module.registerHooks` and `module.register` are refused: a module hook can give any module any source, which is code from strings by another way. Loaders that need hooks (tsx, a coverage tool) run before it, from `NODE_OPTIONS="--import ..."`.
 
+`lootless-start --learn app.js` (or the entry your tests start) runs the app without the permission model or the refusal of code from strings, and writes what it used to `lootless.policy.proposed.json`: each entry with a `TODO` reason and where it came from. Anything used after the app accepted its first connection is marked (a request may have chosen it, even from a queue or a stream event later on); only what it did while starting is not. A folder that holds the app's code, the project root, and its configuration files are never proposed as writable: they become notes. Nothing is applied. It is refused with `NODE_ENV=production` (in any case): learn from tests, not from traffic. Learning trusts the code it runs, since nothing is refused meanwhile: a package that wants to hide what it does can (through `process.binding`, or by writing to the report pipe as a worker without the preload could). Worker threads are learned too, child processes are not followed, and a worker with `env: SHARE_ENV` is noted but not observed.
+
 ### The policy file: `lootless.policy.json`
 
 **`lootless.policy.json`** is where an app declares what it needs beyond that, each with a reason. Every protection stays on; the policy lists only exceptions, so a reviewer reads one file to see what the app may do, and a pull request that widens it changes that file. `lootless-start`, lockdown, egress, and `lootless-check` read it from the project root, and when it exists it is the only source of exceptions (`lootless-start` refuses its `--allow-*` options, `createApp` and `guardEgress` their egress destinations).
@@ -672,7 +674,7 @@ Limits: Shield is a filter, not isolation. A vulnerability whose request looks n
 ## Running
 
 ```bash
-npm test          # 601 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
+npm test          # 606 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
 npm run test:os   # Docker: attack suite against a network-less sandbox host (network and memory isolation)
 npm run bench     # isolation performance
 npm run bench:per-request   # per-request isolation: wasm vs cell vs process

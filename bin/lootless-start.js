@@ -31,13 +31,14 @@
 // Function too (Node allows them in every new context, whatever the flag). vm itself is not refused: lootless-check finds it.
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { constants as osConstants } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { projectRoot, isTop } from '../src/project.js';
 import { findPolicy, loadPolicy, strayPolicy } from '../src/policy.js';
 import { LOCK_FILE, SOURCES_DIR, readLock, lockText, hashCanonical, sourceText } from '../src/codegen-lock.js';
+import { propose } from '../src/learn-proposal.js';
 
 // node-gyp-build and detect-libc read these to choose a prebuilt binary, and fail when they cannot (permission errors
 // are not 'missing')
@@ -47,7 +48,7 @@ const fail = (message) => {
   process.stderr.write(`[lootless-start] ${message}\n`);
   process.exit(2);
 };
-const usage = () => fail('usage: lootless-start [--codegen record|report|enforce] [--root dir] [--allow-write dir] [--allow-read path] [--allow-child-process] [--allow-worker] [--allow-addons] [--allow-code-generation] [--allow-proto] app.js [args...]');
+const usage = () => fail('usage: lootless-start [--learn] [--codegen record|report|enforce] [--root dir] [--allow-write dir] [--allow-read path] [--allow-child-process] [--allow-worker] [--allow-addons] [--allow-code-generation] [--allow-proto] app.js [args...]');
 
 const argv = process.argv.slice(2);
 const writes = [];
@@ -55,6 +56,7 @@ const reads = [];
 const on = new Set();
 let rootOption = null;
 let codegen = null;
+let learn = false;
 let i = 0;
 for (; i < argv.length; i++) {
   const a = argv[i];
@@ -67,7 +69,8 @@ for (; i < argv.length; i++) {
   } else if (a === '--codegen') {
     codegen = argv[++i];
     if (!['record', 'report', 'enforce'].includes(codegen)) fail('--codegen: record, report, or enforce');
-  } else if (FLAGS.has(a)) on.add(a);
+  } else if (a === '--learn') learn = true;
+  else if (FLAGS.has(a)) on.add(a);
   else if (a.startsWith('--')) usage();
   else break;
 }
@@ -76,6 +79,12 @@ if (!entry || !existsSync(entry) || !statSync(entry).isFile()) usage();
 // canonical (case, Windows short names), as the policy and lockdown compare paths
 const main = realpathSync.native(entry);
 const mainAsGiven = realpathSync(entry);
+
+// --learn: the app runs without the permission model and V8's refusal, and what it uses becomes a proposed policy
+if (learn) {
+  if (/^production$/i.test(String(process.env.NODE_ENV ?? '').trim())) fail('--learn runs the app unprotected, to see what it uses: not with NODE_ENV=production (learn from your tests, in development or CI)');
+  if (codegen || on.size || writes.length || reads.length) fail('--learn takes no other option but --root: it learns what the app needs');
+}
 
 // With a policy file, it is the only source of exceptions: the options above would widen it out of review
 const policyFile = findPolicy(main);
@@ -201,7 +210,55 @@ function nodeOptions(text) {
   return out;
 }
 
-const child = spawn(process.execPath, [...flags, main, ...argv.slice(i + 1)], { stdio: codegen === 'record' ? ['inherit', 'inherit', 'inherit', 'pipe'] : 'inherit', env });
+// --learn: none of the flags above; src/learn.js notes what the app uses, on the same kind of keyed pipe
+if (learn) {
+  flags.length = 0;
+  flags.push('--disable-sigusr1', `--import=${new URL('../src/learn.js', import.meta.url).href}`);
+  for (const k of ['LOOTLESS_PRELOAD', 'LOOTLESS_POLICY', 'LOOTLESS_WRITABLE', 'LOOTLESS_CODEGEN']) delete env[k];
+  env.LOOTLESS_LEARN_FD = '3';
+  env.LOOTLESS_LEARN_KEY = recordKey;
+  env.LOOTLESS_LEARN_ROOT = realpathSync.native(root);
+  process.stderr.write('[lootless-start] --learn: the app runs without the permission model or the refusal of code from strings, and what it uses is written down; run your tests through it, not production traffic\n');
+}
+const piped = codegen === 'record' || learn;
+const child = spawn(process.execPath, [...flags, main, ...argv.slice(i + 1)], { stdio: piped ? ['inherit', 'inherit', 'inherit', 'pipe'] : 'inherit', env });
+const learned = [];
+let learnedDone = Promise.resolve();
+if (learn) {
+  let pending = '';
+  learnedDone = new Promise((resolve) => {
+    child.stdio[3].setEncoding('utf8');
+    child.stdio[3].on('data', (chunk) => {
+      pending += chunk;
+      const lines = pending.split('\n');
+      pending = lines.pop();
+      for (const line of lines) {
+        const tab = line.indexOf('\t');
+        if (tab < 0 || line.slice(0, tab) !== recordKey) continue;
+        try {
+          const use = JSON.parse(line.slice(tab + 1));
+          if (use && typeof use.kind === 'string' && typeof use.value === 'string' && use.from && typeof use.from === 'object') learned.push(use);
+        } catch {}
+      }
+    });
+    child.stdio[3].on('close', resolve);
+  });
+}
+/** --learn: the proposal, next to the policy (never the policy itself). */
+function writeLearned() {
+  const { proposal, notes, count } = propose(learned, { root: realpathSync.native(root), policy });
+  const file = path.join(root, 'lootless.policy.proposed.json');
+  // the app could have put a link here, to have this process overwrite another file: written next to it, then renamed
+  // over it (a rename replaces a link, never follows it); a previous proposal is kept as .previous.json
+  try {
+    if (lstatSync(file).isFile()) renameSync(file, path.join(root, 'lootless.policy.proposed.previous.json'));
+  } catch {}
+  const temp = `${file}.${process.pid}.tmp`;
+  writeFileSync(temp, `${JSON.stringify({ $comment: 'Proposed by lootless-start --learn. Nothing here is applied: write each reason, then copy what the app needs from "policy" into lootless.policy.json. "evidence" says where each use came from.', ...proposal }, null, 2)}\n`, { flag: 'wx' });
+  renameSync(temp, file);
+  process.stderr.write(`[lootless-start] --learn: ${count} entr${count === 1 ? 'y' : 'ies'} proposed in ${file}${policy ? ' (beyond what lootless.policy.json allows)' : ''}\n`);
+  for (const n of notes) process.stderr.write(`[lootless-start] --learn: ${n}\n`);
+}
 const recorded = new Map();
 let recordedDone = Promise.resolve();
 if (codegen === 'record') {
@@ -263,6 +320,10 @@ for (const sig of forwarded) {
 }
 if (process.stdin.isTTY) process.on('SIGINT', () => {}); // the app handles Ctrl+C; wait for it to exit
 child.on('exit', async (code, signal) => {
+  if (learn) {
+    await Promise.race([learnedDone, new Promise((resolve) => setTimeout(resolve, 2000).unref())]);
+    writeLearned();
+  }
   if (codegen === 'record') {
     // a process the app started may hold the pipe open after the app exits: wait for the rest briefly, not for it
     await Promise.race([recordedDone, new Promise((resolve) => setTimeout(resolve, 2000).unref())]);
