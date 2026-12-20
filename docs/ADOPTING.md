@@ -167,6 +167,6 @@ The step fails on findings the pull request brings into `src`: in a line it chan
 
 ## Further
 
-- [Egress](../README.md#egress-where-the-app-may-connect): `guardEgress({ allow: ['api.stripe.com', 'db.internal:5432'] })`, called next to `lockdown()`, limits where the app may connect, and refuses cloud metadata addresses (SSRF). Run it with `mode: 'report'` first, like lockdown.
+- [Egress](../README.md#egress-where-the-app-may-connect): `guardEgress({ mode: 'report' })`, called next to `lockdown()`, refuses cloud metadata addresses (SSRF), and with `allow.egress` in the policy (`{ "to": "api.stripe.com:443", "reason": "payments" }`), every destination not listed. Run it in report mode first, like lockdown: what it reports is the list to write.
 - [Secrets](../README.md#secrets-tripwires-on-responses-and-logs): tripwires that block a response or a log line containing the app's secrets.
 - [Isolation](../README.md#isolation-experimental-limit-what-a-breach-can-reach): run the most exposed handlers where a breach cannot reach other users' data. This one asks for code changes.

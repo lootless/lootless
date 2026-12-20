@@ -18,7 +18,13 @@
 //     exact address;
 //   - with allow: everything not listed is refused (host names, *.domains, IPs, CIDR ranges, each with an optional port);
 //   - Unix sockets and named pipes are not network egress and are not checked.
+//
+// When the app has a lootless.policy.json, the destinations come from it (allow.egress, allow.egressMetadata), each with
+// a reason, and only from it: allow and allowMetadata given in code are refused, so that every exception is in the one
+// reviewed file (src/policy.js).
 import { withHint, SEE, FIX_LINE } from './hints.js';
+import { parseEgressEntry } from './egress-entry.js';
+import { appPolicy } from './policy.js';
 import net from 'node:net';
 import dns from 'node:dns';
 
@@ -55,40 +61,18 @@ function unmap(ip) {
 
 /** Allow entries: "api.example.com", "*.example.com", "db.internal:5432", "10.0.0.5", "10.0.0.0/8:5432", "[::1]:6379". */
 function parseAllow(allow) {
-  if (!Array.isArray(allow) || allow.some((e) => typeof e !== 'string' || !e)) throw new TypeError('[lootless] egress.allow must be an array of host names, IPs, or CIDR ranges');
+  if (!Array.isArray(allow)) throw new TypeError('[lootless] egress.allow must be an array of host names, IPs, or CIDR ranges');
   const hosts = [];
   const ranges = [];
   for (const raw of allow) {
-    let entry = raw.trim().toLowerCase();
-    let port = null;
-    const bracket = /^\[([^\]]+)\](?::(\d+))?$/.exec(entry);
-    if (bracket) {
-      entry = bracket[1];
-      port = bracket[2] ? Number(bracket[2]) : null;
-    } else if (!net.isIPv6(entry.split('/')[0])) {
-      const m = /^(.*):(\d+)$/.exec(entry);
-      if (m) {
-        entry = m[1];
-        port = Number(m[2]);
-      }
+    let parsed;
+    try {
+      parsed = parseEgressEntry(raw);
+    } catch (e) {
+      throw new TypeError(`[lootless] egress.allow: ${e.message}`);
     }
-    if (port !== null && !(port >= 1 && port <= 65535)) throw new TypeError(`[lootless] egress.allow: bad port in ${JSON.stringify(raw)}`);
-    const [base, bits] = entry.split('/');
-    if (net.isIP(base)) {
-      const list = new net.BlockList();
-      if (bits !== undefined && !/^\d{1,3}$/.test(bits)) throw new TypeError(`[lootless] egress.allow: bad prefix in ${JSON.stringify(raw)}`);
-      const prefix = bits === undefined ? null : Number(bits);
-      if (prefix === null) list.addAddress(base, family(base));
-      else if (Number.isInteger(prefix) && prefix >= 0 && prefix <= (net.isIPv6(base) ? 128 : 32)) list.addSubnet(base, prefix, family(base));
-      else throw new TypeError(`[lootless] egress.allow: bad prefix in ${JSON.stringify(raw)}`);
-      // only an exact address may override the metadata rule: a wide range (0.0.0.0/0, ::/0) must not open it by accident
-      const exact = prefix === null || prefix === (net.isIPv6(base) ? 128 : 32);
-      ranges.push({ list, port, exact });
-    } else if (/^(\*\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$/.test(entry) && bits === undefined) {
-      hosts.push({ wildcard: entry.startsWith('*.'), name: entry.replace(/^\*\./, ''), port });
-    } else {
-      throw new TypeError(`[lootless] egress.allow: ${JSON.stringify(raw)} is not a host name, IP, or CIDR range`);
-    }
+    if (parsed.host) hosts.push(parsed.host);
+    else ranges.push(parsed.range);
   }
   return { hosts, ranges };
 }
@@ -131,6 +115,12 @@ function makePolicy(allow, allowMetadata) {
 export function guardEgress({ allow, allowMetadata = false, mode = 'enforce', log = (line) => process.stderr.write(`${line}\n`), onRefused = () => {} } = {}) {
   if (typeof allowMetadata !== 'boolean') throw new TypeError('[lootless] egress.allowMetadata must be a boolean');
   if (mode !== 'enforce' && mode !== 'report') throw new TypeError("[lootless] egress mode must be 'enforce' or 'report'");
+  const policyFile = egressInCode({ allow, allowMetadata });
+  if (policyFile) {
+    const declared = appPolicy();
+    allow = declared.egress?.map((e) => e.to);
+    allowMetadata = declared.egressMetadata !== null;
+  }
   const wanted = JSON.stringify({ allow: allow ?? null, allowMetadata, mode });
   if (state) {
     if (state !== wanted) throw new Error('[lootless] egress already guarded with other options');
@@ -151,10 +141,11 @@ export function guardEgress({ allow, allowMetadata = false, mode = 'enforce', lo
     const what = `${info.host}${info.address && info.address !== info.host ? ` (${info.address})` : ''}:${info.port}`;
     // the host comes from whatever the app tried to reach, possibly a request: the fix says to add it only if the app should
     const target = `${info.host}:${info.port}`;
+    const add = policyFile ? `{ "to": "${target}", "reason": "..." } in allow.egress of ${POLICY_NAME}` : `egress: { allow: [..., '${target}'] } in createApp`;
     const fix =
       info.reason === 'not on egress.allow'
-        ? `if the app should reach it: egress: { allow: [..., '${target}'] } in createApp${FIX_LINE}if it came from a request (a URL to fetch, a webhook), this refusal is the SSRF defense working`
-        : `if the app needs this address (cloud instance credentials): name it exactly in egress.allow ('${target}'), or egress: { allowMetadata: true }${FIX_LINE}these addresses hand out cloud credentials: the usual target of SSRF`;
+        ? `if the app should reach it: ${add}${FIX_LINE}if it came from a request (a URL to fetch, a webhook), this refusal is the SSRF defense working`
+        : `if the app needs this address (cloud instance credentials): ${policyFile ? `name it exactly, ${add}, or "egressMetadata": { "reason": "..." } in allow` : `name it exactly in egress.allow ('${target}'), or egress: { allowMetadata: true }`}${FIX_LINE}these addresses hand out cloud credentials: the usual target of SSRF`;
     if (mode === 'report') {
       safely(log, withHint(`[lootless] egress (report mode): a connection to ${what} would be refused in production: ${info.reason}`, fix, SEE.egress));
       return null;
@@ -225,6 +216,24 @@ export function guardEgress({ allow, allowMetadata = false, mode = 'enforce', lo
     enumerable: false,
   });
   state = wanted;
+}
+
+const POLICY_NAME = 'lootless.policy.json';
+
+/**
+ * Whether the app's destinations come from its policy: the policy file's path, or null without one. Throws when code
+ * also gives them (allow, or allowMetadata: true), with the entries to write in the policy instead; createApp calls it
+ * too, to report that with its other settings.
+ */
+export function egressInCode({ allow, allowMetadata }) {
+  const declared = appPolicy();
+  if (!declared) return null;
+  if (allow !== undefined || allowMetadata === true) {
+    const entries = Array.isArray(allow) ? allow.slice(0, 3).map((a) => `{ "to": ${JSON.stringify(String(a))}, "reason": "..." }`).join(', ') : '{ "to": "api.example.com:443", "reason": "..." }';
+    const lines = [...(allow !== undefined ? [`"egress": [${entries}${Array.isArray(allow) && allow.length > 3 ? ', ...' : ''}]`] : []), ...(allowMetadata === true ? ['"egressMetadata": { "reason": "..." }'] : [])];
+    throw Object.assign(new TypeError(withHint(`[lootless] egress: this app has ${declared.file}, so its destinations are declared there, each with a reason, not in code (egress.allow, egress.allowMetadata)`, `in "allow" of ${POLICY_NAME}: ${lines.join(', ')}; then remove them from the code`, SEE.egress)), { policyFix: lines, policyFile: declared.file });
+  }
+  return declared.file;
 }
 
 export function egressStatus() {

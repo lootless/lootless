@@ -151,7 +151,7 @@ The project is the outermost folder above the app with a `package.json` and `nod
 
 ### The policy file: `lootless.policy.json`
 
-**`lootless.policy.json`** is where an app declares what it needs beyond that, each with a reason. Every protection stays on; the policy lists only exceptions, so a reviewer reads one file to see what the app may do, and a pull request that widens it changes that file. `lootless-start`, lockdown, and `lootless-check` read it from the project root, and when it exists it is the only source of exceptions (`lootless-start` refuses its `--allow-*` options).
+**`lootless.policy.json`** is where an app declares what it needs beyond that, each with a reason. Every protection stays on; the policy lists only exceptions, so a reviewer reads one file to see what the app may do, and a pull request that widens it changes that file. `lootless-start`, lockdown, egress, and `lootless-check` read it from the project root, and when it exists it is the only source of exceptions (`lootless-start` refuses its `--allow-*` options, `createApp` and `guardEgress` their egress destinations).
 
 ```json
 {
@@ -163,7 +163,9 @@ The project is the outermost folder above the app with a `package.json` and `nod
     "codeGeneration": [{ "package": "ejs", "reason": "templates compiled at run time" }],
     "childProcess": { "reason": "image conversion with an external tool" },
     "worker":       { "reason": "CPU-heavy reports off the event loop" },
-    "proto":        { "reason": "an old library reads __proto__" }
+    "proto":        { "reason": "an old library reads __proto__" },
+    "egress":       [{ "to": "api.stripe.com:443", "reason": "payments" }, { "to": "10.0.0.0/8:5432", "reason": "the database" }],
+    "egressMetadata": { "reason": "the AWS SDK takes credentials from the instance role" }
   },
   "check": {
     "ignore": [{ "rule": "dynamic-load", "path": "src/i18n/**", "reason": "locales from a fixed list" }]
@@ -276,21 +278,32 @@ Server-side request forgery turns the app into a client the attacker steers: a U
 
 - Cloud metadata and link-local addresses are refused by default in production: `169.254.0.0/16`, `fe80::/10`, `100.100.100.200`, `fd00:ec2::254`, `fd00:ec2::23`, `168.63.129.16`, in any spelling (`2852039166`, `[::ffff:a9fe:a9fe]`, NAT64, 6to4).
 - Names are checked after DNS resolution, on the address the socket actually connects to, so a name that resolves to a forbidden address is refused, including through DNS rebinding.
-- With an allow list, everything not listed is refused:
+- With an allow list, everything not listed is refused. It goes in `lootless.policy.json`, each destination with a reason, so that a pull request that lets the app reach somewhere new changes that file (`lootless-check --since` lists it):
 
-```js
-createApp({ egress: { allow: ['api.stripe.com', '*.amazonaws.com:443', 'db.internal:5432', '10.0.0.0/8'] } });
+```json
+"allow": {
+  "egress": [
+    { "to": "api.stripe.com", "reason": "payments" },
+    { "to": "*.amazonaws.com:443", "reason": "S3 uploads" },
+    { "to": "db.internal:5432", "reason": "the database" },
+    { "to": "10.0.0.0/8", "reason": "internal services" }
+  ]
+}
 ```
+
+Without `allow.egress` the app may connect anywhere but the addresses above; with `"egress": []`, nowhere. The policy is read whether or not the app runs under `lootless-start`. An app without a policy file can give the same list in code, `createApp({ egress: { allow: ['api.stripe.com', 'db.internal:5432'] } })`; with a policy file, that is refused with the entries to write in the policy instead.
 
 A wide range (`0.0.0.0/0`) does not open metadata addresses; only naming the exact address does. If the app takes cloud credentials from the instance (an AWS, GCP, or Azure SDK with an instance or task role), allow the metadata service and keep the rest of the policy:
 
-```js
-createApp({ egress: { allowMetadata: true } });   // with AWS, require IMDSv2 and a hop limit of 1: a GET-only SSRF cannot use it
+```json
+"allow": { "egressMetadata": { "reason": "the AWS SDK takes credentials from the instance role" } }
 ```
+
+With AWS, require IMDSv2 and a hop limit of 1: a GET-only SSRF cannot use it. Without a policy file: `createApp({ egress: { allowMetadata: true } })`.
 
 A refused connection fails with `ERR_LOOTLESS_EGRESS`, and `onSecurityEvent` receives `egress_refused` with the request that made it. Reported instead of refused in development, off in test, `egress: false` to turn it off. `guardEgress()` does the same in a process without `app.listen()` (a custom server such as `https.createServer(app.handle)`, which should also call `lockdown()`). Tracing tools that wrap sockets must load before `listen()`.
 
-Not covered: worker threads (each has its own `net`), child processes (a headless browser, curl, ImageMagick: run those in a sandbox without a network), UDP, and the destination behind an HTTP proxy (`NODE_USE_ENV_PROXY`, proxy agents), where only the proxy's address is checked. Unix sockets and named pipes are not network egress. [`test/egress.test.js`](test/egress.test.js) covers the encodings, rebinding, allow lists, and these limits' edges.
+Not covered: worker threads (each has its own `net`), child processes (a headless browser, curl, ImageMagick: run those in a sandbox without a network), UDP, and the destination behind an HTTP proxy (`NODE_USE_ENV_PROXY`, proxy agents), where only the proxy's address is checked. Unix sockets and named pipes are not network egress. [`test/egress.test.js`](test/egress.test.js) covers the encodings, rebinding, allow lists, and these limits' edges; [`test/egress-policy.test.js`](test/egress-policy.test.js) the policy.
 
 ## Secrets: tripwires on responses and logs
 
@@ -582,7 +595,7 @@ Limits: Shield is a filter, not isolation. A vulnerability whose request looks n
 ## Running
 
 ```bash
-npm test          # 538 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
+npm test          # 545 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
 npm run test:os   # Docker: attack suite against a network-less sandbox host (network and memory isolation)
 npm run bench     # isolation performance
 npm run bench:per-request   # per-request isolation: wasm vs cell vs process

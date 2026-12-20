@@ -49,9 +49,20 @@ describe('[policy-diff] what widened, narrowed, and changed', () => {
   });
 
   test('a section this version does not know is shown as widened, to be reviewed by hand', () => {
-    const c = policyChanges({ allow: {} }, { allow: { egress: { allow: ['api.example.com'] } } });
+    const c = policyChanges({ allow: {} }, { allow: { network: { allow: ['api.example.com'] } } });
     assert.equal(c.widened.length, 1);
-    assert.match(c.widened[0].says, /^allow\.egress changed \(not a section this version of lootless-check reads\)/);
+    assert.match(c.widened[0].says, /^allow\.network changed \(not a section this version of lootless-check reads\)/);
+  });
+
+  test('allow.egress the other way round: a new list narrows, a removed list widens, a new destination widens', () => {
+    const list = (...to) => ({ version: 1, allow: { egress: to.map((t) => ({ to: t, reason: `for ${t}` })) } });
+    const says = (c) => Object.fromEntries(Object.entries(c).map(([k, v]) => [k, v.map((x) => x.says)]));
+    assert.deepEqual(says(policyChanges({ version: 1 }, list('api.stripe.com'))), { widened: [], narrowed: ['the app may connect only to the destinations in allow.egress (it could connect anywhere but cloud metadata)'], changed: [] });
+    assert.deepEqual(says(policyChanges(list(), { version: 1 })).widened, ['the app may connect anywhere but cloud metadata (allow.egress removed, which listed the only destinations)']);
+    assert.deepEqual(says(policyChanges(list('api.stripe.com'), list('api.stripe.com', '10.0.0.0/8:5432'))), { widened: ['may connect to 10.0.0.0/8:5432'], narrowed: [], changed: [] });
+    assert.deepEqual(says(policyChanges(list('a.test', 'b.test'), list('b.test'))).narrowed, ['may connect to a.test']);
+    const metadata = policyChanges({ version: 1 }, { version: 1, allow: { egressMetadata: { reason: 'instance role' } } });
+    assert.deepEqual([metadata.widened[0].section, metadata.widened[0].reason], ['allow.egressMetadata', 'instance role']);
   });
 
   test('malformed entries do not throw: they are compared as written', () => {
