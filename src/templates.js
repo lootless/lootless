@@ -8,9 +8,9 @@
 //   await templates.renderString(userTemplate, data);         // a template a user wrote: a subset of Liquid, no code
 //
 // renderString renders the language of src/user-templates.js whatever the engine: users write templates in a language
-// that cannot run code. renderEngineString renders a string in the engine's own language (ejs, pug, ...), each in a
-// realm of its own, for the app's own templates; a template in such a language is a program, so one a user wrote runs
-// on the wasm tier (iso.transformer), not here.
+// that cannot run code. Engine templates come only from the views folder: a template in ejs or pug is a program, so
+// one a user wrote runs on the wasm tier (iso.transformer), never in this worker, whose memory limit does not hold
+// against every allocation (src/template-worker.js).
 //
 // Rendering is asynchronous (a message to the worker and back, ~0.1ms), takes JSON-like data (dates kept; functions,
 // class instances' methods, and circular data are not), and returns a string. A render that runs longer than
@@ -35,12 +35,11 @@ function serialize(data) {
   });
 }
 
-// A realm holds a copy of its engine (pug's is about 3MB): a realm for every 8MB of the worker's memory, so that the
-// realms kept never fill it. Renders wait one at a time; past maxQueue waiting, a render fails at once instead of
-// holding memory for a queue that grows as fast as requests come in.
+// Renders wait one at a time; past maxQueue waiting, a render fails at once instead of holding memory for a queue
+// that grows as fast as requests come in.
 const LIMIT_KEYS = ['templateBytes', 'depth', 'steps', 'outputBytes'];
 
-export function createTemplates({ engine, views = null, root, timeoutMs = 1000, memoryMb = 64, maxStrings = Math.max(1, Math.floor(memoryMb / 8)), maxQueue = 256, options = {}, limits = {} } = {}) {
+export function createTemplates({ engine, views = null, root, timeoutMs = 1000, memoryMb = 64, maxQueue = 256, options = {}, limits = {} } = {}) {
   if (engine !== undefined && !Object.hasOwn(EXT, engine)) throw new TypeError(`[lootless] createTemplates: engine must be one of ${Object.keys(EXT).join(', ')} (or none, for renderString only)`);
   if (views && engine === undefined) throw new TypeError('[lootless] createTemplates: a views folder needs an engine');
   if (limits === null || typeof limits !== 'object') throw new TypeError(`[lootless] createTemplates: limits must be an object ({ ${LIMIT_KEYS.join(', ')} })`);
@@ -63,7 +62,7 @@ export function createTemplates({ engine, views = null, root, timeoutMs = 1000, 
     let w;
     try {
       w = new Worker(new URL('./template-worker.js', import.meta.url), {
-        workerData: { projectRoot: projectDir, engine, views: viewsDir, maxStrings, limits: { ...limits } },
+        workerData: { projectRoot: projectDir, engine, views: viewsDir, limits: { ...limits } },
         env: {},
         stdin: false,
         resourceLimits: { maxOldGenerationSizeMb: memoryMb, maxYoungGenerationSizeMb: Math.max(4, Math.floor(memoryMb / 8)), stackSizeMb: 4 },
@@ -147,12 +146,6 @@ export function createTemplates({ engine, views = null, root, timeoutMs = 1000, 
    * code ERR_LOOTLESS_TEMPLATE, naming the line.
    */
   const renderString = (source, data) => send('user', String(source), data, '(string)');
-  /**
-   * Render a string in the engine's own language, in a realm of its own (one per distinct template, maxStrings kept).
-   * For the app's own templates: ejs and pug templates are programs, so a template a user wrote runs with renderString,
-   * or on the wasm tier (iso.transformer).
-   */
-  const renderEngineString = (source, data) => (engine === undefined ? Promise.reject(new Error('[lootless] templates: renderEngineString needs an engine (createTemplates({ engine }))')) : send('string', String(source), data, '(string)'));
   /** An Express view engine: app.engine('ejs', templates.express). */
   const express = (file, data, callback) => {
     if (!viewsDir) return callback(new Error('[lootless] templates: no views folder'));
@@ -169,5 +162,5 @@ export function createTemplates({ engine, views = null, root, timeoutMs = 1000, 
     current = null;
     if (w) await w.terminate();
   };
-  return { engine, render, renderString, renderEngineString, express, close };
+  return { engine, render, renderString, express, close };
 }

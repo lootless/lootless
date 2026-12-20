@@ -46,22 +46,32 @@ after(async () => {
   await t.close();
   rmSync(dir, { recursive: true, force: true });
 });
+// what a template injection or a hostile view could run: written as a file of the views folder (engine templates come
+// only from there), then rendered
+let attempts = 0;
+const view = (src) => {
+  const name = `attempt-${++attempts}`;
+  writeFileSync(path.join(dir, 'views', `${name}.ejs`), src);
+  return name;
+};
 const attempt = async (src, data) => {
   try {
-    return await t.renderEngineString(src, data);
+    return await t.render(view(src), data);
   } catch (e) {
     return `error: ${e.message}`;
   }
 };
 
 describe('[templates] rendering', () => {
-  test('a file of the views folder and a template from a string; dates kept, functions dropped', async () => {
+  test('files of the views folder; dates kept, functions dropped; strings only in the code-free language', async () => {
     assert.equal(await t.render('page', { title: 'hi' }), '<h1>hi</h1>');
     assert.equal(await t.render('inner/year.ejs', { when: new Date(Date.UTC(2031, 5, 1)) }), '2031');
-    assert.equal(await t.renderEngineString('locals.a + locals.b.length', { a: 'x', b: [1, 2] }), 'x2');
-    assert.equal(await t.renderEngineString('typeof locals.f + typeof locals.u', { f() {}, u: undefined }), 'undefinedundefined');
+    assert.equal(await t.render(view('locals.a + locals.b.length'), { a: 'x', b: [1, 2] }), 'x2');
+    assert.equal(await t.render(view('typeof locals.f + typeof locals.u'), { f() {}, u: undefined }), 'undefinedundefined');
+    assert.equal(t.renderEngineString, undefined);
+    assert.equal(await t.renderString('{{ a }}', { a: '<' }), '&lt;');
     await assert.rejects(t.render('missing'), /ENOENT/);
-    await assert.rejects(t.renderEngineString('1', { self: (() => { const o = {}; o.o = o; return o; })() }), /not JSON-like/);
+    await assert.rejects(t.render('page', { self: (() => { const o = {}; o.o = o; return o; })() }), /not JSON-like/);
   });
 
   test('the options are checked', () => {
@@ -77,12 +87,11 @@ describe('[templates] a template an attacker wrote', () => {
     assert.equal(await attempt('locals.constructor.constructor("return typeof require")()', {}), 'undefined');
   });
 
-  test('with fs in hand, reads only the views folder, and a template from a string reads nothing', async () => {
+  test('with fs in hand, reads only the views folder', async () => {
     const tries = ['/views/page.ejs', '/views/../package.json', '/views/../node_modules/ejs/index.js', '../package.json', path.join(dir, 'package.json')];
     const peek = '[' + tries.map((p) => JSON.stringify(p)).join() + '].map((p) => { try { return fs.readFileSync(p).length > 0 ? "read" : "empty" } catch (e) { return e.code } }).join()';
     writeFileSync(path.join(dir, 'views', 'peek.ejs'), peek);
     assert.equal(await t.render('peek'), 'read,ENOENT,ENOENT,ENOENT,ENOENT');
-    assert.equal(await attempt(peek), 'ENOENT,ENOENT,ENOENT,ENOENT,ENOENT');
   });
 
   test("cannot change the realm's built-ins or global bindings for later renders", async () => {

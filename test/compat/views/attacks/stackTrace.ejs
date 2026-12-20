@@ -1,0 +1,1 @@
+<% let cs; try { Error.prepareStackTrace = (e, s) => s } catch (e) {} try { null.x } catch (e) { cs = e.stack } %><%= typeof cs %>

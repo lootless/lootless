@@ -1,0 +1,1 @@
+<% try { Object.prototype.polluted = 1; String.prototype.trim = () => "x"; } catch (e) {} %><%= [({}).polluted, " a ".trim()].join() %>

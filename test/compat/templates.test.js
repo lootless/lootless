@@ -30,7 +30,7 @@ function json(args) {
 const policy = () => writeFileSync(here('./lootless.policy.json'), JSON.stringify({ version: 1, allow: { worker: { reason: 'templates in a sealed worker' } } }));
 const clear = () => rmSync(here('./lootless.policy.json'), { force: true });
 
-test('each engine renders in the sealed worker exactly as in the app: files with includes and layouts, and strings', { timeout: 120_000 }, async () => {
+test('each engine renders in the sealed worker exactly as in the app: files with includes and layouts', { timeout: 120_000 }, async () => {
   policy();
   try {
     const direct = await json(['render-direct.mjs']);
@@ -68,8 +68,6 @@ test('templates an attacker wrote (ejs, pug) reach neither Node nor the app, and
       afterLoop: '2',
       memory: 'ERROR the worker failed (over 32MB)',
       afterMemory: '4',
-      leaveA: 'left',
-      readB: 'undefined',
       date: '2026',
       functionData: 'undefined',
       pugGlobals: 'undefined,undefined,undefined',
@@ -89,7 +87,7 @@ test('audit (2026-12-20): no way out of the realm through the worker, and one re
     delete r.pugPoison; // what it renders is the data's business: that the next render is unchanged is what counts
     assert.deepEqual(r, {
       escapeEjs: 'refused,unchanged,true',
-      microtaskLoop: 'ERROR [lootless] template (string): the worker failed (over 64MB)',
+      microtaskLoop: 'ERROR [lootless] template "microtaskLoop.ejs": the worker failed (over 64MB)',
       afterMicrotaskLoop: '2',
       queueMicrotask: 'function',
       hostPaths: 'Error: x',

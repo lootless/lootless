@@ -1,9 +1,13 @@
-// The thread behind createTemplates() (src/templates.js): sealed realms (src/sealed-realm.js) holding the engine, one
-// for the views folder and one per engine template given as a string, most recently used kept; and the interpreter of
-// templates users write (src/user-templates.js), which compiles nothing and so needs no realm. Messages in and out
-// are strings; the app's objects never reach this thread, and this thread's never reach the realms.
+// The thread behind createTemplates() (src/templates.js): a sealed realm (src/sealed-realm.js) holding the engine, for
+// the views folder; and the interpreter of templates users write (src/user-templates.js), which compiles nothing and
+// so needs no realm. Messages in and out are strings; the app's objects never reach this thread, and this thread's
+// never reach the realm.
+//
+// Engine templates come only from files: a string is a user's template, and an engine template is a program. That
+// matters beyond the realm: this thread's memory limit (resourceLimits) does not stop every way of allocating (an
+// array grown fast reaches V8's heap limit before Node stops the thread, and that ends the process), so code a user
+// wrote must not run here at all (AUDITS #25).
 import { parentPort, workerData } from 'node:worker_threads';
-import { hash } from 'node:crypto';
 import { sealedRealm, DATE_TAG } from './sealed-realm.js';
 import { parseTemplate, renderTemplate, TemplateError } from './user-templates.js';
 
@@ -47,7 +51,7 @@ function harden() {
   for (const v of [Object, Function, Array, String, Number, Boolean, Symbol, BigInt, Date, RegExp, Error, EvalError, RangeError, ReferenceError, SyntaxError, TypeError, URIError, AggregateError, Promise, Map, Set, WeakMap, WeakSet, WeakRef, FinalizationRegistry, Proxy, Reflect, JSON, Math, Atomics, ArrayBuffer, SharedArrayBuffer, DataView, Intl, Object.getPrototypeOf(Int8Array), ...natives, Object.getPrototypeOf([][Symbol.iterator]()), Object.getPrototypeOf(''[Symbol.iterator]())]) freeze(v);
 }
 
-const { projectRoot, engine, views, maxStrings, limits } = workerData;
+const { projectRoot, engine, views, limits } = workerData;
 
 // templates users write: parsed once, the most recently used kept, up to 256KB of templates in all (a tree takes
 // about 40 times its source: kept small next to memoryMb); dates arrive tagged and are given as ISO strings
@@ -71,29 +75,14 @@ function renderUser(source, json) {
   return renderTemplate(tree, data, limits);
 }
 let viewsRealm = null;
-const strings = new Map(); // hash of a template source → its realm (insertion order: least recently used first)
-
-function realmFor(kind, target) {
-  if (kind === 'file') {
-    viewsRealm ??= sealedRealm({ projectRoot, engine, views });
-    return viewsRealm;
-  }
-  // a template from a string gets a realm of its own: what one template does there, no other template sees
-  const key = hash('sha256', target, 'hex');
-  let realm = strings.get(key);
-  if (realm) strings.delete(key);
-  else realm = sealedRealm({ projectRoot, engine });
-  strings.set(key, realm);
-  if (strings.size > maxStrings) strings.delete(strings.keys().next().value);
-  return realm;
-}
 
 parentPort.on('message', async ({ id, kind, target, json, options }) => {
   let reply;
   try {
     if (kind === 'user') reply = { id, html: renderUser(target, json) };
     else {
-      const out = realmFor(kind, target)(kind, target, json, options);
+      viewsRealm ??= sealedRealm({ projectRoot, engine, views });
+      const out = viewsRealm('file', target, json, options);
       reply = out.startsWith('\u0001') ? { id, error: out.slice(1) } : { id, html: out };
     }
   } catch (e) {
