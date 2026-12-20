@@ -13,8 +13,6 @@ export interface TemplatesOptions {
   timeoutMs?: number;
   /** The worker's heap limit, in MB. Default 64. */
   memoryMb?: number;
-  /** Realms kept for renderEngineString (one per distinct template). Default: one per 8MB of memoryMb (8). */
-  maxStrings?: number;
   /** Renders that may wait for the worker; past it a render fails at once. Default 256. */
   maxQueue?: number;
   /** The engine's options (JSON). */
@@ -32,8 +30,6 @@ export interface Templates {
    * escapes every output, and is bounded by limits. A mistake is an error with code ERR_LOOTLESS_TEMPLATE.
    */
   renderString(source: string, data?: object): Promise<string>;
-  /** Render a string in the engine's own language, in a realm of its own: for the app's own templates, not users'. */
-  renderEngineString(source: string, data?: object): Promise<string>;
   /** An Express view engine: app.engine('ejs', templates.express). */
   express(file: string, data: object, callback: (err: Error | null, html?: string) => void): void;
   /** Stop the worker; pending renders fail. */

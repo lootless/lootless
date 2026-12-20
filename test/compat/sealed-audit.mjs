@@ -2,6 +2,7 @@
 // lootless-start, with a policy that allows workers. Prints one JSON object.
 import { Worker } from 'node:worker_threads';
 import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { createTemplates } from '../../src/templates.js';
 
 const out = {};
@@ -16,36 +17,23 @@ const tryIt = async (f) => {
 
 // A stack overflow inside V8's formatting of a stack handed template code an error of the worker's realm, whose
 // constructor turned strings into code there
-const escape = `(() => {
-  let hit = null;
-  const probe = () => { try { new Error('x').stack; } catch (e) { if (e && typeof e === 'object' && !(e instanceof Error)) hit = e; } };
-  const rec = () => { try { rec(); } catch (e) {} if (!hit) probe(); };
-  rec();
-  if (!hit) return 'no worker error';
-  let code;
-  try { code = 'ESCAPED ' + typeof hit.constructor.constructor('return process')(); } catch (e) { code = 'refused'; }
-  // under lootless-start the worker generates no code either: what was left was changing the worker's built-ins
-  // (String.prototype.startsWith read another render's reply)
-  const workerObject = Object.getPrototypeOf(Object.getPrototypeOf(hit));
-  const workerString = Object.getPrototypeOf(hit.message);
-  let changed;
-  try { workerString.startsWith = () => true; changed = workerString.startsWith === String.prototype.startsWith ? 'unchanged' : 'CHANGED'; } catch (e) { changed = 'unchanged'; }
-  return code + ',' + changed + ',' + Object.isFrozen(workerObject);
-})()`;
-const ejs = createTemplates({ engine: 'ejs', root: '.', timeoutMs: 5000 });
-out.escapeEjs = await tryIt(() => ejs.renderEngineString(`<%- ${escape} %>`));
+// (views/audit/escape.ejs)
+// engine templates come only from the views folder: each attempt is a file of views/audit
+const auditViews = fileURLToPath(new URL('./views/audit', import.meta.url));
+const ejs = createTemplates({ engine: 'ejs', views: auditViews, timeoutMs: 5000 });
+out.escapeEjs = await tryIt(() => ejs.render('escape'));
 // a loop of microtasks after the render returned held the next render, which then failed
-out.microtaskLoop = await tryIt(() => ejs.renderEngineString(`<% const f = () => Promise.resolve().then(f); f(); %>returned`));
-out.afterMicrotaskLoop = await tryIt(() => ejs.renderEngineString('<%= 1 + 1 %>'));
+out.microtaskLoop = await tryIt(() => ejs.render('microtaskLoop'));
+out.afterMicrotaskLoop = await tryIt(() => ejs.render('afterMicrotaskLoop'));
 // process.nextTick's stand-in in the realm used queueMicrotask, which was missing
-out.queueMicrotask = await tryIt(() => ejs.renderEngineString('<%= typeof queueMicrotask %>'));
+out.queueMicrotask = await tryIt(() => ejs.render('queueMicrotask'));
 // error stacks named the files of this machine
-out.hostPaths = await tryIt(() => ejs.renderEngineString('<%= new Error("x").stack %>'));
+out.hostPaths = await tryIt(() => ejs.render('hostPaths'));
 await ejs.close();
 
 // the queue was unbounded
-const small = createTemplates({ engine: 'ejs', root: '.', maxQueue: 2 });
-const waiting = [0, 1, 2, 3].map((i) => tryIt(() => small.renderEngineString(`<%= ${i} %>`)));
+const small = createTemplates({ engine: 'ejs', views: auditViews, maxQueue: 2 });
+const waiting = [0, 1, 2, 3].map((i) => tryIt(() => small.render(`q${i}`)));
 out.queue = (await Promise.all(waiting)).map((r) => (r.startsWith('ERROR') ? (/maxQueue/.test(r) ? 'full' : r) : r)).join();
 await small.close();
 
@@ -58,8 +46,8 @@ out.pugVictimSame = String((await tryIt(() => pug.render('pug/page', data))) ===
 await pug.close();
 
 // a data key named constructor made nunjucks fail
-const nunjucks = createTemplates({ engine: 'nunjucks', root: '.' });
-out.nunjucksConstructorKey = await tryIt(() => nunjucks.renderEngineString('{{ constructor }}-{{ a }}', { constructor: 'c', a: 1 }));
+const nunjucks = createTemplates({ engine: 'nunjucks', views: auditViews });
+out.nunjucksConstructorKey = await tryIt(() => nunjucks.render('constructorKey', { constructor: 'c', a: 1 }));
 await nunjucks.close();
 
 // an object that looks like a URL ({ href, protocol }) passed the check for worker URLs

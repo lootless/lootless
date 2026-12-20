@@ -124,8 +124,9 @@ describe('[user-templates] createTemplates().renderString', () => {
     assert.equal(await t.renderString('ok', {}), 'ok');
   });
 
-  test('without an engine, engine templates and views are refused; limits are checked', async () => {
-    await assert.rejects(t.renderEngineString('<%= 1 %>', {}), /renderEngineString needs an engine/);
+  test('without an engine, views are refused, and no engine template comes from a string; limits are checked', async () => {
+    assert.equal(t.renderEngineString, undefined);
+    await assert.rejects(t.render('page', {}), /no views folder/);
     assert.throws(() => createTemplates({ views: './views' }), /a views folder needs an engine/);
     assert.throws(() => createTemplates({ limits: { step: 10 } }), /unknown limit "step"/);
     assert.throws(() => createTemplates({ limits: { steps: 0 } }), /limits\.steps must be a positive integer/);

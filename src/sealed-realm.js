@@ -3,7 +3,8 @@
 // thread that made it (src/template-worker.js runs it in a worker, so not even that thread is the app's).
 //
 // What a template there can reach: the realm's own globals (no process, require, Buffer, or import(); a stand-in
-// process with an empty env), the engine, and the views folder read-only (templates from a string: nothing). Host
+// process with an empty env), the engine, and the views folder read-only. Templates come only from that folder: a template given as a string is
+// a user's, and those run in a language that cannot run code (src/user-templates.js) or on the wasm tier. Host
 // functions (resolve a module, read a module or a view) are captured in closures of the realm's loader, take and
 // return strings, and never throw, so no object of another realm ever reaches template code. After the engine
 // loads, the realm's built-ins and global bindings are frozen: a template cannot change what later renders see
@@ -100,7 +101,7 @@ export function sealedRealm({ projectRoot, engine, views = null }) {
   const boot = new vm.Script(BOOT, { filename: 'lootless:sealed-realm', importModuleDynamically: refuseImport }).runInContext(realm);
   const api = boot(hostResolve, hostReadModule, hostReadView, hostViewKind, hostListViews, builtinModules.join('\n'), engine, DATE_TAG);
   if (typeof api !== 'function') throw new Error('[lootless] templates: the realm did not start');
-  /** Run one call in the realm: ('file', '/views/page.ejs', json, optionsJson) or ('string', source, json, optionsJson). */
+  /** Run one call in the realm: ('file', '/views/page.ejs', json, optionsJson). */
   return (kind, target, json, optionsJson) => {
     const r = api(String(kind), String(target), String(json), String(optionsJson));
     if (typeof r !== 'string') throw new Error('[lootless] templates: the realm returned something other than a string');
@@ -253,11 +254,10 @@ const BOOT = `(function boot(resolve, readModule, readView, viewKind, listViews,
   if (!engineFile) throw new Error('templates: ' + engineName + ' is not installed');
   const lib = load(engineFile);
 
-  // per engine: render a file of the views folder, or a template from a string
+  // per engine: render a file of the views folder
   const extOf = { ejs: '.ejs', pug: '.pug', handlebars: '.hbs', nunjucks: '.njk' };
   let hbs = null;
   let nunjucksFiles = null;
-  const nunjucksStrings = engineName === 'nunjucks' ? new lib.Environment([], {}) : null;
   const engines = {
     ejs: {
       file: (file, data, o) => {
@@ -267,11 +267,9 @@ const BOOT = `(function boot(resolve, readModule, readView, viewKind, listViews,
         if (err) throw err;
         return out;
       },
-      string: (src, data, o) => lib.render(src, data, { ...o, cache: false, filename: undefined, root: undefined, views: undefined }),
     },
     pug: {
       file: (file, data, o) => lib.compileFile(file, { ...o, basedir: '/views', cache: true })(data),
-      string: (src, data, o) => lib.compile(src, { ...o, basedir: undefined, filename: undefined })(data),
     },
     handlebars: {
       file: (file, data, o) => {
@@ -286,14 +284,12 @@ const BOOT = `(function boot(resolve, readModule, readView, viewKind, listViews,
         if (!hbs.compiled.has(file)) hbs.compiled.set(file, hbs.env.compile(fs.readFileSync(file), o));
         return hbs.compiled.get(file)(data);
       },
-      string: (src, data, o) => lib.create().compile(src, o)(data),
     },
     nunjucks: {
       file: (file, data, o) => {
         nunjucksFiles ??= new lib.Environment(new lib.FileSystemLoader('/views'), o);
         return nunjucksFiles.render(file.slice('/views/'.length), data);
       },
-      string: (src, data) => nunjucksStrings.renderString(src, data),
     },
   };
   const run = engines[engineName];
@@ -372,7 +368,8 @@ const BOOT = `(function boot(resolve, readModule, readView, viewKind, listViews,
     try {
       const data = JSON.parse(json, revive);
       const o = JSON.parse(optionsJson);
-      const out = kind === 'file' ? run.file(target, data, o) : run.string(target, data, o);
+      if (kind !== 'file') return '\\u0001templates: only files of the views folder';
+      const out = run.file(target, data, o);
       if (typeof out !== 'string') return '\\u0001the template rendered ' + typeof out + ', not a string';
       return out;
     } catch (e) {

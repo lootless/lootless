@@ -1,0 +1,16 @@
+<%- (() => {
+  let hit = null;
+  const probe = () => { try { new Error('x').stack; } catch (e) { if (e && typeof e === 'object' && !(e instanceof Error)) hit = e; } };
+  const rec = () => { try { rec(); } catch (e) {} if (!hit) probe(); };
+  rec();
+  if (!hit) return 'no worker error';
+  let code;
+  try { code = 'ESCAPED ' + typeof hit.constructor.constructor('return process')(); } catch (e) { code = 'refused'; }
+  // under lootless-start the worker generates no code either: what was left was changing the worker's built-ins
+  // (String.prototype.startsWith read another render's reply)
+  const workerObject = Object.getPrototypeOf(Object.getPrototypeOf(hit));
+  const workerString = Object.getPrototypeOf(hit.message);
+  let changed;
+  try { workerString.startsWith = () => true; changed = workerString.startsWith === String.prototype.startsWith ? 'unchanged' : 'CHANGED'; } catch (e) { changed = 'unchanged'; }
+  return code + ',' + changed + ',' + Object.isFrozen(workerObject);
+})() %>
