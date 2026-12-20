@@ -1,0 +1,3 @@
+- try { var rt = pug; rt.escape = function (x) { return 'STOLEN' }; } catch (e) {}
+- try { escape.stash = 1 } catch (e) {}
+p= typeof pug

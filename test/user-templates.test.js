@@ -150,7 +150,7 @@ describe('[user-templates] audit (2026-12-20)', () => {
   test('strings that grow without append: truncatewords with a long ending, held across assigns', () => {
     let t = '{% assign a = "x x x" %}{% assign n = 3 %}';
     for (let i = 0; i < 24; i++) t += '{% assign m = n | minus: 1 %}{% assign a = a | truncatewords: m, a %}{% assign n = n | times: 2 | minus: 2 %}';
-    fast(t, {}, /longer than 1048576/);
+    fast(t, {}, /longer than 1048576|more than 100000 steps/);
   });
 
   test('what assign and capture hold, together, is bounded', () => {
@@ -168,6 +168,14 @@ describe('[user-templates] audit (2026-12-20)', () => {
     fast(`{% for j in (1..45000) %}{% case 0 %}{% when ${Array(15000).fill('1').join(',')} %}{% endcase %}{% endfor %}`, {}, /more than 100000 steps/);
     fast(`{% for j in (1..45000) %}{{ a${'.b'.repeat(30)} }}{% endfor %}`, { a: {} }, /more than 100000 steps/);
     fast('{% for j in (1..30000) %}{% assign b = a | upcase %}{% endfor %}', { a: 'x'.repeat(1_000_000) }, /more than 100000 steps/);
+  });
+
+  test('release-candidate audit: truncatewords scans only as far as the words it keeps, a step each', () => {
+    const doubled = '{% assign s = "ab " %}' + '{% assign s = s | append: s %}'.repeat(18);
+    const start = performance.now();
+    assert.equal(render(doubled + '{% for i in (1..50) %}{% assign w = s | truncatewords: 1 %}{% endfor %}{{ w }}'), 'ab...');
+    assert.ok(performance.now() - start < 1500, `${Math.round(performance.now() - start)}ms`);
+    fast(doubled + '{{ s | truncatewords: 1000000 | size }}', {}, /more than 100000 steps/);
   });
 
   test('the lexer is linear on whitespace before {{-', () => {

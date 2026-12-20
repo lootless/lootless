@@ -11,7 +11,7 @@
 //   app.engine('ejs', views.express); app.set('view engine', 'ejs');
 //
 // The output is deterministic (sorted, no paths of the build machine), so CI can rebuild and compare (--check).
-import { readdirSync, readFileSync } from 'node:fs';
+import { readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
@@ -114,12 +114,19 @@ const RESERVED = new Set(['__proto__', 'constructor', 'prototype']);
 /** The forms the folders around the build may take in generated text: none may remain in the output. */
 function machinePaths(views) {
   const out = new Set();
-  for (const p of [path.dirname(views), os.homedir()]) {
+  let canonicalParent = null;
+  try {
+    canonicalParent = realpathSync.native(path.dirname(views));
+  } catch {}
+  for (const p of [path.dirname(views), canonicalParent, os.homedir()]) {
     if (!p || p.length < 4) continue;
     for (const f of [p, js(p).slice(1, -1), posix(p)]) out.add(f);
   }
   return [...out];
 }
+
+// Windows paths are the same whatever their case: compared in one case there
+const holdsPath = (text, p) => (process.platform === 'win32' ? text.toLowerCase().includes(p.toLowerCase()) : text.includes(p));
 
 const RUNTIME = {
   ejs: `
@@ -284,7 +291,7 @@ return Object.freeze({ engine: ${js(engine)}, names: Object.keys(templates), ren
   }
   // nothing of the build machine: a template that includes a file outside the views folder brings in its path
   for (const p of machinePaths(views)) {
-    if (text.includes(p)) throw new Error(`[lootless-build] the output holds a path of this machine (${p}): a template includes a file outside ${views}`);
+    if (holdsPath(text, p)) throw new Error(`[lootless-build] the output holds a path of this machine (${p}): a template includes a file outside ${views}`);
   }
   return { text, names };
 }
