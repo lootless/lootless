@@ -222,7 +222,7 @@ The engine and its dependencies are loaded into the realm file by file, with Nod
 
 Each distinct string template gets a realm of its own, so one cannot see what another left; up to `maxStrings` (one per 8MB of `memoryMb`) are kept. A render that runs past `timeoutMs` (1000), or a worker that goes over `memoryMb` (64), fails that render alone, and the worker is replaced; past `maxQueue` (256) renders waiting, a render fails at once. The worker itself is built as if a template could get out of its realm: it can turn no string into code, and its built-ins are frozen. [`test/templates.test.js`](test/templates.test.js) attacks a realm with `fs` in hand, and [`test/compat/templates.test.js`](test/compat/templates.test.js) runs ejs and pug payloads.
 
-Each engine renders exactly what it renders in the app, with includes, layouts, and partials; the compat suite compares all four. With ejs, a render costs about 0.15ms more than in the app (0.2ms against 0.05ms for a page with two includes). The first render costs about 130ms, to start the worker and load the engine, and the first render of a new string template about 9ms, for its realm. Under `lootless-start`, declare `allow.worker`. Helpers and filters written as functions in the app do not reach the realm, and ejs async templates are not supported. The worker shares the process, so it is not a boundary against a bug in V8; for that, use `iso.transformer()` on the wasm tier.
+Each engine renders exactly what it renders in the app, with includes, layouts, and partials; the compat suite compares all four. With ejs, a render costs about 0.15ms more than in the app (0.2ms against 0.05ms for a page with two includes). The first render costs about 130ms, to start the worker and load the engine, and the first render of a new string template about 9ms, for its realm. For templates your users write, prefer the wasm tier ([Running what users write](#running-what-users-write-templates-plugins-scripts)). Under `lootless-start`, declare `allow.worker`. Helpers and filters written as functions in the app do not reach the realm, and ejs async templates are not supported. The worker shares the process, so it is not a boundary against a bug in V8; for that, use `iso.transformer()` on the wasm tier.
 
 ### In the process: `app.listen()`
 
@@ -459,6 +459,61 @@ await checkCrossUser(iso, {
 
 It also reports what it could not test: attempts the broker refused before the op ran (a typo in an op name, invalid args) and changes it had no way to read back.
 
+### Running what users write: templates, plugins, scripts
+
+Some apps run input on purpose: page or email templates that customers edit, automation scripts, formulas, plugins. Treat that input as code an attacker wrote, because sometimes it is. It never runs in the app's process:
+
+- Not `ejs.render(input)`, `Handlebars.compile(input)`, `new Function(input)`, or `_.template(input)`: a template in a code-capable engine is a program, and one bug or one unblocked property path gives it the app's process. Under `lootless-start` and lockdown the main process refuses to compile it anyway (a template that was never recorded is not in `lootless.codegen.lock`).
+- Not `vm`: Node's documentation says it is not a security mechanism, and code in a context reaches the app's objects through anything passed in. Not `vm2` either: it was discontinued in 2023 after repeated escapes.
+
+Run it on the wasm tier instead. Nothing of Node exists there, every call starts from the same snapshot, and a call that loops or allocates too much fails alone.
+
+| What users write | Where it runs | What it can reach |
+|---|---|---|
+| Templates (Handlebars, ejs, nunjucks) and scripts with no data access | `iso.transformer({ source })`, the engine bundled into the file | its input, nothing else |
+| Plugins that read or change the user's data | `iso.wasm({ source })` on a route, with broker ops as the plugin's API | the ops the route grants, for the user of the request |
+
+A template engine bundled into a transformer (`handlebars` here; ejs and nunjucks bundle from their browser builds, `node_modules/ejs/ejs.js` and `nunjucks/browser/nunjucks.js`, since their Node builds read files):
+
+```js
+// render-user.js, bundled with: esbuild render-user.js --bundle --format=iife --global-name=handlers --platform=neutral --minify --outfile=render-user.wasm.js
+import Handlebars from 'handlebars/dist/handlebars.js';
+const hb = Handlebars.create();
+export const renderTemplate = (ctx) => hb.compile(ctx.body.template, { strict: true })(ctx.body.data);
+```
+
+```js
+const userTemplates = iso.transformer({ source: new URL('./render-user.wasm.js', import.meta.url), output: 'string', handlers: ['renderTemplate'] });
+const html = await userTemplates.run('renderTemplate', { template: page.template, data: { name: user.name } });
+```
+
+A script or a plugin is compiled inside the sandbox. A plugin's source comes from the app, through an op, not from the request:
+
+```js
+// plugins.wasm.js
+// lootless-ignore eval: QuickJS's eval, inside the wasm sandbox
+const compile = (params, source) => (0, eval)(`(function (${params}) {"use strict";\n${source}\n})`);
+const handlers = {
+  runScript: (ctx) => JSON.stringify(compile('input', ctx.body.script)(ctx.body.input)),
+  runPlugin: async (ctx) => {
+    const { source } = await ctx.broker.call('plugins.source', { name: ctx.body.plugin });
+    return compile('api, input', source)({ notes: () => ctx.broker.call('notes.list') }, ctx.body.input);
+  },
+};
+```
+
+```js
+iso.broker.define('plugins.source', { access: 'read', shared: true, args: { name: s.string({ max: 64 }) } }, (cap, { name }) => db.plugins.get(name));
+const plugins = iso.wasm({ source: new URL('./plugins.wasm.js', import.meta.url) });
+app.post('/plugins/run', { body: { plugin: s.string({ max: 64 }), input: s.string({ max: 1000 }) }, isolate: { pool: plugins, handler: 'runPlugin', ops: ['plugins.source', 'notes.list'], fresh: true } });
+```
+
+`eval` inside the sandbox is QuickJS's: the script it compiles finds what the handler file has, and no more. [`test/user-code.test.js`](test/user-code.test.js) runs these examples.
+
+- **The output is the user's.** Whatever comes back was decided by whoever wrote the template or script. A template's HTML can hold any markup its author wants. Show it on a page of its own origin, or sanitize it with an allow-list sanitizer, and keep the default nonce CSP, which refuses inline scripts the page did not mark. Check a script's result against a schema before using it.
+- **Cost.** A transformer call that compiles a small Handlebars template costs about 1.5ms. The same template rendered on every page view costs that each time, so render on write and store the result, or cache by the template's hash. A template that exhausts the CPU budget (`cpuMs`) fails with 503, alone.
+- **Capability.** A plugin can do whatever its ops allow, for the user whose request it runs in. Grant read ops where you can, use `fresh: true` so it cannot wait for the user's later requests, and give it `owner` ops so that it cannot reach other users' rows.
+
 ### What isolation does not cover
 
 - **Second-order payloads.** A payload stored in shared data (a comment, a message, an uploaded file) runs in the *victim's* sandbox with the *victim's* capability when the victim's handler processes it. It cannot reach other users, but it can use whatever the route grants. A read route holds only read ops, and on the sandbox host sandboxes cannot open sockets (not even loopback), so there is no channel out. In a shared (non-fresh) sandbox, though, the payload can wait for the victim's later write requests and reuse them. The attack suite includes a control test that demonstrates exactly this. Use `fresh` or a transformer for any route that interprets other users' data.
@@ -595,7 +650,7 @@ Limits: Shield is a filter, not isolation. A vulnerability whose request looks n
 ## Running
 
 ```bash
-npm test          # 545 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
+npm test          # 548 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
 npm run test:os   # Docker: attack suite against a network-less sandbox host (network and memory isolation)
 npm run bench     # isolation performance
 npm run bench:per-request   # per-request isolation: wasm vs cell vs process
