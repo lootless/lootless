@@ -106,14 +106,15 @@ describe('[secrets] scanner', () => {
     log.info({ db: new URL(`postgres://app:${KEY}@db/app`), m: new Map([['k', KEY]]), s: new Set([KEY]), boxed: new String(KEY) });
     assert.equal(leaks(lines[3][0]), false);
     assert.match(lines[3][0].db, /postgres:\/\/app:\[redacted\]@db\/app/);
-    let start = performance.now();
     const wide = {};
     for (let i = 0; i < 1_000_000; i++) wide[`k${i}`] = 1;
-    log.info(wide);
     const sparse = [];
     sparse.length = 2 ** 32 - 1;
+    // the log calls only, not building the objects: the walk stops at the budget (it took seconds)
+    const start = performance.now();
+    log.info(wide);
     log.info(sparse);
-    assert.ok(performance.now() - start < 2000, `${Math.round(performance.now() - start)}ms`);
+    assert.ok(performance.now() - start < 1500, `${Math.round(performance.now() - start)}ms`);
     assert.equal(lines[4][0]['[not inspected]'], '990000 more');
   });
 });
