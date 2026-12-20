@@ -1,0 +1,136 @@
+# Adopting Lootless in an existing app
+
+You do not have to rewrite an app to use Lootless. This guide adds its protections to an app you already run, one step at a time. Each step ships on its own, and each later step refuses more. Nothing here needs `createApp`: the app stays on Express, Fastify, Koa, or whatever it uses. (To move an app onto Lootless's own framework instead, see [MIGRATION.md](MIGRATION.md).)
+
+[`examples/express-cjs`](../examples/express-cjs) is an ordinary Express 5 app in CommonJS, with ejs views and a folder it writes to. It goes through every step below, and [its test](../examples/express-cjs/test/adopt.test.js) runs each step in CI, so what this guide says is checked on every change.
+
+| Step | What you change | What it refuses | Can it break the app? |
+|---|---|---|---|
+| 1. Shield in front | how traffic reaches the app | malformed and hostile requests, before the app sees them | only requests that should not have reached it |
+| 2. Find what would be refused | one line of code, plus a check in CI | nothing yet: it reports | no |
+| 3. `lootless-start` and a policy | the start command, and `lootless.policy.json` | eval and `Function`, processes, addons, writes and reads outside what the policy lists | yes, until the policy lists what the app needs: do this in development first |
+| 4. Record the lock | `lootless.codegen.lock`, committed | (prepares step 5) | no |
+| 5. Enforce | `NODE_ENV=production` | all of the above, and generated code that was never recorded | only code the app never ran while recording |
+
+Requirements: Node 22.19 or later (or 24 or later), and `npm install lootless`. Lootless has no dependencies. One exception: on Node 22.19 to 22.22, a CommonJS app that requires Lootless fails to start once the policy names packages under `allow.codeGeneration` (steps 3 to 5), because of a Node bug fixed in 22.23. `lootless-start` warns about it. Use Node 22.23 or later, or 24.
+
+## 1. Put Shield in front
+
+Shield is a reverse proxy. The app keeps listening on localhost, and Shield takes the public port:
+
+```json
+{
+  "listen": { "port": 8080, "host": "0.0.0.0" },
+  "upstream": "http://127.0.0.1:3000",
+  "allowedHosts": ["example.com"]
+}
+```
+
+```sh
+npx lootless-shield shield.json
+```
+
+`allowedHosts` lists the `Host` headers the app answers to. Include the port when it is not 80 or 443 (`localhost:8080` while trying it out). Behind a load balancer that sets `X-Forwarded-*`, add `"trustProxy": true`.
+
+What it refuses: headers that only proxies should set, path tricks (`..%2f`, `;`, `//`), prototype-pollution keys in bodies and query strings, request smuggling, cross-site state-changing requests, and unknown hosts. On the way back it hides 5xx bodies and adds security headers the app does not set. The full list is in the [README](../README.md#shield-put-lootless-in-front-of-an-existing-app). Shield is a filter, not isolation: a request that looks normal (an IDOR, an SQL injection in an ordinary parameter) still reaches the app. The steps below are about what such a request can do once it gets in.
+
+## 2. Find what would be refused, without refusing it
+
+**In your source.** `lootless-check` finds the usual steps from a bug to code execution: `eval`, `new Function`, `exec` of a built string, SQL built with `+`, `require()` of a variable, lodash's `_.template`. Run it in CI:
+
+```sh
+npx lootless-check src        # exit 1 on findings
+```
+
+Fix what it finds, or mark a reviewed line with `// lootless-ignore <rule>: <reason>`.
+
+**At run time.** Call `lockdown()` after the app has required its modules, before it listens. In development it only reports. In production it refuses:
+
+```js
+const { lockdown } = require('lootless');   // or import { lockdown } from 'lootless'
+// ... require express, routes, and the rest
+lockdown({ mode: process.env.NODE_ENV === 'production' ? 'enforce' : 'report' });
+app.listen(3000, '127.0.0.1');
+```
+
+It reports on stderr what it would refuse: loading code from `data:` or `http:` URLs or from writable folders, compiling strings as modules, and workers made from strings. Prototype pollution is refused in report mode too, since no app needs it: nothing can be added to `Object.prototype`, `Array.prototype`, or Node's built-in prototypes. If a library breaks on that, it was writing to a built-in prototype. Report it to the library. Overriding a method on your own objects still works.
+
+Run the app and its tests in development, and read what lockdown reports. In the example, it reports nothing.
+
+## 3. Run under `lootless-start`, and write the policy
+
+`lootless-start` runs the app under Node's permission model and V8 flags, so that Node and V8 refuse what JavaScript could work around: turning strings into code (`eval`, `new Function`), starting processes or workers, native addons, writing anywhere, and reading outside the project.
+
+```sh
+npx lootless-start app.js
+```
+
+In development, most apps meet a refusal right away. Each one names what the app needs. A template engine that compiles at run time, for example:
+
+```
+[lootless] code generation from strings is refused: ejs called Function
+  fix: if ejs compiles templates, schemas, or routes, name it in lootless.policy.json: "allow": { "codeGeneration": [{ "package": "ejs", "reason": "..." }] }
+       then record what it generates: npx lootless-start --codegen record app.js
+       ...
+```
+
+A write is refused by Node itself, with `code: 'ERR_ACCESS_DENIED'`, `permission: 'FileSystemWrite'`, and the path as `resource`. Node's message says to use `--allow-fs-write`. Under `lootless-start`, add the folder to `allow.write` instead. A read outside the project root (`permission: 'FileSystemRead'`) goes in `allow.read`.
+
+Every exception goes in `lootless.policy.json`, at the project root, each with a reason. The example needs two:
+
+```json
+{
+  "version": 1,
+  "allow": {
+    "write": [{ "path": "./data", "reason": "notes are stored in data/notes.json" }],
+    "codeGeneration": [{ "package": "ejs", "reason": "res.render compiles the views at run time" }]
+  }
+}
+```
+
+The other entries are `read`, `addons` (a native addon refusal names the package), `childProcess`, `worker`, and `proto`. The [README](../README.md#the-policy-file-lootlesspolicyjson) describes each one. Review a change to this file like a change to code: it is the list of what the app may do beyond the defaults.
+
+**Before you add `codeGeneration`,** check whether the code can be generated ahead of time instead. Then no package needs the exception, and the whole process refuses code generation:
+
+- `npx lootless-build views` compiles ejs, pug, handlebars, and nunjucks templates into a module that `app.engine()` takes ([README](../README.md#templates-compiled-ahead-of-time-lootless-build)).
+- Ajv and fastify can compile their schemas ahead of time (standalone code).
+
+Routers and drivers that build functions from what they are given at run time (fastify's `find-my-way`, better-sqlite3) need the policy.
+
+## 4. Record the lock
+
+A package under `allow.codeGeneration` may compile only source the app recorded. A template engine generates the same source from the same template, so record it while the app runs through its pages:
+
+```sh
+npx lootless-start --codegen record app.js
+# open every page, or run the end-to-end tests against it; then stop it (Ctrl+C)
+```
+
+On exit, the new sources are added to `lootless.codegen.lock`, next to the policy. Review the change and commit the file. A template an attacker injects is a source that was never recorded. In enforce mode it is refused before it becomes code: the example's test renders `<%= global.process.env.SECRET %>` and gets a refusal, not the secret.
+
+Record on the operating system you deploy to: a source can contain the template's path, and the path separator is part of what is hashed. For a first deploy whose pages you are not sure you covered, `--codegen report` allows unrecorded sources and logs each one, so that you can record them.
+
+## 5. Enforce
+
+```json
+"scripts": { "start": "NODE_ENV=production lootless-start app.js" }
+```
+
+(On Windows, set `NODE_ENV` in the environment rather than in the script.)
+
+From here, in production:
+
+- V8 refuses eval and `Function` everywhere but the packages the policy names, and those packages compile only what the lock holds.
+- Node refuses processes, workers, addons, writes, and reads beyond the policy.
+- `lockdown()` refuses prototype pollution and code loaded from URLs or writable folders.
+- Shield filters requests before they arrive.
+
+When you add a template or a page, run step 4 again in development. The lock's diff then shows the new sources in the pull request.
+
+Each step can be undone on its own: drop `lootless-start` from the start command, remove the `lockdown()` call, or route traffic around Shield.
+
+## Further
+
+- [Egress](../README.md#egress-where-the-app-may-connect): `guardEgress({ allow: ['api.stripe.com', 'db.internal:5432'] })`, called next to `lockdown()`, limits where the app may connect, and refuses cloud metadata addresses (SSRF). Run it with `mode: 'report'` first, like lockdown.
+- [Secrets](../README.md#secrets-tripwires-on-responses-and-logs): tripwires that block a response or a log line containing the app's secrets.
+- [Isolation](../README.md#isolation-experimental-limit-what-a-breach-can-reach): run the most exposed handlers where a breach cannot reach other users' data. This one asks for code changes.

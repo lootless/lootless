@@ -1,0 +1,4 @@
+node_modules/
+data/notes.json
+# An app commits its lock. This example's test records it, since a lock holds paths with the OS's separator.
+lootless.codegen.lock
