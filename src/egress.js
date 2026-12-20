@@ -147,7 +147,7 @@ export function guardEgress({ allow, allowMetadata = false, mode = 'enforce', lo
         ? `if the app should reach it: ${add}${FIX_LINE}if it came from a request (a URL to fetch, a webhook), this refusal is the SSRF defense working`
         : `if the app needs this address (cloud instance credentials): ${policyFile ? `name it exactly, ${add}, or "egressMetadata": { "reason": "..." } in allow` : `name it exactly in egress.allow ('${target}'), or egress: { allowMetadata: true }`}${FIX_LINE}these addresses hand out cloud credentials: the usual target of SSRF`;
     if (mode === 'report') {
-      safely(log, withHint(`[lootless] egress (report mode): a connection to ${what} would be refused in production: ${info.reason}`, fix, SEE.egress));
+      safely(log, withHint(`[lootless] egress (report mode): a connection to ${what} would be refused in enforce mode: ${info.reason}`, fix, SEE.egress));
       return null;
     }
     return Object.assign(new Error(withHint(`[lootless] egress: connection to ${what} refused (${info.reason})`, fix, SEE.egress)), { code: 'ERR_LOOTLESS_EGRESS' });
