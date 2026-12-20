@@ -97,6 +97,14 @@ The other entries are `read`, `addons` (a native addon refusal names the package
 
 Routers and drivers that build functions from what they are given at run time (fastify's `find-my-way`, better-sqlite3) need the policy.
 
+**Or learn it from your tests.** Rather than meeting refusals one by one, run the app's tests through `lootless-start --learn` (in development or CI, never with `NODE_ENV=production`):
+
+```sh
+npx lootless-start --learn test/run.js      # or the entry your tests start
+```
+
+The app runs without the permission model or the refusal of code from strings, and what it uses is written to `lootless.policy.proposed.json`: folders it wrote, files it read outside the project, native addons, packages that turned strings into code, child processes, workers, `__proto__`, and the destinations it connected to. Each entry has a `TODO` reason (which the policy refuses until you write one) and, under `evidence`, where it came from. An entry used after the app accepted its first connection is marked: a path or a destination a request chose belongs in no policy. Folders that hold the app's code, the project root, and its configuration are never proposed as writable. Nothing is applied: copy what the app needs into `lootless.policy.json`.
+
 ## 4. Record the lock
 
 A package under `allow.codeGeneration` may compile only source the app recorded. A template engine generates the same source from the same template, so record it while the app runs through its pages:
