@@ -312,7 +312,7 @@ Server-side request forgery turns the app into a client the attacker steers: a U
 }
 ```
 
-Without `allow.egress` the app may connect anywhere but the addresses above; with `"egress": []`, nowhere. The policy is read whether or not the app runs under `lootless-start`. An app without a policy file can give the same list in code, `createApp({ egress: { allow: ['api.stripe.com', 'db.internal:5432'] } })`; with a policy file, that is refused with the entries to write in the policy instead.
+Without `allow.egress` the app may connect anywhere but the addresses above; with `"egress": []`, nowhere. A `*.domain` entry does not reach loopback or private addresses (`127.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `fc00::/7`): whoever controls a subdomain chooses where it resolves. An exact name (`db.internal`) or an IP or CIDR entry does. The policy is read whether or not the app runs under `lootless-start`. An app without a policy file can give the same list in code, `createApp({ egress: { allow: ['api.stripe.com', 'db.internal:5432'] } })`; with a policy file, that is refused with the entries to write in the policy instead.
 
 A wide range (`0.0.0.0/0`) does not open metadata addresses; only naming the exact address does. If the app takes cloud credentials from the instance (an AWS, GCP, or Azure SDK with an instance or task role), allow the metadata service and keep the rest of the policy:
 
@@ -324,7 +324,7 @@ With AWS, require IMDSv2 and a hop limit of 1: a GET-only SSRF cannot use it. Wi
 
 A refused connection fails with `ERR_LOOTLESS_EGRESS`, and `onSecurityEvent` receives `egress_refused` with the request that made it. Reported instead of refused in development, off in test, `egress: false` to turn it off. `guardEgress()` does the same in a process without `app.listen()` (a custom server such as `https.createServer(app.handle)`, which should also call `lockdown()`). Tracing tools that wrap sockets must load before `listen()`.
 
-Not covered: worker threads (each has its own `net`), child processes (a headless browser, curl, ImageMagick: run those in a sandbox without a network), UDP, and the destination behind an HTTP proxy (`NODE_USE_ENV_PROXY`, proxy agents), where only the proxy's address is checked. Unix sockets and named pipes are not network egress. [`test/egress.test.js`](test/egress.test.js) covers the encodings, rebinding, allow lists, and these limits' edges; [`test/egress-policy.test.js`](test/egress-policy.test.js) the policy.
+UDP is checked the same way: `send()` and `connect()` of `dgram` sockets, with a name resolved once and the datagram sent to the address that was checked. Not covered: worker threads (each has its own `net`), child processes (a headless browser, curl, ImageMagick: run those in a sandbox without a network), and the destination behind an HTTP proxy (`NODE_USE_ENV_PROXY`, proxy agents), where only the proxy's address is checked. Unix sockets and named pipes are not network egress. [`test/egress.test.js`](test/egress.test.js) covers the encodings, rebinding, allow lists, and these limits' edges; [`test/egress-policy.test.js`](test/egress-policy.test.js) the policy, and [`test/egress-udp.test.js`](test/egress-udp.test.js) UDP.
 
 ## Secrets: tripwires on responses and logs
 
@@ -672,7 +672,7 @@ Limits: Shield is a filter, not isolation. A vulnerability whose request looks n
 ## Running
 
 ```bash
-npm test          # 597 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
+npm test          # 598 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
 npm run test:os   # Docker: attack suite against a network-less sandbox host (network and memory isolation)
 npm run bench     # isolation performance
 npm run bench:per-request   # per-request isolation: wasm vs cell vs process
