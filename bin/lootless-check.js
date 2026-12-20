@@ -23,7 +23,7 @@ import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSyn
 import path from 'node:path';
 import { checkSource } from '../src/check.js';
 import { findPolicy, loadPolicy, globMatcher, POLICY_FILE } from '../src/policy.js';
-import { LOCK_FILE, parseLock } from '../src/codegen-lock.js';
+import { LOCK_FILE, SOURCES_DIR, parseLock, sourceMatches } from '../src/codegen-lock.js';
 import { projectRoot } from '../src/project.js';
 import { policyChanges, lockChanges, describeChanges } from '../src/policy-diff.js';
 import { changedSince } from '../src/changed-lines.js';
@@ -221,7 +221,13 @@ function policySince(dir, base, diff) {
       if (link) policy.widened.push({ section: `allow.${section}`, says: `${e.path} goes through a symbolic link this change added or changed (${link}): it may now resolve elsewhere, to code included`, reason: typeof e.reason === 'string' ? e.reason : '' });
     }
   }
-  return { dir, policy, lock: lockChanges(lock(atRef(LOCK_FILE)), lock(now(LOCK_FILE))) };
+  // each new hash should have its source, as text that hashes to it, in lootless.codegen.sources/
+  const sourceOf = (h) => {
+    const file = path.join(dir, SOURCES_DIR, `${h}.txt`);
+    if (!existsSync(file)) return 'missing';
+    return sourceMatches(readFileSync(file, 'utf8'), h) ? 'ok' : 'mismatch';
+  };
+  return { dir, policy, lock: lockChanges(lock(atRef(LOCK_FILE)), lock(now(LOCK_FILE)), sourceOf) };
 }
 
 const widened = changes ? changes.policy.widened.length + changes.lock.added.length : 0;

@@ -31,13 +31,13 @@
 // Function too (Node allows them in every new context, whatever the flag). vm itself is not refused: lootless-check finds it.
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { existsSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { constants as osConstants } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { projectRoot, isTop } from '../src/project.js';
 import { findPolicy, loadPolicy, strayPolicy } from '../src/policy.js';
-import { LOCK_FILE, readLock, lockText } from '../src/codegen-lock.js';
+import { LOCK_FILE, SOURCES_DIR, readLock, lockText, hashCanonical, sourceText } from '../src/codegen-lock.js';
 
 // node-gyp-build and detect-libc read these to choose a prebuilt binary, and fail when they cannot (permission errors
 // are not 'missing')
@@ -213,8 +213,15 @@ if (codegen === 'record') {
       const lines = pending.split('\n');
       pending = lines.pop();
       for (const line of lines) {
-        const [key, h, pkg] = line.split('\t');
-        if (key === recordKey && /^[0-9a-f]{64}$/.test(h) && pkg) recorded.set(h, pkg);
+        const [key, h, pkg, source] = line.split('\t');
+        if (key !== recordKey || !/^[0-9a-f]{64}$/.test(h) || !pkg) continue;
+        // the source, checked against its hash, becomes lootless.codegen.sources/<hash>.txt
+        let text = null;
+        try {
+          const [kind, args] = JSON.parse(source);
+          if (typeof kind === 'string' && Array.isArray(args) && args.every((a) => typeof a === 'string') && hashCanonical(kind, args) === h) text = sourceText(h, pkg, kind, args);
+        } catch {}
+        recorded.set(h, { pkg, text });
       }
     });
     child.stdio[3].on('close', resolve);
@@ -224,11 +231,21 @@ if (codegen === 'record') {
 function writeRecorded() {
   const sources = new Map(lock ?? []);
   let added = 0;
-  for (const [h, pkg] of recorded) {
+  let written = 0;
+  const dir = path.join(policy.dir, SOURCES_DIR);
+  for (const [h, { pkg, text }] of recorded) {
     if (!sources.has(h)) added++;
     sources.set(h, sources.get(h) ?? pkg);
+    // a reviewer reads these: written for every source recorded, kept as they are when already there
+    const file = path.join(dir, `${h}.txt`);
+    if (text !== null && !existsSync(file)) {
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(file, text);
+      written++;
+    }
   }
   if (added) writeFileSync(path.join(policy.dir, LOCK_FILE), lockText(sources));
+  if (written) process.stderr.write(`[lootless-start] --codegen record: ${written} source${written === 1 ? '' : 's'} written to ${SOURCES_DIR}/ (review them with the lock)\n`);
   process.stderr.write(`[lootless-start] --codegen record: ${added} new source${added === 1 ? '' : 's'} in ${LOCK_FILE} (${sources.size} in all)\n`);
 }
 // Forward termination signals to the app. Ctrl+C in a terminal already reaches it through the process group, so

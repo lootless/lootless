@@ -40,7 +40,7 @@ import { loadPolicy, packageOf, canonical } from './policy.js';
 import { limitAddons } from './lockdown.js';
 import { guardWorkers, LAUNCH, writableDirs, inWritable } from './worker-guard.js';
 import { registerHooks, sealHooks, refuseWritableLoads } from './module-hooks.js';
-import { LOCK_FILE, readLock, rootForms, sourceHash } from './codegen-lock.js';
+import { LOCK_FILE, readLock, rootForms, canonicalArgs, hashCanonical } from './codegen-lock.js';
 import { withHint, SEE, FIX_LINE } from './hints.js';
 import { refuseCodeGeneration, stringsRefused } from './codegen-refusal.js';
 import {
@@ -270,7 +270,8 @@ function makeCheck({ mode, known, forms, packages, root, record }) {
   };
   return function check(kind, source) {
     try {
-      const h = sourceHash(kind, source, forms);
+      const canonical = canonicalArgs(source, forms);
+      const h = hashCanonical(kind, canonical);
       if (MapPrototypeHas(known, h)) return '';
       const args = JSONParse(source);
       for (let i = 0; i < args.length; i++) if (RegExpExec(IMPORT, args[i])) return IMPORT_IN_SOURCE;
@@ -284,7 +285,9 @@ function makeCheck({ mode, known, forms, packages, root, record }) {
       if (!SetPrototypeHas(seen, h)) {
         SetPrototypeAdd(seen, h);
         const pkg = packageOfCaller();
-        if (mode === 'record') record(`${h}\t${pkg}\n`);
+        // the source goes with its hash, as JSON (one line: JSON has no raw line breaks), for lootless-start to write
+        // lootless.codegen.sources/<hash>.txt
+        if (mode === 'record') record(`${h}\t${pkg}\t${JSONStringify([kind, canonical])}\n`);
         else FsWriteSync(2, `${withHint(`[lootless] code generation (report): a source from ${pkg} is not in ${LOCK_FILE} (sha256 ${StringPrototypeSlice(h, 0, 12)}); enforced, it would be refused`, `record what the app generates: npx lootless-start --codegen record app.js`, SEE.codegen)}\n`);
       }
       return '';

@@ -92,14 +92,28 @@ export function policyChanges(before, after) {
   return { widened, narrowed, changed };
 }
 
-/** Changes between two locks (Map hash → package, or null): sources added and removed, counted by package. */
-export function lockChanges(before, after) {
+/**
+ * Changes between two locks (Map hash → package, or null): sources added and removed, counted by package. With
+ * sourceOf(hash) → 'ok' | 'missing' | 'mismatch' (lootless.codegen.sources/<hash>.txt), each added package lists the
+ * files a reviewer reads, and the hashes that have none that matches.
+ */
+export function lockChanges(before, after, sourceOf = null) {
   const count = (from, without) => {
     const by = new Map();
-    for (const [h, pkg] of from ?? []) if (!without?.has(h)) by.set(pkg, (by.get(pkg) ?? 0) + 1);
-    return [...by].sort(([a], [b]) => a.localeCompare(b)).map(([pkg, n]) => ({ package: pkg, sources: n }));
+    for (const [h, pkg] of from ?? []) {
+      if (without?.has(h)) continue;
+      const entry = by.get(pkg) ?? { package: pkg, sources: 0, files: [], unreadable: [] };
+      entry.sources++;
+      if (sourceOf) {
+        const state = sourceOf(h);
+        if (state === 'ok') entry.files.push(`lootless.codegen.sources/${h}.txt`);
+        else entry.unreadable.push({ hash: h, state });
+      }
+      by.set(pkg, entry);
+    }
+    return [...by.values()].sort((a, b) => a.package.localeCompare(b.package)).map((e) => (sourceOf ? { ...e, files: e.files.sort() } : { package: e.package, sources: e.sources }));
   };
-  return { added: count(after, before), removed: count(before, after) };
+  return { added: count(after, before), removed: count(before, after).map(({ package: p, sources }) => ({ package: p, sources })) };
 }
 
 const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
@@ -125,7 +139,15 @@ export function describeChanges({ policy, lock }, { markdown = false, ref = 'the
   }
   if (lock.added.length) {
     head('New recorded code (lootless.codegen.lock): review like code');
-    for (const a of lock.added) item(`${a.package}: ${plural(a.sources, 'new source')}`);
+    const MAX_FILES = 50;
+    let listed = 0;
+    for (const a of lock.added) {
+      item(`${a.package}: ${plural(a.sources, 'new source')}`);
+      for (const f of a.files ?? []) if (listed++ < MAX_FILES) item(`  read ${f}`);
+      // a hash with no source to read, or one whose source does not hash to it: the lock says nothing a reviewer can check
+      if (a.unreadable?.length) item(`  ${plural(a.unreadable.length, 'source')} with no readable text (lootless.codegen.sources/ missing or not matching): record again with --codegen record, or refuse the change`);
+    }
+    if (listed > MAX_FILES) item(`  and ${listed - MAX_FILES} more files in lootless.codegen.sources/`);
   }
   if (policy.changed.length) {
     head('Reason changed');
