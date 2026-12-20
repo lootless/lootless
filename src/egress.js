@@ -58,9 +58,52 @@ PRIVATE.addSubnet('172.16.0.0', 12, 'ipv4');
 PRIVATE.addSubnet('192.168.0.0', 16, 'ipv4');
 PRIVATE.addSubnet('100.64.0.0', 10, 'ipv4'); // shared address space (carrier NAT, some cloud internals)
 PRIVATE.addSubnet('0.0.0.0', 8, 'ipv4');
+PRIVATE.addSubnet('198.18.0.0', 15, 'ipv4'); // benchmarking, used inside some networks
+PRIVATE.addSubnet('192.0.0.0', 24, 'ipv4'); // protocol assignments (192.0.0.170: NAT64 discovery)
+PRIVATE.addSubnet('224.0.0.0', 4, 'ipv4'); // multicast
+PRIVATE.addSubnet('240.0.0.0', 4, 'ipv4'); // reserved, and 255.255.255.255 (broadcast)
 PRIVATE.addAddress('::1', 'ipv6');
 PRIVATE.addAddress('::', 'ipv6');
 PRIVATE.addSubnet('fc00::', 7, 'ipv6');
+PRIVATE.addSubnet('fec0::', 10, 'ipv6'); // site-local (deprecated, still routed by some)
+PRIVATE.addSubnet('ff00::', 8, 'ipv6'); // multicast
+PRIVATE.addSubnet('64:ff9b:1::', 48, 'ipv6'); // local-use NAT64: it translates to the operator's own IPv4
+
+/** The eight 16-bit groups of an IPv6 address, or null. */
+function groups(ip) {
+  const [head, tail] = ip.split('::');
+  const part = (x) => (x ? x.split(':') : []);
+  let h = part(head);
+  let t = tail === undefined ? [] : part(tail);
+  const last = (tail === undefined ? h : t).at(-1);
+  // a dotted IPv4 tail (::ffff:1.2.3.4) as two groups
+  if (last && last.includes('.')) {
+    const b = last.split('.').map(Number);
+    const two = [((b[0] << 8) | b[1]).toString(16), ((b[2] << 8) | b[3]).toString(16)];
+    if (tail === undefined) h = [...h.slice(0, -1), ...two];
+    else t = [...t.slice(0, -1), ...two];
+  }
+  const fill = tail === undefined ? 0 : 8 - h.length - t.length;
+  const all = [...h, ...Array(Math.max(0, fill)).fill('0'), ...t].map((x) => parseInt(x || '0', 16));
+  return all.length === 8 && all.every((n) => n >= 0 && n <= 0xffff) ? all : null;
+}
+
+/**
+ * The IPv4 address an IPv6 one carries, where the network reaches it through that IPv4: NAT64 (64:ff9b::/96),
+ * IPv4-compatible (::/96), SIIT (::ffff:0:0/96), 6to4 (2002::/16), Teredo (2001::/32, the client's address).
+ */
+function embeddedIPv4(ip) {
+  if (!net.isIPv6(ip)) return null;
+  const g = groups(ip.split('%')[0]);
+  if (!g) return null;
+  const v4 = (hi, lo) => `${hi >> 8}.${hi & 255}.${lo >> 8}.${lo & 255}`;
+  if (g[0] === 0x64 && g[1] === 0xff9b && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) return v4(g[6], g[7]);
+  if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && (g[5] === 0 || g[5] === 0xffff)) return v4(g[6], g[7]);
+  if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0xffff && g[5] === 0) return v4(g[6], g[7]);
+  if (g[0] === 0x2002) return v4(g[1], g[2]);
+  if (g[0] === 0x2001 && g[1] === 0) return v4(g[6] ^ 0xffff, g[7] ^ 0xffff);
+  return null;
+}
 
 let state = null;
 
@@ -108,7 +151,11 @@ function makePolicy(allow, allowMetadata) {
     }
     return kind;
   };
-  const isPrivate = (ip) => PRIVATE.check(ip, family(ip)) || (ip !== unmap(ip) && PRIVATE.check(unmap(ip), 'ipv4'));
+  const isPrivate = (ip) => {
+    if (PRIVATE.check(ip, family(ip)) || (ip !== unmap(ip) && PRIVATE.check(unmap(ip), 'ipv4'))) return true;
+    const inner = embeddedIPv4(ip);
+    return inner !== null && PRIVATE.check(inner, 'ipv4');
+  };
   const always = (ip) => ALWAYS.check(ip, family(ip)) || (ip !== unmap(ip) && ALWAYS.check(unmap(ip), 'ipv4'));
   return {
     /** Before DNS: a reason to refuse, or null. IP literals are decided here; names are decided per resolved address. */
@@ -258,41 +305,76 @@ function guardUdp(policy, refuse) {
   const proto = dgram.Socket.prototype;
   const originalSend = proto.send;
   const originalConnect = proto.connect;
-  const fail = (socket, callback, err) =>
+  // a socket's own lookup (createSocket({ lookup })), used to resolve its names as Node would
+  const lookups = new WeakMap();
+  const originalCreate = dgram.createSocket;
+  Object.defineProperty(dgram, 'createSocket', {
+    value: function createSocket(type, listener) {
+      const socket = Reflect.apply(originalCreate, dgram, [type, listener]);
+      if (type && typeof type === 'object' && typeof type.lookup === 'function') lookups.set(socket, type.lookup);
+      return socket;
+    },
+    writable: false,
+    configurable: false,
+    enumerable: true,
+  });
+  process.getBuiltinModule('node:module').syncBuiltinESMExports(); // import { createSocket } from 'node:dgram' too
+  const connected = (socket) => {
+    try {
+      socket.remoteAddress();
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  // what Node would throw at once (a bad port, a closed or connected socket) it still throws at once: a call it refuses
+  // is passed to it as it is, before any lookup
+  const validPort = (p) => Number.isInteger(Number(p)) && Number(p) > 0 && Number(p) < 65536 && !(typeof p === 'string' && p.trim() === '');
+  const deliver = (socket, callback, err) =>
     process.nextTick(() => {
       if (typeof callback === 'function') callback(err);
       else socket.emit('error', err);
     });
-  // checks port and address, then calls go(address as checked) or fails
-  const check = (socket, port, address, callback, go) => {
+  // checks the address, then calls go(address as checked); a refusal goes to onError
+  const check = (socket, port, address, onError, go) => {
     const loopback = socket.type === 'udp6' ? '::1' : '127.0.0.1';
     const host = address === undefined || address === null || address === '' ? loopback : String(address);
     const p = Number(port);
     if (net.isIP(host)) {
       const reason = policy.address(host, p, false);
       const err = reason ? refuse(socket, { host, address: host, port: p, reason }) : null;
-      return err ? fail(socket, callback, err) : go(address);
+      return err ? onError(err) : go(address);
     }
     const named = policy.named(host, p);
-    dns.lookup(host, { family: socket.type === 'udp6' ? 6 : 4 }, (lookupErr, ip) => {
-      if (lookupErr) return fail(socket, callback, lookupErr);
-      const reason = policy.address(ip, p, named);
+    const lookup = lookups.get(socket) ?? dns.lookup;
+    lookup(host, socket.type === 'udp6' ? 6 : 4, (lookupErr, ip) => {
+      if (lookupErr) return onError(lookupErr);
+      const reason = policy.address(String(ip), p, named);
       const err = reason ? refuse(socket, { host, address: ip, port: p, reason }) : null;
-      if (err) return fail(socket, callback, err);
-      go(ip);
+      if (err) return onError(err);
+      // the socket may have been closed or connected meanwhile: closed, the datagram is dropped, as Node drops one whose
+      // lookup ends after close(); anything else Node throws goes to the caller's callback
+      try {
+        go(ip);
+      } catch (e) {
+        if (e?.code !== 'ERR_SOCKET_DGRAM_NOT_RUNNING') onError(e);
+      }
     });
   };
   Object.defineProperty(proto, 'send', {
     value: function send(...args) {
+      // a connected socket's send (any form) goes where connect() went, which was checked
+      if (connected(this)) return Reflect.apply(originalSend, this, args);
       // the two forms Node accepts, told apart as Node does: (msg, offset, length, port, address, cb) or (msg, port, address, cb)
-      const [, offset, length, port, address] = args;
+      const [, , , port, address] = args;
       const long = Boolean(address || (port && typeof port !== 'function'));
       const portAt = long ? 3 : 1;
       let addressAt = long ? 4 : 2;
       if (typeof args[addressAt] === 'function') addressAt = -1; // (msg, port, cb): no address, the loopback
+      const addr = addressAt === -1 ? undefined : args[addressAt];
+      if (!validPort(args[portAt]) || (addr !== undefined && addr !== null && typeof addr !== 'string')) return Reflect.apply(originalSend, this, args);
       const cb = args.find((a, i) => i > portAt && typeof a === 'function');
-      if (args[portAt] === undefined || typeof args[portAt] === 'function') return Reflect.apply(originalSend, this, args); // connected
-      return check(this, args[portAt], addressAt === -1 ? undefined : args[addressAt], cb, (checked) => {
+      return check(this, args[portAt], addr, (err) => deliver(this, cb, err), (checked) => {
         if (addressAt !== -1 && checked !== undefined) args[addressAt] = checked;
         Reflect.apply(originalSend, this, args);
       });
@@ -305,7 +387,9 @@ function guardUdp(policy, refuse) {
     value: function connect(port, address, callback) {
       const cb = typeof address === 'function' ? address : callback;
       const addr = typeof address === 'function' ? undefined : address;
-      return check(this, port, addr, cb, (checked) => Reflect.apply(originalConnect, this, [port, checked ?? addr, cb].filter((a) => a !== undefined)));
+      if (!validPort(port) || connected(this) || (addr !== undefined && addr !== null && typeof addr !== 'string')) return Reflect.apply(originalConnect, this, [port, address, callback].filter((a) => a !== undefined));
+      // a refused connect is an 'error' of the socket, as a failed one is: the callback is a 'connect' listener
+      return check(this, port, addr, (err) => process.nextTick(() => this.emit('error', err)), (checked) => Reflect.apply(originalConnect, this, [port, checked ?? addr, cb].filter((a) => a !== undefined)));
     },
     writable: false,
     configurable: false,
