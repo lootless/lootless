@@ -15,6 +15,7 @@ export { ReflectApply, ReflectDefineProperty, ReflectGetOwnPropertyDescriptor, R
 export const ObjectDefineProperty = Object.defineProperty;
 export const ObjectFreeze = Object.freeze;
 export const ObjectGetPrototypeOf = Object.getPrototypeOf;
+export const ObjectSetPrototypeOf = Object.setPrototypeOf;
 export const ObjectGetOwnPropertyNames = Object.getOwnPropertyNames;
 export const JSONStringify = JSON.stringify;
 export const JSONParse = JSON.parse;
@@ -37,9 +38,7 @@ export const StringPrototypeCharCodeAt = uncurry(String.prototype.charCodeAt);
 export const StringPrototypeEndsWith = uncurry(String.prototype.endsWith);
 export const StringPrototypeIncludes = uncurry(String.prototype.includes);
 export const StringPrototypeIndexOf = uncurry(String.prototype.indexOf);
-export const StringPrototypeReplaceAll = uncurry(String.prototype.replaceAll);
 export const StringPrototypeSlice = uncurry(String.prototype.slice);
-export const StringPrototypeSplit = uncurry(String.prototype.split);
 export const StringPrototypeStartsWith = uncurry(String.prototype.startsWith);
 export const RegExpPrototypeExec = uncurry(RegExp.prototype.exec);
 export const ArrayPrototypeJoin = uncurry(Array.prototype.join);
@@ -60,6 +59,47 @@ export const SafeWeakMap = WeakMap;
 export const SafeTextDecoder = TextDecoder;
 
 /** A new array of at(0) ... at(length - 1), filled without the array's setters or iterator. */
+// split and replaceAll look up Symbol.split and Symbol.replace on their argument, even a string one: through
+// String.prototype, which other code can change (it made an unrecorded source hash as a recorded one). These take
+// strings only and use indexOf and slice, which look nothing up.
+const indexOf = uncurry(String.prototype.indexOf);
+const slice = uncurry(String.prototype.slice);
+
+/** s.split(separator) for a string separator, without Symbol.split. */
+export function StringPrototypeSplit(s, separator) {
+  s = `${s}`;
+  separator = `${separator}`;
+  const out = [];
+  let n = 0;
+  const add = (v) => ReflectDefineProperty(out, n++, { value: v, writable: true, enumerable: true, configurable: true });
+  if (separator === '') {
+    for (let i = 0; i < s.length; i++) add(slice(s, i, i + 1));
+    return out;
+  }
+  let from = 0;
+  for (let at = indexOf(s, separator, from); at !== -1; at = indexOf(s, separator, from)) {
+    add(slice(s, from, at));
+    from = at + separator.length;
+  }
+  add(slice(s, from));
+  return out;
+}
+
+/** s.replaceAll(search, replacement) for a string search and a literal string replacement (no $ patterns), without Symbol.replace. */
+export function StringPrototypeReplaceAll(s, search, replacement) {
+  s = `${s}`;
+  search = `${search}`;
+  replacement = `${replacement}`;
+  if (search === '') throw new TypeError('StringPrototypeReplaceAll: empty search');
+  let out = '';
+  let from = 0;
+  for (let at = indexOf(s, search, from); at !== -1; at = indexOf(s, search, from)) {
+    out = `${out}${slice(s, from, at)}${replacement}`;
+    from = at + search.length;
+  }
+  return `${out}${slice(s, from)}`;
+}
+
 export function arrayOf(length, at) {
   const out = [];
   for (let i = 0; i < length; i++) ReflectDefineProperty(out, i, { value: at(i), writable: true, enumerable: true, configurable: true });

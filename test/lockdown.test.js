@@ -209,8 +209,8 @@ test('[lockdown] lootless-start runs the app under the permission model and hard
       writeProject: 'ERR_ACCESS_DENIED',
       writeAllowed: 'allowed',
       readBackAllowed: 'allowed', // a directory the app writes, it reads back (it could not)
-      eval: 'EvalError',
-      newFunction: 'EvalError',
+      eval: 'ERR_LOOTLESS_CODEGEN', // refused by V8's flag, with the message of src/preload.js
+      newFunction: 'ERR_LOOTLESS_CODEGEN',
       proto: 'ERR_PROTO_ACCESS',
       permission: true,
     });

@@ -137,17 +137,17 @@ if (on.has('--allow-worker')) flags.push('--allow-worker');
 if (on.has('--allow-addons')) flags.push('--allow-addons');
 if (!on.has('--allow-code-generation')) flags.push('--disallow-code-generation-from-strings');
 if (!on.has('--allow-proto')) flags.push('--disable-proto=throw');
-// With a policy, src/preload.js runs before the app: native addons only from allow.addons from the first line, and the
-// packages named in allow.codeGeneration get a realm where strings may become code (the rest keeps V8's refusal)
-if (policy) flags.push(`--import=${new URL('../src/preload.js', import.meta.url).href}`);
+// src/preload.js runs before the app. Always: V8's refusal of strings as code gets a message that names the package
+// and the fix. With a policy, too: native addons only from allow.addons from the first line, and the packages named in
+// allow.codeGeneration get a realm where strings may become code (the rest keeps V8's refusal)
+flags.push(`--import=${new URL('../src/preload.js', import.meta.url).href}`);
 
 // NODE_OPTIONS reaches the child too: permission options there would widen what the flags above grant
 const env = { ...process.env, LOOTLESS_WRITABLE: forms(writes).join(path.delimiter) };
 // lockdown() reads the policy too (native addons only from the packages it names)
 if (policy) env.LOOTLESS_POLICY = policy.file;
 else delete env.LOOTLESS_POLICY;
-if (policy) env.LOOTLESS_PRELOAD = '1';
-else delete env.LOOTLESS_PRELOAD;
+env.LOOTLESS_PRELOAD = '1';
 delete env.LOOTLESS_CODEGEN;
 delete env.LOOTLESS_CODEGEN_FD;
 if (realm) env.LOOTLESS_CODEGEN = codegen ?? 'enforce';
