@@ -109,48 +109,86 @@ export function secretScanner({ secrets = [], fromEnv = true, env = process.env 
 
 const isPlain = (v) => v !== null && typeof v === 'object' && (Object.getPrototypeOf(v) === Object.prototype || Object.getPrototypeOf(v) === null);
 
-// how much of a logged object is looked at: deeper than MAX_DEPTH, or past MAX_NODES values in one call, a value is
-// logged as '[not inspected]' rather than passed through unredacted
+// how much of a logged object is looked at: deeper than MAX_DEPTH, or past MAX_NODES values in one call (all the
+// objects and errors in it together), a value is logged as '[not inspected]', never as it was
 const MAX_DEPTH = 6;
 const MAX_NODES = 10_000;
+const NOT_INSPECTED = '[not inspected]';
+
+const context = () => ({ left: MAX_NODES, seen: new Map() });
+const define = (o, k, value) => Object.defineProperty(o, k, { value, writable: true, enumerable: true, configurable: true });
 
 /**
- * A copy of a plain object or array with its strings redacted (errors inside it as redactError does), circular
- * references kept as such. Class instances other than errors (a Map, a Buffer, a Date) are passed as they are.
+ * A value as it may be logged: strings redacted; errors, plain objects, and arrays copied with theirs; the classes
+ * that commonly carry a secret (URL, URLSearchParams, Map, Set, a boxed string) turned into what they show.
  */
-function redactPlain(obj, scanner, depth, budget = { left: MAX_NODES }, seen = new Map()) {
-  if (seen.has(obj)) return seen.get(obj);
-  if (depth > MAX_DEPTH || budget.left <= 0) return '[not inspected]';
-  const out = Array.isArray(obj) ? [] : isPlain(obj) && Object.getPrototypeOf(obj) === null ? Object.create(null) : {};
-  seen.set(obj, out);
-  const keys = Array.isArray(obj) ? obj.keys() : Object.keys(obj);
-  for (const k of keys) {
-    if (--budget.left < 0) {
-      out[k] = '[not inspected]';
+function redactValue(v, scanner, depth, ctx) {
+  if (typeof v === 'string') return scanner.redact(v);
+  if (v === null || typeof v !== 'object') return v;
+  if (v instanceof Error) return redactError(v, scanner, depth, ctx);
+  if (isPlain(v) || Array.isArray(v)) return redactPlain(v, scanner, depth, ctx);
+  if (v instanceof URL || v instanceof URLSearchParams) {
+    const text = String(v);
+    const clean = scanner.redact(text);
+    return clean === text ? v : clean; // a URL with a password in it becomes its redacted text
+  }
+  if (v instanceof String) return scanner.redact(String(v));
+  if (v instanceof Map || v instanceof Set) {
+    if (depth > MAX_DEPTH || ctx.left <= 0) return NOT_INSPECTED;
+    const out = v instanceof Map ? new Map() : new Set();
+    for (const entry of v) {
+      if (--ctx.left < 0) break;
+      if (v instanceof Map) out.set(redactValue(entry[0], scanner, depth + 1, ctx), redactValue(entry[1], scanner, depth + 1, ctx));
+      else out.add(redactValue(entry, scanner, depth + 1, ctx));
+    }
+    return out;
+  }
+  return v; // other class instances (a Buffer, a Date, the app's own): as they are
+}
+
+/** A copy of a plain object or array with its values redacted; circular references kept as such. */
+function redactPlain(obj, scanner, depth, ctx = context()) {
+  if (ctx.seen.has(obj)) return ctx.seen.get(obj);
+  if (depth > MAX_DEPTH || ctx.left <= 0) return NOT_INSPECTED;
+  const array = Array.isArray(obj);
+  const out = array ? [] : Object.getPrototypeOf(obj) === null ? Object.create(null) : {};
+  ctx.seen.set(obj, out);
+  if (array) {
+    // by index, up to the budget: a sparse array of length 2^32 - 1 is not walked
+    const n = obj.length;
+    let i = 0;
+    for (; i < n && ctx.left > 0; i++, ctx.left--) out[i] = redactValue(obj[i], scanner, depth + 1, ctx);
+    if (i < n) out.push(`${NOT_INSPECTED}: ${n - i} more`);
+    return out;
+  }
+  let more = 0;
+  // for...in, not Object.keys: the keys past the budget are counted, not collected
+  for (const k in obj) {
+    if (!Object.hasOwn(obj, k)) continue;
+    if (ctx.left <= 0) {
+      more++;
       continue;
     }
-    const v = obj[k];
-    out[k] = typeof v === 'string' ? scanner.redact(v) : v instanceof Error ? redactError(v, scanner, depth + 1) : isPlain(v) || Array.isArray(v) ? redactPlain(v, scanner, depth + 1, budget, seen) : v;
+    ctx.left--;
+    // defined, not assigned: a "__proto__" key from JSON.parse stays a key, not the copy's prototype
+    define(out, k, redactValue(obj[k], scanner, depth + 1, ctx));
   }
+  if (more) define(out, NOT_INSPECTED, `${more} more`);
   return out;
 }
 
-/** A copy of an error with its message, stack, and string properties redacted; class, cause, and errors kept. */
-function redactError(err, scanner, depth = 0) {
-  if (depth > 5) return err;
+/** A copy of an error with its message, stack, and properties redacted; class, cause, and errors kept. */
+function redactError(err, scanner, depth = 0, ctx = context()) {
+  if (ctx.seen.has(err)) return ctx.seen.get(err);
+  if (depth > MAX_DEPTH || ctx.left <= 0) return NOT_INSPECTED;
   const copy = Object.create(Object.getPrototypeOf(err));
+  ctx.seen.set(err, copy);
   for (const key of Reflect.ownKeys(err)) {
     let d = Object.getOwnPropertyDescriptor(err, key);
     // stack is an accessor on V8 errors, and reads nothing on a copy: copied as its value
     if (!('value' in d)) d = { value: err[key], writable: true, configurable: true, enumerable: d.enumerable };
-    {
-      let v = d.value;
-      if (typeof v === 'string') v = scanner.redact(v);
-      else if (v instanceof Error) v = redactError(v, scanner, depth + 1);
-      else if (isPlain(v) || Array.isArray(v)) v = redactPlain(v, scanner, depth + 1); // e.g. axios: err.config.headers.Authorization
-      else if (key === 'errors' && Array.isArray(v)) v = v.map((e) => (e instanceof Error ? redactError(e, scanner, depth + 1) : e));
-      d.value = v;
-    }
+    ctx.left--;
+    d.value = redactValue(d.value, scanner, depth + 1, ctx); // e.g. axios: err.config.headers.Authorization
     Object.defineProperty(copy, key, d);
   }
   return copy;
@@ -162,7 +200,7 @@ function redactError(err, scanner, depth = 0) {
  * loggers are wrapped too.
  */
 export function redactingLogger(logger, scanner) {
-  const clean = (a) => (typeof a === 'string' ? scanner.redact(a) : a instanceof Error ? redactError(a, scanner) : isPlain(a) || Array.isArray(a) ? redactPlain(a, scanner, 0) : a);
+  const clean = (a) => redactValue(a, scanner, 0, context());
   // The proxy's target is an empty object, not the logger: a frozen logger's methods are non-configurable, and a proxy
   // may not return anything else for those (listen() threw). Every access goes to the real logger.
   return new Proxy(Object.create(null), {

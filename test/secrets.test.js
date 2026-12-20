@@ -1,6 +1,8 @@
 // Secrets (src/secrets.js): responses that contain one of the app's secrets are not sent, and logs have them redacted.
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+const require = createRequire(import.meta.url);
 import { secretScanner, redactingLogger } from '../src/secrets.js';
 import { s, html } from '../src/index.js';
 import { start } from './helpers.js';
@@ -87,6 +89,32 @@ describe('[secrets] scanner', () => {
     assert.doesNotMatch(JSON.stringify(lines[1][0]), new RegExp(KEY));
     log.info(Array.from({ length: 20_000 }, () => KEY));
     assert.doesNotMatch(JSON.stringify(lines[2][0]), new RegExp(KEY));
+  });
+
+  test('audit (0.10.0): nested errors, __proto__ keys, URLs and maps, and a bounded cost', () => {
+    const lines = [];
+    const log = redactingLogger({ info: (...a) => lines.push(a) }, scanner);
+    const leaks = (v) => new RegExp(KEY).test(require('node:util').inspect(v, { depth: 20 }));
+    const err = new Error(`connect failed ${KEY}`);
+    log.info({ job: { a: { b: { c: { d: { err } } } } } });
+    log.info([[[[[[err]]]]]]);
+    assert.equal(leaks(lines[0][0]) || leaks(lines[1][0]), false, 'an error deep inside is redacted or not inspected, never as it was');
+    log.info(JSON.parse('{"__proto__":{"level":"fatal","msg":"forged"},"user":"bob"}'));
+    const forged = lines[2][0];
+    assert.deepEqual(Object.keys(forged).sort(), ['__proto__', 'user']);
+    assert.equal(forged.level, undefined);
+    log.info({ db: new URL(`postgres://app:${KEY}@db/app`), m: new Map([['k', KEY]]), s: new Set([KEY]), boxed: new String(KEY) });
+    assert.equal(leaks(lines[3][0]), false);
+    assert.match(lines[3][0].db, /postgres:\/\/app:\[redacted\]@db\/app/);
+    let start = performance.now();
+    const wide = {};
+    for (let i = 0; i < 1_000_000; i++) wide[`k${i}`] = 1;
+    log.info(wide);
+    const sparse = [];
+    sparse.length = 2 ** 32 - 1;
+    log.info(sparse);
+    assert.ok(performance.now() - start < 2000, `${Math.round(performance.now() - start)}ms`);
+    assert.equal(lines[4][0]['[not inspected]'], '990000 more');
   });
 });
 
