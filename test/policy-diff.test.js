@@ -118,7 +118,9 @@ describe('[policy-diff] lootless-check --since', () => {
       assert.equal(check(dir, '--since', 'HEAD', '--fail-on-widening', 'src').status, 1);
       const j = JSON.parse(check(dir, '--since', 'HEAD', '--json', 'src').stdout);
       assert.equal(j.since.ref, 'HEAD');
-      assert.deepEqual(j.since.lock.added, [{ package: 'ejs', sources: 1 }]);
+      // the new hash has no source file (the fixture wrote the lock by hand): said, not hidden
+      assert.deepEqual(j.since.lock.added, [{ package: 'ejs', sources: 1, files: [], unreadable: [{ hash: H('b'), state: 'missing' }] }]);
+      assert.match(check(dir, '--since', 'HEAD', 'src').stdout, /1 source with no readable text/);
       const md = check(dir, '--since', 'HEAD', '--markdown', 'src').stdout;
       assert.match(md, /^### Lootless policy since HEAD \(merge base [0-9a-f]{12}\)\n\n\*\*Widened: review these\*\*\n- `may write to \.\/data/);
       assert.match(md, /### lootless-check: findings this change brings in\n\nNo findings\./);
