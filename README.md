@@ -119,6 +119,16 @@ Routes match in registration order, except that wildcard routes (`/files/*`, `ap
 ### Schemas `s`
 `s.string({min,max,pattern,trim})`, `s.number()`, `s.int()`, `s.boolean()`, `s.enum([...])`, `s.array(item,{max})`, `s.object(shape,{unknown:'reject'|'strip'})`, `s.email()`, `s.uuid()`, `.optional()`, `.default(v)`
 
+Without a schema, `ctx.query` and `ctx.body` are empty, since they hold only validated input. In development (`env: 'development'`), reading a field of one logs, once per route, the schema to add, guessed from the request that arrived:
+
+```
+[lootless] POST /notes: ctx.body.title is undefined: the route has no body schema, and ctx.body holds only input that passed one
+  fix: app.route('POST', '/notes', { body: { title: s.string(), done: s.boolean() } }, handler)
+       or read ctx.unsafe.rawBody, unvalidated
+```
+
+Production and test keep plain empty objects.
+
 ### Passing data to a page
 ```js
 html`${jsonScript('state', data)}
@@ -562,7 +572,7 @@ Limits: Shield is a filter, not isolation. A vulnerability whose request looks n
 ## Running
 
 ```bash
-npm test          # 500 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
+npm test          # 520 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
 npm run test:os   # Docker: attack suite against a network-less sandbox host (network and memory isolation)
 npm run bench     # isolation performance
 npm run bench:per-request   # per-request isolation: wasm vs cell vs process

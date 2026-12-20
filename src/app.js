@@ -11,6 +11,7 @@ import { parseBoundary, parseMultipart, UPLOAD_TYPES } from './multipart.js';
 import { compileCors, applyCors, isAllowedOrigin } from './cors.js';
 import { RateLimiter, positiveInt, checkKeys, normalizeIp } from './ratelimit.js';
 import { serveStatic } from './static.js';
+import { unvalidated } from './unvalidated.js';
 import { lockdown } from './lockdown.js';
 import { guardEgress } from './egress.js';
 import { secretScanner, redactingLogger } from './secrets.js';
@@ -692,6 +693,17 @@ export class App {
         if (body && typeof body === 'object') delete body._csrf;
         const isForm = Boolean(route.upload) || String(req.headers['content-type'] ?? '').split(';')[0].trim().toLowerCase() === 'application/x-www-form-urlencoded';
         ctx.body = validate(route.schemas.body, body, { coerce: isForm });
+      }
+      // development: reading a field of input the route never validated says which schema to add (src/unvalidated.js).
+      // Not for isolated routes, whose input is copied to the sandbox.
+      if (this.dev && !route.options.isolate) {
+        const warn = (line) => this.logger.warn?.(line);
+        route.warned ??= new Set();
+        if (!route.schemas.query) ctx.query = unvalidated({ kind: 'query', route, raw: target.query, text: true, warn, warned: route.warned });
+        if (!route.schemas.body) {
+          const text = Boolean(route.upload) || !/json/i.test(String(req.headers['content-type'] ?? ''));
+          ctx.body = unvalidated({ kind: 'body', route, raw: rawBody, text, warn, warned: route.warned });
+        }
       }
 
       // 5. Handler
