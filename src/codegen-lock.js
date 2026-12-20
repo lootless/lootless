@@ -66,6 +66,11 @@ export function readLock(dir) {
     if (e.code === 'ENOENT') return null;
     throw e;
   }
+  return parseLock(text);
+}
+
+/** The sources (hash → package) of a lock's text. Throws on a malformed one. */
+export function parseLock(text) {
   let raw;
   try {
     raw = JSONParse(text);

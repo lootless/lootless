@@ -260,6 +260,14 @@ npx lootless-check src            # exit 1 on findings, 2 on files it could not 
 | `dynamic-load` | `import()` or `require()` of a value that is not a literal |
 | `lodash-template` | `_.template()`, which compiles with its own `Function` and so escapes the runtime refusals |
 
+In a pull request, `--since <ref>` also compares `lootless.policy.json` and `lootless.codegen.lock` with the base branch. It lists what the change allows that was not allowed before (a folder it may write, a package that may generate code, a switch turned on, a rule `lootless-check` no longer reports), new recorded code by package, and what it narrows:
+
+```sh
+npx lootless-check --since origin/main src                   # add --markdown >> "$GITHUB_STEP_SUMMARY" for the PR's summary
+```
+
+Widening is often right, so it is reported, not failed, unless `--fail-on-widening` is given. [docs/ADOPTING.md](docs/ADOPTING.md#keep-widening-reviewed) has a CI recipe that sends these files to a reviewer.
+
 It reads tokens (comments and strings are skipped, code inside `${}` is code) and follows names imported from `vm`, `child_process`, and lodash; it does not follow types or values across files, so an options object built elsewhere (`spawn(cmd, args, opts)`) is not inspected. A finding is something to review, not proof of a bug. A reviewed line is marked `// lootless-ignore <rule>: <reason>` on it or the line above. Walking directories, it skips `node_modules`, build output (`dist`, `build`, `coverage`, `out`), symbolic links, and files over 2MB; it is linear in file size. Lootless runs it on itself in CI.
 
 ## Egress: where the app may connect
@@ -574,7 +582,7 @@ Limits: Shield is a filter, not isolation. A vulnerability whose request looks n
 ## Running
 
 ```bash
-npm test          # 520 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
+npm test          # 530 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
 npm run test:os   # Docker: attack suite against a network-less sandbox host (network and memory isolation)
 npm run bench     # isolation performance
 npm run bench:per-request   # per-request isolation: wasm vs cell vs process
