@@ -129,6 +129,42 @@ When you add a template or a page, run step 4 again in development. The lock's d
 
 Each step can be undone on its own: drop `lootless-start` from the start command, remove the `lockdown()` call, or route traffic around Shield.
 
+## Keep widening reviewed
+
+From here on, the policy and the lock are the list of what the app may do beyond the defaults. A pull request that adds a folder, a package, or recorded code widens it. That is often right, but it should never pass unread. Two pieces make sure it is read:
+
+**An owner for the two files.** In `.github/CODEOWNERS`, with branch protection that requires a code owner's review:
+
+```
+/lootless.policy.json   @your-org/security-reviewers
+/lootless.codegen.lock  @your-org/security-reviewers
+```
+
+**What changed, in words, on the pull request.** `lootless-check --since` compares both files with the base branch. It lists each widening (`may write to ./tmp (reason: ...)`, `pug: 3 new sources`), each reason that changed, and what was narrowed. `--markdown` writes it for the pull request's summary:
+
+```yaml
+# .github/workflows/lootless.yml
+name: lootless
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4          # pin actions by commit SHA
+        with:
+          fetch-depth: 0                   # --since needs the base branch's history
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm ci --ignore-scripts
+      - run: npx lootless-check --since "origin/$GITHUB_BASE_REF" --markdown src >> "$GITHUB_STEP_SUMMARY"
+```
+
+The step fails on findings in `src`, as `lootless-check` always does. Widening alone does not fail it. Add `--fail-on-widening` if there is no code owner to require, so that a person has to look before the check passes.
+
 ## Further
 
 - [Egress](../README.md#egress-where-the-app-may-connect): `guardEgress({ allow: ['api.stripe.com', 'db.internal:5432'] })`, called next to `lockdown()`, limits where the app may connect, and refuses cloud metadata addresses (SSRF). Run it with `mode: 'report'` first, like lockdown.
