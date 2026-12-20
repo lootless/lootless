@@ -124,7 +124,7 @@ test('[egress] sockets by path are not network egress; agents keep their options
 test('[egress] report mode connects and logs', async () => {
   const { out, logs } = await scenario({ mode: 'report', allow: ['nothing.test'] }, `return await viaFetch('http://127.0.0.1:' + port + '/')`);
   assert.equal(out, 'internal data');
-  assert.match(logs.join('\n'), /egress \(report mode\): a connection to 127\.0\.0\.1:\d+ would be refused in production: not on egress\.allow/);
+  assert.match(logs.join('\n'), /egress \(report mode\): a connection to 127\.0\.0\.1:\d+ would be refused in enforce mode: not on egress\.allow/);
 });
 
 test('[egress] allow entries are validated', async () => {

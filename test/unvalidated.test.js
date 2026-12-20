@@ -29,7 +29,8 @@ test('[unvalidated] development: a body field read without a schema names the sc
     assert.equal(w.length, 1, 'once per route');
     assert.equal(w[0], [
       '[lootless] POST /notes: ctx.body.title is undefined: the route has no body schema, and ctx.body holds only input that passed one',
-      "  fix: app.route('POST', '/notes', { body: { title: s.string(), done: s.boolean(), tags: s.array(s.string()), n: s.number(), meta: s.object({ k: s.int() }) } }, handler)",
+      // the fields the handler read, not the others the request sent (a page in another tab can send any to localhost)
+      "  fix: app.route('POST', '/notes', { body: { title: s.string(), /* the request sent 4 other fields: add one when the handler reads it */ } }, handler)",
       '       or read ctx.unsafe.rawBody, unvalidated',
       `  see: ${SEE.schemas}`,
     ].join('\n'));
@@ -49,7 +50,7 @@ test('[unvalidated] query strings are text: numbers and booleans are suggested a
     await srv.request('GET', '/body');
     const [query, body] = warnings(lines);
     assert.match(query, /^\[lootless\] GET \/search: ctx\.query\.q is undefined: the route has no query schema/);
-    assert.match(query, /fix: app\.route\('GET', '\/search', \{ query: \{ q: s\.string\(\), page: s\.int\(\), debug: s\.boolean\(\), "a-b": s\.int\(\) \} \}, handler\)/);
+    assert.match(query, /fix: app\.route\('GET', '\/search', \{ query: \{ q: s\.string\(\), \/\* the request sent 3 other fields: add one when the handler reads it \*\/ \} \}, handler\)/);
     assert.match(query, /or read ctx\.unsafe\.rawQuery, unvalidated/);
     // a GET has no body: the query string is where its input is
     assert.equal(body.split('\n')[0], '[lootless] GET /body: ctx.body.title is undefined: a GET request has no body');
@@ -103,9 +104,22 @@ test('[unvalidated] schemaFor: JSON keeps its types, text is coerced', () => {
   assert.equal(schemaFor('12345678901234567890', true), 's.string()', 'too long for a safe integer');
   assert.equal(schemaFor(2.5, false), 's.number()');
   assert.equal(schemaFor([], false), 's.array(s.string())');
-  assert.equal(schemaFor({ a: { b: 1 } }, false), 's.object({ a: s.object({ ... }) })');
+  assert.equal(schemaFor({ a: { b: 1 } }, false), 's.object({ /* its fields */ })');
   assert.equal(schemaFor(null, false), 's.string()');
-  // names from the request: quoted when they are not identifiers (a newline stays escaped), left out when long
-  const forged = schemaFor({ 'a\n[lootless] forged': 1, ['x'.repeat(65)]: 1 }, false);
-  assert.equal(forged, 's.object({ "a\\n[lootless] forged": s.int() })');
+  // release-candidate audit: nested arrays are described one level deep (a deep one made a long log line)
+  assert.equal(schemaFor([[[[1]]]], false), 's.array(s.array(s.string()))');
+});
+
+test('[unvalidated] release-candidate audit: a field name that is not printable ASCII is not written to the log', async () => {
+  const { lines, logger } = logged();
+  const srv = await start((app) => {
+    app.route('POST', '/x', { public: true, csrf: false }, (ctx) => ({ v: ctx.body['x\u2028[lootless] FAKE\u202e'] ?? null }));
+  }, { env: 'development', logger });
+  try {
+    await srv.request('POST', '/x', { body: { 'x\u2028[lootless] FAKE\u202e': 1 } });
+    const [w] = warnings(lines);
+    assert.ok(w && !/[\u2028\u2029\u202e]/.test(w), w);
+  } finally {
+    await srv.close();
+  }
 });

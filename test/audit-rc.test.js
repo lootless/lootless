@@ -298,3 +298,35 @@ describe('[audit-rc] the code-generation lock', () => {
     }
   });
 });
+
+describe('[audit-rc] the core', () => {
+  test('egress: false with a policy file is a config problem (it turned allow.egress off in one line)', () => {
+    const dir = project({
+      'lootless.policy.json': policy({ egress: [{ to: 'api.example.com:443', reason: 'payments' }] }),
+      'app.mjs': `
+        import { createApp } from '${SRC}index.js';
+        let out;
+        try { createApp({ env: 'production', secret: 'x'.repeat(48), allowedHosts: ['a.test'], egress: false, lockdown: false }); out = 'created'; } catch (e) { out = e.name + ': ' + e.message; }
+        console.log(JSON.stringify({ out }));
+      `,
+    });
+    try {
+      const r = spawnSync(process.execPath, ['app.mjs'], { cwd: dir, encoding: 'utf8', env: { ...process.env, LOOTLESS_POLICY: '', NODE_ENV: 'production' } });
+      assert.match(lastJson(r).out, /^ConfigError: [\s\S]*egress: false turns off the egress checks, but this app has .*lootless\.policy\.json/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("env: 'development' in code with NODE_ENV=production is a config problem", async () => {
+    const { createApp } = await import('../src/index.js');
+    const before = process.env.NODE_ENV;
+    process.env.NODE_ENV = 'production';
+    try {
+      assert.throws(() => createApp({ env: 'development' }), (e) => e.name === 'ConfigError' && /env: 'development' in code, but NODE_ENV=production/.test(e.message) && !/pass env: 'development'/.test(e.message));
+    } finally {
+      if (before === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = before;
+    }
+  });
+});

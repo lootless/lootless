@@ -18,6 +18,9 @@ const read = () => {
 
 const app = express();
 app.disable('x-powered-by');
+// behind Shield every request comes from 127.0.0.1; Shield sets X-Forwarded-For to the client it saw (and drops one a
+// client sent), so the app trusts that header from loopback only: per-client limits and logs see the real client
+app.set('trust proxy', 'loopback');
 app.set('view engine', 'ejs'); // ejs compiles templates at run time: allow.codeGeneration in lootless.policy.json
 app.set('views', path.join(__dirname, 'views'));
 app.use(express.json({ limit: '10kb' }));

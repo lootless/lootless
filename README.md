@@ -58,10 +58,10 @@ Failing closed should cost one restart, not one per setting. `createApp`, each r
    2. `secret` is required outside development (>= 32 bytes, e.g. `openssl rand -base64 48`).
       fix: secret: process.env.APP_SECRET
            generate one: node -e "console.log(require('node:crypto').randomBytes(48).toString('base64url'))"
-           on your own machine: run with NODE_ENV=development, or pass env: 'development'
+           on your own machine: run with NODE_ENV=development
    3. `allowedHosts` is required outside development (Host header / DNS rebinding protection).
       fix: allowedHosts: ['example.com']   (the names clients use to reach the app; add ':port' for a non-default port)
-           on your own machine: run with NODE_ENV=development, or pass env: 'development'
+           on your own machine: run with NODE_ENV=development
 ```
 
 `error.problems` holds the same list as `{ message, fix }` objects.
@@ -672,7 +672,7 @@ Limits: Shield is a filter, not isolation. A vulnerability whose request looks n
 ## Running
 
 ```bash
-npm test          # 594 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
+npm test          # 597 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
 npm run test:os   # Docker: attack suite against a network-less sandbox host (network and memory isolation)
 npm run bench     # isolation performance
 npm run bench:per-request   # per-request isolation: wasm vs cell vs process

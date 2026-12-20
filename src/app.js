@@ -14,6 +14,7 @@ import { serveStatic } from './static.js';
 import { unvalidated } from './unvalidated.js';
 import { lockdown } from './lockdown.js';
 import { guardEgress, egressInCode } from './egress.js';
+import { appPolicy } from './policy.js';
 import { secretScanner, redactingLogger } from './secrets.js';
 import { hostChecks } from './hostcheck.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -231,10 +232,15 @@ export class App {
     }
     // Default is production, so dev mode is never enabled by accident
     this.env = options.env ?? process.env.NODE_ENV ?? 'production';
+    // env in code wins over NODE_ENV: development written there and production in the environment is a development
+    // build deployed (error details in responses, lockdown and egress only reporting)
+    if (options.env !== undefined && options.env !== 'production' && process.env.NODE_ENV === 'production') {
+      problems.add(`env: '${String(options.env).slice(0, 20)}' in code, but NODE_ENV=production`, 'remove env from createApp and set NODE_ENV where the app runs (NODE_ENV=development on your own machine)');
+    }
     this.dev = this.env === 'development';
     this.logger = options.logger ?? console;
     // a missing secret or host list on a developer's machine usually means NODE_ENV was never set
-    const local = options.env === undefined && process.env.NODE_ENV === undefined ? "\non your own machine: run with NODE_ENV=development, or pass env: 'development'" : '';
+    const local = options.env === undefined && process.env.NODE_ENV === undefined ? '\non your own machine: run with NODE_ENV=development' : '';
 
     const secret = problems.check(() => resolveSecret(options.secret, this.dev, this.logger), (m) =>
       (m.includes('at least') ? 'use a longer value' : 'secret: process.env.APP_SECRET') +
@@ -879,7 +885,12 @@ function secretsPlan(option, env) {
  * With a lootless.policy.json, the destinations come from its allow.egress, and allow / allowMetadata here are refused.
  */
 function egressPlan(option, env) {
-  if (option === false) return null;
+  if (option === false) {
+    // with a policy, turning egress off is an exception like any other: it belongs in the reviewed file
+    const policy = appPolicy();
+    if (policy) throw new ConfigError('createApp', [{ message: `egress: false turns off the egress checks, but this app has ${policy.file}`, fix: 'leave egress on and list destinations in allow.egress of lootless.policy.json; to allow cloud metadata, "egressMetadata": { "reason": "..." }' }]);
+    return null;
+  }
   if (option !== undefined && option !== true && (option === null || typeof option !== 'object' || Array.isArray(option))) throw new TypeError('[lootless] egress must be true, false, or { allow }');
   const extra = typeof option === 'object' ? option : {};
   checkKeys('egress', extra, EGRESS_KEYS);
