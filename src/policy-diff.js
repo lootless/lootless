@@ -75,6 +75,9 @@ export function policyChanges(before, after) {
     else if (a !== undefined && b === undefined) narrowed.push({ section, says, reason: reasonOf(a) });
     else if (a !== undefined && reasonOf(a) !== reasonOf(b)) changed.push({ section, says, reason: reasonOf(b), was: reasonOf(a) });
   }
+  // the file itself removed: with no policy, exceptions in code (createApp's egress) and lootless-start's --allow-*
+  // options are accepted again, which nothing in the file shows
+  if (before !== null && before !== undefined && (after === null || after === undefined)) widened.push({ section: 'lootless.policy.json', says: 'the policy file is removed: exceptions in code and lootless-start --allow-* options are accepted again', reason: '' });
   // a section this version does not know (a newer policy): shown, so that nothing widens unseen
   for (const top of ['allow', 'check']) {
     const known = new Set([...LISTS, ...SWITCHES, EGRESS].filter((x) => x.at[0] === top).map((x) => x.at[1]));

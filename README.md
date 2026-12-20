@@ -283,7 +283,7 @@ npx lootless-check src            # exit 1 on findings, 2 on files it could not 
 | `dynamic-load` | `import()` or `require()` of a value that is not a literal |
 | `lodash-template` | `_.template()`, which compiles with its own `Function` and so escapes the runtime refusals |
 
-In a pull request, `--since <ref>` checks the change against where it started (the merge base of `<ref>` and `HEAD`). It reports only the findings the change brings in: in a line it changed, in the arguments of a call it changed (`exec(\n  cmd)` when only `cmd` changed), through an import it changed (`execFile as run` becoming `exec as run`), after a removed `lootless-ignore` comment, or in a file git does not track. The others are counted, so an app with old findings can fail on new ones while it fixes the rest. It also compares `lootless.policy.json` and `lootless.codegen.lock` with the merge base. It lists what the change allows that was not allowed before (a folder it may write, a package that may generate code, a switch turned on, a rule `lootless-check` no longer reports), new recorded code by package, and what it narrows:
+In a pull request, `--since <ref>` checks the change against where it started (the merge base of `<ref>` and `HEAD`). It reports only the findings the change brings in: in a line it changed, in the arguments of a call it changed (`exec(\n  cmd)` when only `cmd` changed), through an import it changed (`execFile as run` becoming `exec as run`), after a removed `lootless-ignore` comment, or in a file git does not track. A moved file counts as new code, and a file the change touched is scanned even where the walk skips (a dot-folder, `dist`, a file over 2MB). It reads the diff as text whatever `.gitattributes` says, and a path that is a link is refused (exit 2), not skipped. The others are counted, so an app with old findings can fail on new ones while it fixes the rest. It also compares `lootless.policy.json` and `lootless.codegen.lock` with the merge base, for the project of every path given: removing the policy file, or turning a path it names into a link, counts as widening. It lists what the change allows that was not allowed before (a folder it may write, a package that may generate code, a switch turned on, a rule `lootless-check` no longer reports), new recorded code by package, and what it narrows:
 
 ```sh
 npx lootless-check --since origin/main src                   # add --markdown >> "$GITHUB_STEP_SUMMARY" for the PR's summary
@@ -672,7 +672,7 @@ Limits: Shield is a filter, not isolation. A vulnerability whose request looks n
 ## Running
 
 ```bash
-npm test          # 585 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
+npm test          # 594 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
 npm run test:os   # Docker: attack suite against a network-less sandbox host (network and memory isolation)
 npm run bench     # isolation performance
 npm run bench:per-request   # per-request isolation: wasm vs cell vs process

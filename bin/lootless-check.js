@@ -79,8 +79,10 @@ function ignoresFor(file) {
   return policies.get(policyFile);
 }
 
+const scanned = new Set();
 function scanFile(file) {
   try {
+    scanned.add(realpathSync.native(file));
     const ignores = ignoresFor(file);
     const rel = ignores ? path.relative(ignores.dir, realpathSync(file)).split(path.sep).join('/') : null;
     for (const f of checkSource(readFileSync(file, 'utf8'))) {
@@ -130,29 +132,61 @@ for (const root of roots) {
     errors.push(`${root}: ${e.code ?? e.message}`);
     continue;
   }
-  if (st.isDirectory()) walk(root);
+  // a root is never followed as a link: a change that turns src into a link elsewhere would otherwise scan nothing
+  if (st.isSymbolicLink()) errors.push(`${root}: a symbolic link, not scanned (pass the folder it points to)`);
+  else if (st.isDirectory()) walk(root);
   else if (EXT.test(root)) scanFile(root);
   else warnings.push(`${root}: not a JavaScript or TypeScript file, not scanned`);
 }
 
-// --since: findings the change brings in, and the policy and lock of the first path's project, now and at the merge base
+// --since: findings the change brings in, and the policy and lock of each path's project, now and at the merge base
 let changes = null;
 let unchanged = 0;
 if (since) {
   try {
-    const start = path.resolve(roots[0]);
-    const dir = path.dirname(findPolicy(start) ?? path.join(statSync(start).isDirectory() ? projectRoot(path.join(start, '_')) : projectRoot(start), POLICY_FILE));
-    const diff = changedSince(dir, since);
+    const projectOf = (r) => {
+      const start = path.resolve(r);
+      return path.dirname(findPolicy(start) ?? path.join(statSync(start).isDirectory() ? projectRoot(path.join(start, '_')) : projectRoot(start), POLICY_FILE));
+    };
+    const dirs = [...new Set(roots.filter((r) => existsSync(r)).map(projectOf))];
+    const diff = changedSince(dirs[0], since);
+    // every file the change touched under a root is scanned, whatever the walk skips (dot-folders, build-output names,
+    // files over 2MB): the walk's rules are for a whole tree, not for code a pull request adds
+    const rootPaths = roots.filter((r) => existsSync(r)).map((r) => realpathSync.native(r));
+    const under = (f, r) => {
+      const rel = path.relative(r, f);
+      return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+    };
+    for (const f of diff.files) {
+      if (!EXT.test(f) || !existsSync(f)) continue;
+      let real;
+      try {
+        real = realpathSync.native(f);
+      } catch {
+        continue;
+      }
+      if (scanned.has(real) || !rootPaths.some((r) => under(real, r))) continue;
+      if (!lstatSync(f).isFile()) continue;
+      scanFile(f);
+    }
     const kept = results.filter((r) => diff.isNew(r.file, r));
     unchanged = results.length - kept.length;
     results.splice(0, results.length, ...kept);
-    changes = { ...policySince(dir, diff.base), ref: since, base: diff.base };
+    const many = dirs.length > 1;
+    const merged = { policy: { widened: [], narrowed: [], changed: [] }, lock: { added: [], removed: [] } };
+    for (const dir of dirs) {
+      const one = policySince(dir, diff.base, diff);
+      const tag = many ? `${path.relative(diff.top, dir).split(path.sep).join('/') || '.'}: ` : '';
+      for (const k of ['widened', 'narrowed', 'changed']) for (const x of one.policy[k]) merged.policy[k].push({ ...x, section: tag + x.section });
+      for (const k of ['added', 'removed']) for (const x of one.lock[k]) merged.lock[k].push({ ...x, package: tag + x.package });
+    }
+    changes = { ...merged, dir: dirs[0], ref: since, base: diff.base };
   } catch (e) {
     errors.push(`--since ${since}: ${e.message}`);
   }
 }
 
-function policySince(dir, base) {
+function policySince(dir, base, diff) {
   const git = (...a) => execFileSync('git', ['-C', dir, ...a], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 64 * 2 ** 20 });
   // a file the base does not have is no policy (or no lock) then: everything in it now is new
   const atRef = (name) => {
@@ -172,11 +206,21 @@ function policySince(dir, base) {
     }
   };
   const lock = (text) => (text === null ? null : parseLock(text));
-  return {
-    dir,
-    policy: policyChanges(parse(atRef(POLICY_FILE), `at ${base.slice(0, 12)}`), parse(now(POLICY_FILE), 'in the working tree')),
-    lock: lockChanges(lock(atRef(LOCK_FILE)), lock(now(LOCK_FILE))),
-  };
+  const after = parse(now(POLICY_FILE), 'in the working tree');
+  const policy = policyChanges(parse(atRef(POLICY_FILE), `at ${base.slice(0, 12)}`), after);
+  // the files compare as text, but a path resolves through the filesystem: a link the change made at, above, or below
+  // a path the policy names can point it at the app's code with the policy unchanged
+  for (const section of ['write', 'read']) {
+    const entries = after?.allow?.[section];
+    if (!Array.isArray(entries)) continue;
+    for (const e of entries) {
+      if (typeof e?.path !== 'string') continue;
+      const rel = path.relative(diff.top, path.resolve(dir, e.path)).split(path.sep).join('/');
+      const link = diff.links.find((l) => l === rel || rel.startsWith(`${l}/`) || l.startsWith(`${rel}/`));
+      if (link) policy.widened.push({ section: `allow.${section}`, says: `${e.path} goes through a symbolic link this change added or changed (${link}): it may now resolve elsewhere, to code included`, reason: typeof e.reason === 'string' ? e.reason : '' });
+    }
+  }
+  return { dir, policy, lock: lockChanges(lock(atRef(LOCK_FILE)), lock(now(LOCK_FILE))) };
 }
 
 const widened = changes ? changes.policy.widened.length + changes.lock.added.length : 0;
@@ -189,6 +233,7 @@ else if (markdown) {
   if (changes) process.stdout.write(`${describeChanges(changes, { markdown: true, ref: sinceRef })}\n\n`);
   process.stdout.write(`### lootless-check${changes ? ': findings this change brings in' : ''}\n\n${results.length ? results.map((r) => `- ${span(`${r.file}:${r.line}:${r.col}  ${r.rule}  ${r.message}`)}`).join('\n') : 'No findings.'}\n`);
   if (unchangedNote) process.stdout.write(`\n${unchangedNote}.\n`);
+  for (const w of warnings) process.stdout.write(`- warning: ${span(w)}\n`);
   for (const e of errors) process.stdout.write(`- could not read ${span(e)}\n`);
 } else {
   if (changes) process.stdout.write(`${describeChanges(changes, { ref: sinceRef })}\n`);
