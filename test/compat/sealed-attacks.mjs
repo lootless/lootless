@@ -1,11 +1,11 @@
-// compat: templates an attacker wrote (ejs and pug run JavaScript in templates), rendered with createTemplates(...).renderString: what they reach
+// compat: templates an attacker wrote (ejs and pug run JavaScript in templates), rendered with createTemplates(...).renderEngineString: what they reach
 import { createTemplates } from '../../src/templates.js';
 process.env.LOOTLESS_COMPAT_SECRET = 'hunter2';
 const ejs = createTemplates({ engine: 'ejs', timeoutMs: 1000, memoryMb: 32 });
 const pug = createTemplates({ engine: 'pug', timeoutMs: 3000 });
 const r = {};
 const t = async (name, src, data = {}, engine = ejs) => {
-  try { r[name] = await engine.renderString(src, data); } catch (e) { r[name] = 'ERROR ' + e.message.replace(/^\[lootless\] template \(string\): /, '').slice(0, 120); }
+  try { r[name] = await engine.renderEngineString(src, data); } catch (e) { r[name] = 'ERROR ' + e.message.replace(/^\[lootless\] template \(string\): /, '').slice(0, 120); }
 };
 await t('globals', '<%= [typeof process.env.LOOTLESS_COMPAT_SECRET, typeof require, typeof Buffer.from, typeof setInterval, typeof fetch].join() %>');
 await t('functionChain', "<%= escapeFn.constructor('return typeof require + typeof process.binding + typeof process.mainModule')() %>");

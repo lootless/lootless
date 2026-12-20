@@ -33,19 +33,19 @@ const escape = `(() => {
   return code + ',' + changed + ',' + Object.isFrozen(workerObject);
 })()`;
 const ejs = createTemplates({ engine: 'ejs', root: '.', timeoutMs: 5000 });
-out.escapeEjs = await tryIt(() => ejs.renderString(`<%- ${escape} %>`));
+out.escapeEjs = await tryIt(() => ejs.renderEngineString(`<%- ${escape} %>`));
 // a loop of microtasks after the render returned held the next render, which then failed
-out.microtaskLoop = await tryIt(() => ejs.renderString(`<% const f = () => Promise.resolve().then(f); f(); %>returned`));
-out.afterMicrotaskLoop = await tryIt(() => ejs.renderString('<%= 1 + 1 %>'));
+out.microtaskLoop = await tryIt(() => ejs.renderEngineString(`<% const f = () => Promise.resolve().then(f); f(); %>returned`));
+out.afterMicrotaskLoop = await tryIt(() => ejs.renderEngineString('<%= 1 + 1 %>'));
 // process.nextTick's stand-in in the realm used queueMicrotask, which was missing
-out.queueMicrotask = await tryIt(() => ejs.renderString('<%= typeof queueMicrotask %>'));
+out.queueMicrotask = await tryIt(() => ejs.renderEngineString('<%= typeof queueMicrotask %>'));
 // error stacks named the files of this machine
-out.hostPaths = await tryIt(() => ejs.renderString('<%= new Error("x").stack %>'));
+out.hostPaths = await tryIt(() => ejs.renderEngineString('<%= new Error("x").stack %>'));
 await ejs.close();
 
 // the queue was unbounded
 const small = createTemplates({ engine: 'ejs', root: '.', maxQueue: 2 });
-const waiting = [0, 1, 2, 3].map((i) => tryIt(() => small.renderString(`<%= ${i} %>`)));
+const waiting = [0, 1, 2, 3].map((i) => tryIt(() => small.renderEngineString(`<%= ${i} %>`)));
 out.queue = (await Promise.all(waiting)).map((r) => (r.startsWith('ERROR') ? (/maxQueue/.test(r) ? 'full' : r) : r)).join();
 await small.close();
 
@@ -59,7 +59,7 @@ await pug.close();
 
 // a data key named constructor made nunjucks fail
 const nunjucks = createTemplates({ engine: 'nunjucks', root: '.' });
-out.nunjucksConstructorKey = await tryIt(() => nunjucks.renderString('{{ constructor }}-{{ a }}', { constructor: 'c', a: 1 }));
+out.nunjucksConstructorKey = await tryIt(() => nunjucks.renderEngineString('{{ constructor }}-{{ a }}', { constructor: 'c', a: 1 }));
 await nunjucks.close();
 
 // an object that looks like a URL ({ href, protocol }) passed the check for worker URLs

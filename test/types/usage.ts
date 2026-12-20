@@ -519,7 +519,9 @@ import { createTemplates } from 'lootless/templates';
 const sealedViews = createTemplates({ engine: 'ejs', views: './views', timeoutMs: 500 });
 const sealedHtml: Promise<string> = sealedViews.render('page', { title: 'x' });
 void sealedHtml;
-void sealedViews.renderString('<%= 1 %>');
+void sealedViews.renderEngineString('<%= 1 %>');
+const userTemplates = createTemplates({ limits: { steps: 10_000, outputBytes: 65_536 } });
+void userTemplates.renderString('{{ name | upcase }}', { name: 'a' });
 // @ts-expect-error: not an engine
 createTemplates({ engine: 'jade' });
 

@@ -215,14 +215,35 @@ Inside the realm, generated code sees that realm's globals, not Node's: there is
 import { createTemplates } from 'lootless/templates';
 const templates = createTemplates({ engine: 'ejs', views: './views' });   // ejs, pug, handlebars, nunjucks
 app.engine('ejs', templates.express);                                    // Express: res.render as before
-await templates.renderString(userTemplate, data);                        // a template from input: a realm of its own
+await templates.renderString(page.template, data);                       // a template a user wrote: no code (below)
 ```
 
-The engine and its dependencies are loaded into the realm file by file, with Node's built-ins replaced by small shims. Templates read only the views folder, and a template from a string reads no file at all. There is no `process` (only a stand-in with an empty env), and no `require`, `Buffer`, timers, network, or `import()`. Once the engine has loaded, the realm's built-ins and global bindings are frozen. Only strings cross: data goes in as JSON with dates kept, and the result comes out as a string. So a template injection, or a template an attacker wrote, reaches neither the app's objects nor Node, and the app's process still generates no code.
+The engine and its dependencies are loaded into the realm file by file, with Node's built-ins replaced by small shims. Templates read only the views folder, and one given as a string reads no file at all. There is no `process` (only a stand-in with an empty env), and no `require`, `Buffer`, timers, network, or `import()`. Once the engine has loaded, the realm's built-ins and global bindings are frozen. Only strings cross: data goes in as JSON with dates kept, and the result comes out as a string. So a template injection, or a template an attacker wrote, reaches neither the app's objects nor Node, and the app's process still generates no code.
 
-Each distinct string template gets a realm of its own, so one cannot see what another left; up to `maxStrings` (one per 8MB of `memoryMb`) are kept. A render that runs past `timeoutMs` (1000), or a worker that goes over `memoryMb` (64), fails that render alone, and the worker is replaced; past `maxQueue` (256) renders waiting, a render fails at once. The worker itself is built as if a template could get out of its realm: it can turn no string into code, and its built-ins are frozen. [`test/templates.test.js`](test/templates.test.js) attacks a realm with `fs` in hand, and [`test/compat/templates.test.js`](test/compat/templates.test.js) runs ejs and pug payloads.
+`renderEngineString(source, data)` renders a string in the engine's language, for the app's own templates kept as strings: each distinct one gets a realm of its own, so one cannot see what another left; up to `maxStrings` (one per 8MB of `memoryMb`) are kept. A render that runs past `timeoutMs` (1000), or a worker that goes over `memoryMb` (64), fails that render alone, and the worker is replaced, though not for every way of allocating: a template that grows an array of small values fast can reach V8's heap limit before Node stops the worker, and that ends the process. `renderString` bounds its memory in the interpreter instead; past `maxQueue` (256) renders waiting, a render fails at once. The worker itself is built as if a template could get out of its realm: it can turn no string into code, and its built-ins are frozen. [`test/templates.test.js`](test/templates.test.js) attacks a realm with `fs` in hand, and [`test/compat/templates.test.js`](test/compat/templates.test.js) runs ejs and pug payloads.
 
-Each engine renders exactly what it renders in the app, with includes, layouts, and partials; the compat suite compares all four. With ejs, a render costs about 0.15ms more than in the app (0.2ms against 0.05ms for a page with two includes). The first render costs about 130ms, to start the worker and load the engine, and the first render of a new string template about 9ms, for its realm. For templates your users write, prefer the wasm tier ([Running what users write](#running-what-users-write-templates-plugins-scripts)). Under `lootless-start`, declare `allow.worker`. Helpers and filters written as functions in the app do not reach the realm, and ejs async templates are not supported. The worker shares the process, so it is not a boundary against a bug in V8; for that, use `iso.transformer()` on the wasm tier.
+Each engine renders exactly what it renders in the app, with includes, layouts, and partials; the compat suite compares all four. With ejs, a render costs about 0.15ms more than in the app (0.2ms against 0.05ms for a page with two includes). The first render costs about 130ms, to start the worker and load the engine, and the first render of a new `renderEngineString` template about 9ms, for its realm. Under `lootless-start`, declare `allow.worker`. Helpers and filters written as functions in the app do not reach the realm, and ejs async templates are not supported. The worker shares the process, so it is not a boundary against a bug in V8; for that, use `iso.transformer()` on the wasm tier.
+
+### Templates users write: `renderString`
+
+A template that a user writes (a shop's product page, an email, a notification) is written in a language that cannot run code. `templates.renderString(source, data)` renders a subset of [Liquid](https://shopify.github.io/liquid/), whatever the engine, and `createTemplates()` with no engine is enough for it:
+
+```js
+const userTemplates = createTemplates();
+await userTemplates.renderString('<h1>{{ shop.name }}</h1>{% for p in products limit: 10 %}<p>{{ p.title | upcase }}: {{ p.price | times: 1.2 | round: 2 }}</p>{% endfor %}', data);
+```
+
+- **No code.** A template is parsed into a tree and interpreted: nothing is compiled, no value is ever called, and of the data only own properties of objects and the elements of arrays (plus `size`, `first`, `last`) are read. `constructor`, `__proto__`, and methods are not reachable, and a filter is one of a fixed list, so a name like `valueOf` is an error, not a lookup.
+- **Every output is escaped**, and no filter turns that off (`escape` is accepted and does nothing more, so a template written for Liquid is not escaped twice). The template's own text is not escaped: it is the author's markup.
+- **No files.** There is no `include`, `render`, or `layout`: a template reads nothing but its data.
+- **Bounded.** `limits: { templateBytes: 65536, depth: 32, steps: 100000, outputBytes: 1048576 }`: the template's size, block nesting, the steps a render takes (outputs, conditions, loop iterations, filters, and each element of a list a filter goes through), and the length of any string a render builds, checked before a filter builds it. A render that runs past `timeoutMs` fails like any other.
+- **Mistakes name the line:** an unknown tag or filter, an unclosed block, or a limit is an error with code `ERR_LOOTLESS_TEMPLATE` (`line 3: unknown filter "upcasee"`), to show the template's author.
+
+The language: `{{ value | filter: arg }}`; `if`, `elsif`, `else`, `unless`, `case`/`when`; `for x in list` with `limit:`, `offset:`, `reversed`, `forloop`, and `else`; ranges `(1..5)`; `assign`; `capture`; `comment`; `raw`; whitespace control `{%- -%}`. Filters: `upcase`, `downcase`, `capitalize`, `strip`, `lstrip`, `rstrip`, `strip_newlines`, `append`, `prepend`, `replace`, `replace_first`, `remove`, `remove_first`, `truncate`, `truncatewords`, `split`, `url_encode`, `escape`, `default`, `size`, `date` (UTC; `%Y %m %d %e %H %I %M %S %p %B %b %A %a %j`), `plus`, `minus`, `times`, `divided_by`, `modulo`, `round`, `ceil`, `floor`, `abs`, `at_least`, `at_most`, `first`, `last`, `join`, `reverse`, `sort`, `uniq`, `compact`, `map`, `where`. Dates in the data arrive as ISO strings. A render of a page with a 20-item loop costs about 0.1ms in the worker; the first render about 30ms, to start it.
+
+Liquid itself is the model, not LiquidJS: in 2026 alone LiquidJS published 18 advisories (among them code execution through a filter name, prototype reads past `ownPropertyOnly`, and filters that grow memory past its limit). Each of those classes is a test in [`test/user-templates.test.js`](test/user-templates.test.js). It still runs in the template worker, which can turn no string into code, so a bug in the interpreter would find nothing there either.
+
+**What it makes is the author's.** A template's markup can still be anything its author writes, scripts included. Show pages that users write on an origin of their own (a subdomain without the app's cookies), or run the result through an allow-list HTML sanitizer, and keep the nonce CSP, which refuses scripts the page did not mark. For templates that must be written in ejs, pug, or Handlebars, which are programs, use the wasm tier ([below](#running-what-users-write-templates-plugins-scripts)).
 
 ### In the process: `app.listen()`
 
@@ -470,7 +491,8 @@ Run it on the wasm tier instead. Nothing of Node exists there, every call starts
 
 | What users write | Where it runs | What it can reach |
 |---|---|---|
-| Templates (Handlebars, ejs, nunjucks) and scripts with no data access | `iso.transformer({ source })`, the engine bundled into the file | its input, nothing else |
+| Templates | [`renderString`](#templates-users-write-renderstring): a language that cannot run code | the data's own values |
+| Templates that must be ejs, Handlebars, or nunjucks, and scripts with no data access | `iso.transformer({ source })`, the engine bundled into the file | its input, nothing else |
 | Plugins that read or change the user's data | `iso.wasm({ source })` on a route, with broker ops as the plugin's API | the ops the route grants, for the user of the request |
 
 A template engine bundled into a transformer (`handlebars` here; ejs and nunjucks bundle from their browser builds, `node_modules/ejs/ejs.js` and `nunjucks/browser/nunjucks.js`, since their Node builds read files):
@@ -511,7 +533,7 @@ app.post('/plugins/run', { body: { plugin: s.string({ max: 64 }), input: s.strin
 `eval` inside the sandbox is QuickJS's: the script it compiles finds what the handler file has, and no more. [`test/user-code.test.js`](test/user-code.test.js) runs these examples.
 
 - **The output is the user's.** Whatever comes back was decided by whoever wrote the template or script. A template's HTML can hold any markup its author wants. Show it on a page of its own origin, or sanitize it with an allow-list sanitizer, and keep the default nonce CSP, which refuses inline scripts the page did not mark. Check a script's result against a schema before using it.
-- **Cost.** A transformer call that compiles a small Handlebars template costs about 1.5ms. The same template rendered on every page view costs that each time, so render on write and store the result, or cache by the template's hash. A template that exhausts the CPU budget (`cpuMs`) fails with 503, alone.
+- **Cost.** A transformer call that compiles and renders a small template costs about 0.7ms with ejs, 1.5ms with nunjucks, and 2.3ms with Handlebars (a 20-item loop; `renderString` takes 0.1ms). The same template rendered on every page view costs that each time, so render on write and store the result, or cache by the template's hash. A template that exhausts the CPU budget (`cpuMs`) fails with 503, alone.
 - **Capability.** A plugin can do whatever its ops allow, for the user whose request it runs in. Grant read ops where you can, use `fresh: true` so it cannot wait for the user's later requests, and give it `owner` ops so that it cannot reach other users' rows.
 
 ### What isolation does not cover
@@ -650,7 +672,7 @@ Limits: Shield is a filter, not isolation. A vulnerability whose request looks n
 ## Running
 
 ```bash
-npm test          # 548 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
+npm test          # 570 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
 npm run test:os   # Docker: attack suite against a network-less sandbox host (network and memory isolation)
 npm run bench     # isolation performance
 npm run bench:per-request   # per-request isolation: wasm vs cell vs process
