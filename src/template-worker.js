@@ -1,9 +1,11 @@
 // The thread behind createTemplates() (src/templates.js): sealed realms (src/sealed-realm.js) holding the engine, one
-// for the views folder and one per template given as a string, most recently used kept. Messages in and out are
-// strings; the app's objects never reach this thread, and this thread's never reach the realms.
+// for the views folder and one per engine template given as a string, most recently used kept; and the interpreter of
+// templates users write (src/user-templates.js), which compiles nothing and so needs no realm. Messages in and out
+// are strings; the app's objects never reach this thread, and this thread's never reach the realms.
 import { parentPort, workerData } from 'node:worker_threads';
 import { hash } from 'node:crypto';
-import { sealedRealm } from './sealed-realm.js';
+import { sealedRealm, DATE_TAG } from './sealed-realm.js';
+import { parseTemplate, renderTemplate, TemplateError } from './user-templates.js';
 
 // This thread assumes a template can get out of its realm (an audit did, through a stack overflow inside V8's stack
 // formatting, which handed template code an error of this realm). What it would find here: nothing that turns a
@@ -45,7 +47,29 @@ function harden() {
   for (const v of [Object, Function, Array, String, Number, Boolean, Symbol, BigInt, Date, RegExp, Error, EvalError, RangeError, ReferenceError, SyntaxError, TypeError, URIError, AggregateError, Promise, Map, Set, WeakMap, WeakSet, WeakRef, FinalizationRegistry, Proxy, Reflect, JSON, Math, Atomics, ArrayBuffer, SharedArrayBuffer, DataView, Intl, Object.getPrototypeOf(Int8Array), ...natives, Object.getPrototypeOf([][Symbol.iterator]()), Object.getPrototypeOf(''[Symbol.iterator]())]) freeze(v);
 }
 
-const { projectRoot, engine, views, maxStrings } = workerData;
+const { projectRoot, engine, views, maxStrings, limits } = workerData;
+
+// templates users write: parsed once, the most recently used kept, up to 256KB of templates in all (a tree takes
+// about 40 times its source: kept small next to memoryMb); dates arrive tagged and are given as ISO strings
+const parsed = new Map();
+let parsedChars = 0;
+const PARSED_CHARS = 256 * 1024;
+function renderUser(source, json) {
+  let tree = parsed.get(source);
+  if (tree) parsed.delete(source);
+  else {
+    tree = parseTemplate(source, limits);
+    parsedChars += source.length;
+  }
+  parsed.set(source, tree);
+  while (parsedChars > PARSED_CHARS && parsed.size > 1) {
+    const oldest = parsed.keys().next().value;
+    parsed.delete(oldest);
+    parsedChars -= oldest.length;
+  }
+  const data = JSON.parse(json, (k, v) => (v !== null && typeof v === 'object' && !Array.isArray(v) && typeof v[DATE_TAG] === 'string' ? v[DATE_TAG] : v));
+  return renderTemplate(tree, data, limits);
+}
 let viewsRealm = null;
 const strings = new Map(); // hash of a template source → its realm (insertion order: least recently used first)
 
@@ -67,10 +91,13 @@ function realmFor(kind, target) {
 parentPort.on('message', async ({ id, kind, target, json, options }) => {
   let reply;
   try {
-    const out = realmFor(kind, target)(kind, target, json, options);
-    reply = out.startsWith('\u0001') ? { id, error: out.slice(1) } : { id, html: out };
+    if (kind === 'user') reply = { id, html: renderUser(target, json) };
+    else {
+      const out = realmFor(kind, target)(kind, target, json, options);
+      reply = out.startsWith('\u0001') ? { id, error: out.slice(1) } : { id, html: out };
+    }
   } catch (e) {
-    reply = { id, error: String(e?.message ?? e) };
+    reply = { id, error: String(e?.message ?? e), ...(e instanceof TemplateError ? { code: e.code } : {}) };
   }
   await new Promise((resolve) => setImmediate(resolve));
   parentPort.postMessage(reply);

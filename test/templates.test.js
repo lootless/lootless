@@ -48,7 +48,7 @@ after(async () => {
 });
 const attempt = async (src, data) => {
   try {
-    return await t.renderString(src, data);
+    return await t.renderEngineString(src, data);
   } catch (e) {
     return `error: ${e.message}`;
   }
@@ -58,10 +58,10 @@ describe('[templates] rendering', () => {
   test('a file of the views folder and a template from a string; dates kept, functions dropped', async () => {
     assert.equal(await t.render('page', { title: 'hi' }), '<h1>hi</h1>');
     assert.equal(await t.render('inner/year.ejs', { when: new Date(Date.UTC(2031, 5, 1)) }), '2031');
-    assert.equal(await t.renderString('locals.a + locals.b.length', { a: 'x', b: [1, 2] }), 'x2');
-    assert.equal(await t.renderString('typeof locals.f + typeof locals.u', { f() {}, u: undefined }), 'undefinedundefined');
+    assert.equal(await t.renderEngineString('locals.a + locals.b.length', { a: 'x', b: [1, 2] }), 'x2');
+    assert.equal(await t.renderEngineString('typeof locals.f + typeof locals.u', { f() {}, u: undefined }), 'undefinedundefined');
     await assert.rejects(t.render('missing'), /ENOENT/);
-    await assert.rejects(t.renderString('1', { self: (() => { const o = {}; o.o = o; return o; })() }), /not JSON-like/);
+    await assert.rejects(t.renderEngineString('1', { self: (() => { const o = {}; o.o = o; return o; })() }), /not JSON-like/);
   });
 
   test('the options are checked', () => {

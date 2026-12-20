@@ -10,7 +10,7 @@ const out = {};
 for (const engine of ['ejs', 'pug', 'handlebars', 'nunjucks']) {
   const t = createTemplates({ engine, views: here(`./views/${engine}`), timeoutMs: 5000 });
   try {
-    out[engine] = { page: await t.render('page', data), guest: await t.render('page', { ...data, user: null }), string: await t.renderString(STRINGS[engine], data) };
+    out[engine] = { page: await t.render('page', data), guest: await t.render('page', { ...data, user: null }), string: await t.renderEngineString(STRINGS[engine], data) };
   } catch (e) {
     out[engine] = { error: e.message };
   } finally {
