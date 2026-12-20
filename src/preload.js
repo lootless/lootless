@@ -1,7 +1,7 @@
-// What lootless-start runs before the app (--import). Always: V8's refusal of strings as code gets a message that names
-// the calling package and the fix (refuseCodeGeneration). With a lootless.policy.json: native addons only from the
+// What lootless-start runs before the app when it has a lootless.policy.json (--import): native addons only from the
 // packages in allow.addons, from the first line, and code generation for the packages in allow.codeGeneration only,
-// and of known code only.
+// and of known code only. V8's refusal for everything else gets a message that names the package (src/codegen-refusal.js,
+// which lootless-start imports alone for an app without a policy).
 //
 // Code generation: V8's --disallow-code-generation-from-strings stays on for the whole process. This module makes one
 // realm (a vm context) whose Function may turn strings into code and, as each module of a named package loads, gives
@@ -36,7 +36,11 @@
 import module from 'node:module';
 import vm from 'node:vm';
 import { isMainThread } from 'node:worker_threads';
+import { loadPolicy, packageOf, canonical } from './policy.js';
+import { limitAddons, tameWorkers } from './lockdown.js';
+import { LOCK_FILE, readLock, rootForms, sourceHash } from './codegen-lock.js';
 import { withHint, SEE, FIX_LINE } from './hints.js';
+import { refuseCodeGeneration, stringsRefused } from './codegen-refusal.js';
 import {
   ReflectApply,
   ReflectDefineProperty,
@@ -50,7 +54,6 @@ import {
   ObjectDefineProperty,
   ObjectFreeze,
   ObjectGetPrototypeOf,
-  ObjectSetPrototypeOf,
   ObjectGetOwnPropertyNames,
   JSONStringify,
   JSONParse,
@@ -61,9 +64,7 @@ import {
   StringPrototypeEndsWith,
   StringPrototypeIncludes,
   StringPrototypeIndexOf,
-  StringPrototypeReplaceAll,
   StringPrototypeSlice,
-  StringPrototypeSplit,
   StringPrototypeStartsWith,
   RegExpPrototypeExec,
   MapPrototypeGet,
@@ -84,19 +85,8 @@ import {
   arrayOf,
 } from './primordials.js';
 
-// With a policy only, imported below: lockdown.js loads http, tls, and stream, which an app without one would wait for
-// at every start (and in every worker)
-let loadPolicy, packageOf, canonical, limitAddons, tameWorkers, LOCK_FILE, readLock, rootForms, sourceHash;
-
 const SELF = import.meta.url;
 const SELF_PATH = FileURLToPath(SELF);
-const SRC_DIR = StringPrototypeSlice(SELF_PATH, 0, SELF_PATH.length - 'preload.js'.length); // Lootless's own frames
-const NativeFunction = Function;
-const CWD = `${process.cwd()}${process.platform === 'win32' ? '\\' : '/'}`; // shortens the app's own files in messages
-const relative = (file) => (StringPrototypeStartsWith(file, CWD) ? StringPrototypeSlice(file, CWD.length) : file);
-// the app's entry, for the record command in messages
-const ENTRY = typeof process.argv[1] === 'string' && process.argv[1] !== '' ? relative(process.argv[1]) : 'app.js';
-const NativeEvalError = EvalError;
 const tokens = new SafeMap(); // token → the file it was issued for, until used
 const rewritten = new SafeMap(); // file → the source the loader got for it (lockdown's Module._compile check accepts it)
 const decoder = new SafeTextDecoder();
@@ -252,155 +242,6 @@ function callSitesOf() {
     return holder.stack;
   } finally {
     MainError.prepareStackTrace = before;
-  }
-}
-
-/** Raw call sites above fn, at most `limit`, whether or not guardStackTraces ran; [] when they cannot be had. */
-function rawSitesAbove(fn, limit) {
-  if (guarded) return callSitesAbove(fn, limit);
-  const holder = {};
-  const trace = ReflectGetOwnPropertyDescriptor(MainError, 'prepareStackTrace');
-  const depth = ReflectGetOwnPropertyDescriptor(MainError, 'stackTraceLimit');
-  const restore = (name, d) => (d ? ReflectDefineProperty(MainError, name, d) : ReflectDeleteProperty(MainError, name));
-  if (!ReflectDefineProperty(MainError, 'stackTraceLimit', { value: limit, writable: true, enumerable: true, configurable: true })) return [];
-  if (!ReflectDefineProperty(MainError, 'prepareStackTrace', { value: rawSites, writable: true, enumerable: false, configurable: true })) {
-    restore('stackTraceLimit', depth);
-    return [];
-  }
-  try {
-    ErrorCaptureStackTrace(holder, fn);
-    return holder.stack;
-  } finally {
-    restore('prepareStackTrace', trace);
-    restore('stackTraceLimit', depth);
-  }
-}
-
-/**
- * The file that called fn: the first frame above it outside Lootless and Node, or null. Only for the message: a
- * package can name any file it likes in a stack, so nothing is allowed or refused by it.
- */
-function callerFile(fn) {
-  try {
-    const sites = rawSitesAbove(fn, 16);
-    for (let i = 0; i < sites.length; i++) {
-      const f = fileOf(sites[i]);
-      if (typeof f !== 'string' || !(StringPrototypeIncludes(f, '/') || StringPrototypeIncludes(f, '\\'))) continue;
-      if (StringPrototypeStartsWith(f, 'node:') || StringPrototypeStartsWith(f, SRC_DIR)) continue;
-      if (packageOfFile(f) === 'lootless') continue; // another copy of Lootless (the app's, under a global lootless-start)
-      return f;
-    }
-  } catch {}
-  return null;
-}
-
-/** packageFromPath (src/hints.js) with built-ins captured at startup: app code may have changed split and startsWith. */
-function packageOfFile(f) {
-  try {
-    const parts = StringPrototypeSplit(StringPrototypeReplaceAll(f, '\\', '/'), '/');
-    let at = -1;
-    for (let i = parts.length - 1; i >= 0; i--) {
-      if (parts[i] === 'node_modules') {
-        at = i;
-        break;
-      }
-    }
-    if (at === -1 || at + 2 >= parts.length) return null;
-    if (!StringPrototypeStartsWith(parts[at + 1], '@')) return parts[at + 1];
-    return at + 3 < parts.length ? `${parts[at + 1]}/${parts[at + 2]}` : null;
-  } catch {
-    return null;
-  }
-}
-
-const POLICY_FILE = 'lootless.policy.json';
-
-/** Why code generation was refused here, and what to change: V8's own message names neither. */
-function codegenMessage(kind, file, packages) {
-  const pkg = file ? packageOfFile(file) : null;
-  const who = pkg ?? (file ? relative(file) : null);
-  const head = `[lootless] code generation from strings is refused${who ? `: ${who} called ${kind}` : ` (${kind})`}`;
-  const everywhere = `or "allow": { "codeGenerationEverywhere": { "reason": "..." } } in ${POLICY_FILE}, which allows it for the whole process`;
-  const injection = `if the string came from a request, this refusal is the injection defense working: do not allow it`;
-  if (pkg && kind === 'Function' && !(packages && SetPrototypeHas(packages, pkg))) {
-    return withHint(
-      head,
-      `if ${pkg} compiles templates, schemas, or routes, name it in ${POLICY_FILE}: "allow": { "codeGeneration": [{ "package": "${pkg}", "reason": "..." }] }${FIX_LINE}then record what it generates: npx lootless-start --codegen record ${ENTRY}${FIX_LINE}that works where it calls Function by name; through globalThis.Function or a function's constructor (lodash's _.template), only allow.codeGenerationEverywhere does${FIX_LINE}${injection}`,
-      SEE.codegen,
-    );
-  }
-  if (pkg) {
-    // allow.codeGeneration replaces the identifier Function in the package's modules, nothing else
-    const via = kind === 'eval' ? 'eval' : kind === 'Function' ? 'globalThis.Function or a function\'s constructor' : `the ${kind} constructor`;
-    const named = packages && SetPrototypeHas(packages, pkg) ? `${pkg} is in allow.codeGeneration, but` : 'allow.codeGeneration would not help:';
-    return withHint(
-      head,
-      `${named} it reaches ${via}, which only allow.codeGenerationEverywhere opens (lodash's _.template is one such)${FIX_LINE}compile its templates ahead of time, or use a package that calls Function by name${FIX_LINE}${everywhere}${FIX_LINE}${injection}`,
-      SEE.codegen,
-    );
-  }
-  return withHint(
-    head,
-    `the app's own code cannot turn strings into code under lootless-start: write the function in code${FIX_LINE}for templates, createTemplates() compiles them in a sealed realm${FIX_LINE}${everywhere}`,
-    SEE.templates,
-  );
-}
-
-/**
- * Under V8's --disallow-code-generation-from-strings, from the first line: Function, eval, and the constructors of
- * async and generator functions refuse with a message that names the caller's package and the fix. V8 still refuses
- * what gets past them (a reference taken some other way), so they change the message, not what is allowed: they
- * refuse every call, as V8 would (eval of a non-string too). Writable and configurable, as the originals are, so that
- * lockdown() can replace them with its own; replaced by anything else, the refusal is V8's again.
- */
-function refuseCodeGeneration(packages) {
-  if (!CallSiteGetFileName) {
-    const sample = callSitesOf()[0];
-    CallSiteGetFileName = sample ? ObjectGetPrototypeOf(sample).getFileName ?? null : null;
-  }
-  const natives = [NativeFunction, ObjectGetPrototypeOf(async function () {}).constructor, ObjectGetPrototypeOf(function* () {}).constructor, ObjectGetPrototypeOf(async function* () {}).constructor];
-  const kinds = ['Function', 'AsyncFunction', 'GeneratorFunction', 'AsyncGeneratorFunction'];
-  const refusal = (kind, stub) => {
-    const e = new NativeEvalError(codegenMessage(kind, callerFile(stub), packages));
-    ErrorCaptureStackTrace(e, stub);
-    return ObjectDefineProperty(e, 'code', { value: 'ERR_LOOTLESS_CODEGEN', writable: true, enumerable: false, configurable: true });
-  };
-  const loose = (value) => ({ value, writable: true, enumerable: false, configurable: true });
-  const stubs = [];
-  for (let i = 0; i < natives.length; i++) {
-    const C = natives[i];
-    const kind = kinds[i];
-    // a function expression: new Function(...) must reach it (and be refused) as a constructor
-    const stub = function (...args) {
-      throw refusal(kind, stub);
-    };
-    ObjectDefineProperty(stub, 'name', { value: C.name });
-    ObjectDefineProperty(stub, 'length', { value: 1 });
-    // same prototype: instanceof Function and fn.constructor.name keep working
-    ObjectDefineProperty(stub, 'prototype', { value: C.prototype, writable: false, enumerable: false, configurable: false });
-    // AsyncFunction and the others inherit from Function, as the natives do
-    if (i > 0) ObjectSetPrototypeOf(stub, stubs[0]);
-    stubs[i] = stub;
-    // the attributes the native's had (AsyncFunction.prototype.constructor is not writable)
-    const d = ReflectGetOwnPropertyDescriptor(C.prototype, 'constructor');
-    ObjectDefineProperty(C.prototype, 'constructor', { value: stub, writable: d.writable, enumerable: d.enumerable, configurable: d.configurable });
-    if (i === 0) ObjectDefineProperty(globalThis, 'Function', loose(stub));
-  }
-  const evalStub = {
-    eval(x) {
-      throw refusal('eval', evalStub);
-    },
-  }.eval;
-  ObjectDefineProperty(globalThis, 'eval', loose(evalStub));
-}
-
-/** Whether V8 refuses strings as code in this process (lootless-start's flag, unless the policy lifted it). */
-function stringsRefused() {
-  try {
-    ReflectApply(NativeFunction, undefined, ['']);
-    return false;
-  } catch {
-    return true;
   }
 }
 
@@ -600,18 +441,13 @@ if (preloaded && process.env.LOOTLESS_POLICY) {
     enumerable: false,
     configurable: false,
   });
-  // require, not await import(): this module is required by the CommonJS modules it rewrites (take), and require()
-  // refuses a module with top-level await
-  const load = module.createRequire(SELF);
-  ({ loadPolicy, packageOf, canonical } = load('./policy.js'));
-  ({ limitAddons, tameWorkers } = load('./lockdown.js'));
-  ({ LOCK_FILE, readLock, rootForms, sourceHash } = load('./codegen-lock.js'));
   const policy = loadPolicy(process.env.LOOTLESS_POLICY);
   limitAddons(policy.addons.map((a) => a.package), policy.dir);
   // allow.worker opens worker threads, not code from strings: from the first line, as lockdown would later
   if (policy.worker) tameWorkers();
   const packages = new SafeSet(policy.codeGeneration.map((c) => c.package));
-  if (stringsRefused()) refuseCodeGeneration(packages);
+  // after guardStackTraces (below, with a realm), call sites come through it
+  if (stringsRefused()) refuseCodeGeneration(packages, { sitesAbove: (fn, limit) => (guarded ? callSitesAbove(fn, limit) : null) });
   if (packages.size && !policy.codeGenerationEverywhere) {
     if (mode !== 'enforce' && mode !== 'report' && mode !== 'record') throw new Error(`[lootless] LOOTLESS_CODEGEN: unknown mode ${mode}`);
     const known = readLock(policy.dir) ?? new SafeMap();
@@ -627,7 +463,4 @@ if (preloaded && process.env.LOOTLESS_POLICY) {
     };
     installRealm(packages, policy.dir, makeCheck({ mode, known, forms: rootForms([policy.dir, asGiven]), packages, root: policy.dir, record }));
   }
-} else if (preloaded && stringsRefused()) {
-  // without a policy, lootless-start preloads this module for the message alone
-  refuseCodeGeneration(null);
 }

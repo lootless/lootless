@@ -137,10 +137,11 @@ if (on.has('--allow-worker')) flags.push('--allow-worker');
 if (on.has('--allow-addons')) flags.push('--allow-addons');
 if (!on.has('--allow-code-generation')) flags.push('--disallow-code-generation-from-strings');
 if (!on.has('--allow-proto')) flags.push('--disable-proto=throw');
-// src/preload.js runs before the app. Always: V8's refusal of strings as code gets a message that names the package
-// and the fix. With a policy, too: native addons only from allow.addons from the first line, and the packages named in
-// allow.codeGeneration get a realm where strings may become code (the rest keeps V8's refusal)
-flags.push(`--import=${new URL('../src/preload.js', import.meta.url).href}`);
+// Before the app: with a policy, src/preload.js (native addons only from allow.addons from the first line, and the
+// packages named in allow.codeGeneration get a realm where strings may become code; the rest keeps V8's refusal).
+// Either way, V8's refusal of strings as code gets a message that names the package and the fix
+// (src/codegen-refusal.js, alone without a policy: it loads in a few milliseconds)
+flags.push(`--import=${new URL(policy ? '../src/preload.js' : '../src/codegen-refusal.js', import.meta.url).href}`);
 
 // NODE_OPTIONS reaches the child too: permission options there would widen what the flags above grant
 const env = { ...process.env, LOOTLESS_WRITABLE: forms(writes).join(path.delimiter) };
