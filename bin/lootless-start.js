@@ -105,6 +105,10 @@ if (realm) {
     fail(e.message);
   }
   if (!lock && (codegen ?? 'enforce') === 'enforce') process.stderr.write(`[lootless-start] no ${LOCK_FILE}: the packages in allow.codeGeneration will be refused every source; record what the app generates with --codegen record\n`);
+  // Node 22.19 to 22.22: while module hooks are registered (the realm's), a CommonJS module that require()s an ES module
+  // (Lootless itself) fails to load: "request for './app.js' is not in cache". Fixed in Node 22.23.
+  const [major, minor] = process.versions.node.split('.').map(Number);
+  if (major === 22 && minor < 23) process.stderr.write(`[lootless-start] Node ${process.versions.node}: with allow.codeGeneration, a CommonJS module that require()s an ES module (lootless, for one) fails to load (ERR_VM_MODULE_LINK_FAILURE), a bug of Node 22.19 to 22.22; use Node 22.23 or later, or 24\n`);
   if (codegen === 'record' || codegen === 'report') process.stderr.write(`[lootless-start] --codegen ${codegen}: code not in ${LOCK_FILE} is allowed (development only)\n`);
 }
 

@@ -1,0 +1,16 @@
+{
+  "name": "lootless-example-express-cjs",
+  "private": true,
+  "description": "An existing Express app (CommonJS) adopting Lootless step by step: docs/ADOPTING.md",
+  "scripts": {
+    "start": "lootless-start app.js",
+    "shield": "lootless-shield shield.json",
+    "check": "lootless-check app.js",
+    "test": "node --test \"test/*.test.js\""
+  },
+  "dependencies": {
+    "ejs": "7.0.2",
+    "express": "5.3.0",
+    "lootless": "file:../.."
+  }
+}

@@ -109,3 +109,26 @@ jobs:
         working-directory: test/compat
       - run: npm test
         working-directory: test/compat
+
+  # The adoption guide's example (docs/ADOPTING.md): an Express app in CommonJS, installed from its committed lockfile
+  # (express and ejs have no install scripts), runs every step of the guide against itself.
+  examples:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        # not 22.19: a CommonJS app that requires Lootless fails to load there while allow.codeGeneration is in use
+        # (a Node bug fixed in 22.23; lootless-start warns)
+        node: ['22.24.0', '24.24.0']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.node }}
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+        working-directory: examples/express-cjs
+      - run: npm test
+        working-directory: examples/express-cjs

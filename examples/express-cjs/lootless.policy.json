@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "allow": {
+    "write": [{ "path": "./data", "reason": "notes are stored in data/notes.json" }],
+    "codeGeneration": [{ "package": "ejs", "reason": "res.render compiles the views at run time" }]
+  }
+}

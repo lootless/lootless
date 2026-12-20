@@ -1,0 +1,7 @@
+<%- include('header', { title: 'Notes' }) %>
+<ul>
+<% for (const note of notes) { %>  <li><%= note.text %> <small><%= note.at %></small></li>
+<% } %></ul>
+<form method="post" action="/notes"><input name="text" maxlength="200" required> <button>Add</button></form>
+</body>
+</html>
