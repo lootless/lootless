@@ -1,0 +1,63 @@
+// Module hooks: what Lootless registers, and what nothing else may register once the app runs.
+//
+// A load hook can return any source for any module: registered by app code, it turns strings into code in the main
+// realm (which V8's refusal does not cover), reads the source the preload gave a package of allow.codeGeneration
+// (with its token), or puts code into that package's files. Under lootless-start, hooks a loader needs are registered
+// before the app (NODE_OPTIONS --import runs first); after the preload, module.registerHooks and module.register
+// refuse. Lootless's own later hooks (lockdown's, at listen) go through the function captured here.
+import { ObjectDefineProperty, ReflectApply } from './primordials-core.js';
+import { withHint, SEE } from './hints.js';
+
+const nodeModule = process.getBuiltinModule('node:module');
+const original = { registerHooks: nodeModule.registerHooks, register: nodeModule.register };
+let sealed = false;
+
+/** Register hooks with the function as it was when this module loaded. */
+export function registerHooks(hooks) {
+  return ReflectApply(original.registerHooks, nodeModule, [hooks]);
+}
+
+/** From now on, module.registerHooks and module.register refuse (lootless-start's preload calls this). */
+export function sealHooks() {
+  if (sealed) return;
+  sealed = true;
+  for (const name of ['registerHooks', 'register']) {
+    if (typeof original[name] !== 'function') continue;
+    ObjectDefineProperty(nodeModule, name, {
+      value: function () {
+        throw Object.assign(
+          new Error(withHint(`[lootless] lootless-start: module.${name} from the app is refused (a module hook can turn any string into code)`, 'register loader hooks before the app: NODE_OPTIONS="--import your-loader" (it runs before lootless-start\'s preload)', SEE.inProcess)),
+          { code: 'ERR_LOOTLESS_LOCKDOWN' },
+        );
+      },
+      writable: false,
+      configurable: false,
+      enumerable: true,
+    });
+  }
+  nodeModule.syncBuiltinESMExports();
+}
+
+/**
+ * Refuse loading a module from a folder the app may write, from now on: lootless-start's preload calls it before the
+ * app's first line (lockdown at listen() adds its own hook; this one covers startup and every later load).
+ */
+export function refuseWritableLoads(dirs, inWritable, fileURLToPath) {
+  if (!dirs.length) return;
+  registerHooks({
+    resolve(specifier, context, next) {
+      const resolved = next(specifier, context);
+      const url = resolved?.url;
+      if (typeof url === 'string' && url.length > 5 && url[0] === 'f' && url[1] === 'i' && url[2] === 'l' && url[3] === 'e' && url[4] === ':') {
+        let file = null;
+        try {
+          file = fileURLToPath(url);
+        } catch {}
+        if (file !== null && inWritable(file, dirs)) {
+          throw Object.assign(new Error(withHint(`[lootless] lootless-start: loading code from a writable directory (${file}) is refused`, 'keep modules out of the folders in allow.write: the app writes data there, not code', SEE.policy)), { code: 'ERR_LOOTLESS_LOCKDOWN' });
+        }
+      }
+      return resolved;
+    },
+  });
+}

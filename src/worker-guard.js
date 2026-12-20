@@ -1,0 +1,138 @@
+// Worker threads under lootless-start: a worker is what allow.worker (or --allow-worker) grants, and no more.
+//
+// Node gives a worker the parent's permission model only when the worker inherits the parent's flags: a Worker given
+// execArgv of its own (even []) starts without --permission, without V8's refusal of code from strings, and without
+// the preload (Node's SECURITY.md lists this as intended: allow.worker trusts the code that creates workers). Here
+// that code is any dependency, so a worker inherits the flags, always: execArgv is refused. The preload in a worker
+// reads its policy and the folders the app may write from the worker's environment, which `env` sets: those values
+// are the ones lootless-start gave the main thread, captured when this module loaded, whatever `env` says.
+//
+// A worker's code is also a file, as an app's other modules are: not a string (eval: true), not a data: or http: URL,
+// and not a file in a directory the app may write. The options are copied once and the copy is checked and passed on,
+// so an option read twice (a getter) cannot say one thing to the check and another to Node. Installed from the app's
+// first line by src/preload.js (with a policy that allows workers) and src/codegen-refusal.js (--allow-worker), and
+// by lockdown at listen(). Applies to Worker as imported later and to named imports (synced); a reference taken
+// before keeps the original.
+import {
+  ArrayPrototypeSome,
+  FileURLToPath,
+  FsRealpathSyncNative,
+  ObjectDefineProperty,
+  ReflectApply,
+  ReflectOwnKeys,
+  StringPrototypeSplit,
+  StringPrototypeStartsWith,
+  RegExpPrototypeExec,
+} from './primordials-core.js';
+import { withHint, SEE } from './hints.js';
+
+const workerThreads = process.getBuiltinModule('node:worker_threads');
+const nodeModule = process.getBuiltinModule('node:module');
+const path = process.getBuiltinModule('node:path');
+const URLCtor = URL;
+const hrefOf = Object.getOwnPropertyDescriptor(URL.prototype, 'href').get;
+const pathRelative = path.relative;
+const pathResolve = path.resolve;
+const pathIsAbsolute = path.isAbsolute;
+const DELIMITER = path.delimiter;
+
+// what lootless-start gave this thread, before any app code ran (a worker's own copy comes from its parent's guard)
+export const LAUNCH = Object.freeze({ policy: process.env.LOOTLESS_POLICY || '', writable: process.env.LOOTLESS_WRITABLE || '' });
+const LOOTLESS_ENV = /^LOOTLESS_/;
+
+const canonical = (p) => {
+  try {
+    return FsRealpathSyncNative(p);
+  } catch {
+    return pathResolve(p);
+  }
+};
+const inside = (p, d) => {
+  const rel = pathRelative(d, p);
+  return rel === '' || (!StringPrototypeStartsWith(rel, '..') && !pathIsAbsolute(rel));
+};
+/** The folders the app may write, canonical. */
+export function writableDirs() {
+  const out = [];
+  for (const p of StringPrototypeSplit(LAUNCH.writable, DELIMITER)) if (p) out[out.length] = canonical(p);
+  return out;
+}
+/** Whether a file is in a folder the app may write. */
+export function inWritable(file, dirs = writableDirs()) {
+  const f = canonical(file);
+  return ArrayPrototypeSome(dirs, (d) => inside(f, d));
+}
+
+const TAMED = Symbol('lootless.tamed');
+const refusal = (what, fix, see) => Object.assign(new Error(withHint(`[lootless] lockdown: ${what} is refused`, fix, see)), { code: 'ERR_LOOTLESS_LOCKDOWN' });
+const define = (obj, name, value) => ObjectDefineProperty(obj, name, { value, writable: false, configurable: false, enumerable: false });
+
+/**
+ * Guard new Worker(...). mode 'report' logs what would be refused (log(line)); the flags and the environment are
+ * fixed in both modes, since they are not a refusal of the app's code but what keeps the worker under the policy.
+ */
+export function guardWorkers({ mode = 'enforce', log = null } = {}) {
+  const Original = workerThreads.Worker;
+  if (Original[TAMED]) return;
+  const refuse = (what, fix, see = SEE.inProcess) => {
+    if (mode === 'enforce') throw refusal(what, fix, see);
+    log?.(withHint(`[lootless] lockdown (report mode): ${what}; this is refused in production`, fix, see));
+  };
+  const writable = writableDirs();
+  // what the worker will load, as a string or a fresh URL: checked, then handed to Worker as checked. Anything else
+  // (an object with href and protocol, which Worker also takes as a URL) is refused.
+  const target = (filename) => {
+    if (typeof filename === 'string') return filename;
+    if (filename instanceof URLCtor) return new URLCtor(ReflectApply(hrefOf, filename, []));
+    refuse('a worker from an object that is not a URL or a path', "new Worker(new URL('./worker.js', import.meta.url)), or a path string");
+    return filename;
+  };
+  // the options as one plain copy: each read once
+  const copy = (options) => {
+    if (options === undefined || options === null) return {};
+    if (typeof options !== 'object') return options;
+    const out = {};
+    for (const k of ReflectOwnKeys(options)) out[k] = options[k];
+    return out;
+  };
+  const check = (filename, options) => {
+    if (options.eval) refuse('a worker from a string (eval: true)', "put the worker's code in a file and pass its path or file: URL");
+    if (options.execArgv !== undefined) throw refusal('a worker with execArgv of its own (it would start without the permission model and the preload)', 'leave execArgv out: a worker gets the flags of the process (limit its memory with resourceLimits)', SEE.policy);
+    if (options.env === workerThreads.SHARE_ENV) throw refusal('a worker sharing the environment (SHARE_ENV)', 'leave env out, or pass an object', SEE.policy);
+    let url = null;
+    if (filename instanceof URLCtor) url = filename;
+    else if (typeof filename === 'string' && RegExpPrototypeExec(/^[a-z][a-z0-9+.-]+:/i, filename)) {
+      try {
+        url = new URLCtor(filename);
+      } catch {}
+    }
+    if (url && url.protocol !== 'file:') return refuse(`a worker from a ${url.protocol} URL`, "put the worker's code in a file of the project and pass its path or file: URL");
+    if (!writable.length) return;
+    const file = url ? FileURLToPath(url) : pathResolve(String(filename));
+    if (inWritable(file, writable)) refuse(`a worker from a writable directory (${canonical(file)})`, 'move the worker file out of the folders in allow.write: the app may not run code it can write', SEE.policy);
+  };
+  // the environment the worker starts with: the app's (or the one it passed), with lootless-start's values put back
+  const environment = (env) => {
+    const source = env === undefined || env === null ? process.env : env;
+    const out = {};
+    for (const k of ReflectOwnKeys(source)) if (typeof k === 'string' && !RegExpPrototypeExec(LOOTLESS_ENV, k)) out[k] = source[k];
+    if (LAUNCH.policy) out.LOOTLESS_POLICY = LAUNCH.policy;
+    if (LAUNCH.writable) out.LOOTLESS_WRITABLE = LAUNCH.writable;
+    return out;
+  };
+  class Worker extends Original {
+    constructor(filename, options) {
+      const what = target(filename);
+      const opts = copy(options);
+      if (opts !== null && typeof opts === 'object') {
+        check(what, opts);
+        opts.env = environment(opts.env);
+      }
+      super(what, opts);
+    }
+  }
+  define(Worker, TAMED, true);
+  // enumerable, as Node's own: an ES module facade made after this (import { Worker }) exports enumerable keys only
+  ObjectDefineProperty(workerThreads, 'Worker', { value: Worker, writable: false, configurable: false, enumerable: true });
+  nodeModule.syncBuiltinESMExports();
+}

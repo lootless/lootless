@@ -519,12 +519,14 @@ describe('[policy] lootless.codegen.lock: only code that was recorded is generat
     const a = project(files);
     const b = realpathSync.native(mkdtempSync(path.join(tmpdir(), 'lootless-moved-')));
     try {
-      // a file inside the root, as generated code holds one (ejs puts the template's file name there)
-      const src = 'return "ROOT\\\\views\\\\x.ejs".length';
+      // a file inside the root, as generated code holds one (ejs puts the template's file name there), with this OS's
+      // separator: \ only on Windows (escaped in the string literal), / elsewhere
+      const sep = process.platform === 'win32' ? '\\\\' : '/';
+      const src = `return "ROOT${sep}views${sep}x.ejs".length`;
       assert.match((await run(a, src, '--codegen', 'record')).out, /^\d+$/m);
       cpSync(a, b, { recursive: true });
       const r = await run(b, src);
-      assert.equal(r.out.trim(), String(b.length + '\\views\\x.ejs'.length), r.err);
+      assert.equal(r.out.trim(), String(b.length + `${path.sep}views${path.sep}x.ejs`.length), r.err);
     } finally {
       rmSync(a, { recursive: true, force: true });
       rmSync(b, { recursive: true, force: true });

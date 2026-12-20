@@ -5,6 +5,8 @@
 // lootless-start imports it (--import) when the app has no policy; with one, src/preload.js imports it and calls
 // refuseCodeGeneration with the packages of allow.codeGeneration. Small on purpose: an app without a policy loads only
 // this, src/primordials.js, and src/hints.js before it starts (and every worker does too).
+import { guardWorkers, LAUNCH, writableDirs, inWritable } from './worker-guard.js';
+import { sealHooks, refuseWritableLoads } from './module-hooks.js';
 import { withHint, SEE, FIX_LINE } from './hints.js';
 import {
   ReflectApply,
@@ -212,7 +214,11 @@ export function stringsRefused() {
 // a policy, and calls refuseCodeGeneration itself). A worker runs the same --import, without the marker. A module is
 // evaluated once per thread, so with that --import this evaluation is the one lootless-start asked for.
 const preloaded = process.env.LOOTLESS_PRELOAD === '1' || process.execArgv.includes(`--import=${SELF}`);
-if (preloaded && !process.env.LOOTLESS_POLICY) {
+if (preloaded && !LAUNCH.policy) {
   delete process.env.LOOTLESS_PRELOAD;
   if (stringsRefused()) refuseCodeGeneration(null);
+  // --allow-worker: workers under the same flags, from the first line (src/worker-guard.js)
+  if (process.execArgv.includes('--allow-worker')) guardWorkers();
+  refuseWritableLoads(writableDirs(), inWritable, FileURLToPath);
+  sealHooks();
 }
