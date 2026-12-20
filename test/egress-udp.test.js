@@ -26,7 +26,8 @@ function run(policy) {
       named: await send('e', port, 'localhost'),
     };
     const other = dgram.createSocket('udp4');
-    out.connectMetadata = await new Promise((resolve) => other.connect(80, '169.254.169.254', (err) => resolve(err ? err.code : 'connected')));
+    // a refused connect is an 'error' of the socket, as a failed one is
+    out.connectMetadata = await new Promise((resolve) => { other.once('error', (e) => resolve(e.code)); other.connect(80, '169.254.169.254', () => resolve('connected')); });
     await new Promise((r) => setTimeout(r, 100));
     out.received = got.sort();
     console.log(JSON.stringify(out));
@@ -47,4 +48,50 @@ test('[egress] UDP: metadata refused always; with an allow list, only listed des
 
   const loopback = run({ allow: ['127.0.0.1'] });
   assert.deepEqual([loopback.literal, loopback.noAddress, loopback.named], ['sent', 'sent', 'sent'], JSON.stringify(loopback));
+});
+
+test("[egress] UDP audit (0.10.0): Node's own errors stay synchronous, a connected socket sends as Node does, a socket's lookup is used", () => {
+  const script = `
+    import dgram from 'node:dgram';
+    import { guardEgress } from ${JSON.stringify(EGRESS)};
+    guardEgress({ log() {} });
+    const out = {};
+    process.on('uncaughtException', (e) => { out.uncaught = e.code; });
+    const server = dgram.createSocket('udp4');
+    const got = [];
+    server.on('message', (m) => got.push(String(m)));
+    await new Promise((r) => server.bind(0, '127.0.0.1', r));
+    const port = server.address().port;
+    // fire and forget, then close (statsd): no uncaught exception
+    const a = dgram.createSocket('udp4');
+    a.send('x', port, 'localhost');
+    a.close();
+    // a bad port is thrown at once, as Node does
+    const b = dgram.createSocket('udp4');
+    try { b.send('x', 70000, 'localhost'); out.badPort = 'not thrown'; } catch (e) { out.badPort = e.code; }
+    b.close();
+    // a connected socket: (msg, offset, length, cb) is Node's form, not a port and an address
+    const c = dgram.createSocket('udp4');
+    await new Promise((r) => c.connect(port, '127.0.0.1', r));
+    out.connectedOffsets = await new Promise((r) => c.send(Buffer.from('xyz'), 0, 3, (e) => r(e ? e.code : 'sent')));
+    c.close();
+    // the socket's own lookup resolves its names
+    const asked = [];
+    const d = dgram.createSocket({ type: 'udp4', lookup: (h, f, cb) => { asked.push(h); cb(null, '127.0.0.1', 4); } });
+    out.customLookup = await new Promise((r) => d.send('l', port, 'statsd.service.internal', (e) => r(e ? e.code : 'sent')));
+    out.asked = asked;
+    d.close();
+    await new Promise((r) => setTimeout(r, 150));
+    out.received = got.sort();
+    console.log(JSON.stringify(out));
+    process.exit(0);
+  `;
+  const r = spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8', timeout: 20_000 });
+  const out = JSON.parse(r.stdout.trim().split('\n').pop() || JSON.stringify({ stderr: r.stderr }));
+  assert.equal(out.uncaught, undefined, JSON.stringify(out));
+  assert.equal(out.badPort, 'ERR_SOCKET_BAD_PORT');
+  assert.equal(out.connectedOffsets, 'sent');
+  assert.equal(out.customLookup, 'sent');
+  assert.ok(out.asked.includes('statsd.service.internal'), JSON.stringify(out.asked));
+  assert.ok(out.received.includes('xyz') && out.received.includes('l'), JSON.stringify(out.received));
 });
