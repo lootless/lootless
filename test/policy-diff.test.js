@@ -103,14 +103,14 @@ describe('[policy-diff] lootless-check --since', () => {
       writeFileSync(path.join(dir, 'lootless.codegen.lock'), lock({ [H('a')]: 'ejs', [H('b')]: 'ejs' }));
       const r = check(dir, '--since', 'HEAD', 'src');
       assert.equal(r.status, 0, r.stderr);
-      assert.match(r.stdout, /policy and lock since HEAD:\nWidened: review these\n {2}may write to \.\/data \(reason: uploads\) {2}\[allow\.write\]\nNew recorded code \(lootless\.codegen\.lock\): review like code\n {2}ejs: 1 new source/);
+      assert.match(r.stdout, /policy and lock since HEAD \(merge base [0-9a-f]{12}\):\nWidened: review these\n {2}may write to \.\/data \(reason: uploads\) {2}\[allow\.write\]\nNew recorded code \(lootless\.codegen\.lock\): review like code\n {2}ejs: 1 new source/);
       assert.equal(check(dir, '--since', 'HEAD', '--fail-on-widening', 'src').status, 1);
       const j = JSON.parse(check(dir, '--since', 'HEAD', '--json', 'src').stdout);
       assert.equal(j.since.ref, 'HEAD');
       assert.deepEqual(j.since.lock.added, [{ package: 'ejs', sources: 1 }]);
       const md = check(dir, '--since', 'HEAD', '--markdown', 'src').stdout;
-      assert.match(md, /^### Lootless policy since HEAD\n\n\*\*Widened: review these\*\*\n- `may write to \.\/data/);
-      assert.match(md, /### lootless-check\n\nNo findings\./);
+      assert.match(md, /^### Lootless policy since HEAD \(merge base [0-9a-f]{12}\)\n\n\*\*Widened: review these\*\*\n- `may write to \.\/data/);
+      assert.match(md, /### lootless-check: findings this change brings in\n\nNo findings\./);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -121,7 +121,7 @@ describe('[policy-diff] lootless-check --since', () => {
     try {
       const same = check(dir, '--since', 'HEAD', '--fail-on-widening', 'src');
       assert.equal(same.status, 0, same.stderr);
-      assert.match(same.stdout, /since HEAD:\n {2}no change/);
+      assert.match(same.stdout, /since HEAD \(merge base [0-9a-f]{12}\):\n {2}no change/);
       writeFileSync(path.join(dir, 'lootless.policy.json'), JSON.stringify({ version: 1, allow: { worker: { reason: 'reports' } } }));
       const added = check(dir, '--since', 'HEAD', 'src');
       assert.match(added.stdout, /the app may start worker threads \(reason: reports\)/);
