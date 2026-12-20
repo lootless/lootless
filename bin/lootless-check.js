@@ -176,7 +176,8 @@ if (since) {
     const merged = { policy: { widened: [], narrowed: [], changed: [] }, lock: { added: [], removed: [] } };
     for (const dir of dirs) {
       const one = policySince(dir, diff.base, diff);
-      const tag = many ? `${path.relative(diff.top, dir).split(path.sep).join('/') || '.'}: ` : '';
+      // canonical, as diff.top is (a Windows short name in the working folder would make a path of ..)
+      const tag = many ? `${path.relative(diff.top, realpathSync.native(dir)).split(path.sep).join('/') || '.'}: ` : '';
       for (const k of ['widened', 'narrowed', 'changed']) for (const x of one.policy[k]) merged.policy[k].push({ ...x, section: tag + x.section });
       for (const k of ['added', 'removed']) for (const x of one.lock[k]) merged.lock[k].push({ ...x, package: tag + x.package });
     }
@@ -215,7 +216,7 @@ function policySince(dir, base, diff) {
     if (!Array.isArray(entries)) continue;
     for (const e of entries) {
       if (typeof e?.path !== 'string') continue;
-      const rel = path.relative(diff.top, path.resolve(dir, e.path)).split(path.sep).join('/');
+      const rel = path.relative(diff.top, path.resolve(realpathSync.native(dir), e.path)).split(path.sep).join('/');
       const link = diff.links.find((l) => l === rel || rel.startsWith(`${l}/`) || l.startsWith(`${rel}/`));
       if (link) policy.widened.push({ section: `allow.${section}`, says: `${e.path} goes through a symbolic link this change added or changed (${link}): it may now resolve elsewhere, to code included`, reason: typeof e.reason === 'string' ? e.reason : '' });
     }
