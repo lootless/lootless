@@ -85,17 +85,18 @@ describe('[ratelimit] stores', () => {
 
   test('audit: an answer that arrived while this process was busy is read, not timed out', async () => {
     const { Worker } = await import('node:worker_threads');
-    // an answer through another thread, as one from the network: it waits in the event loop's queue
-    const w = new Worker("const { parentPort } = require('node:worker_threads'); parentPort.on('message', (n) => parentPort.postMessage(n));", { eval: true });
-    let n = 0;
+    // an answer through another thread, as one from the network: it waits in the event loop's queue. The flag says
+    // that it was sent, whatever else keeps this machine busy
+    const flag = new Int32Array(new SharedArrayBuffer(4));
+    const w = new Worker("const { parentPort, workerData } = require('node:worker_threads'); parentPort.on('message', (n) => { parentPort.postMessage(n); Atomics.store(workerData, 0, n); });", { eval: true, workerData: flag });
+    let n = 1;
     const store = { increment: (key, windowMs) => new Promise((resolve) => { w.once('message', (count) => resolve({ count, resetMs: windowMs })); w.postMessage(++n); }) };
     try {
       const l = new RateLimiter({ max: 1, store, storeTimeoutMs: 100 });
-      assert.deepEqual(await l.hit('1.2.3.4'), { ok: true });
-      const second = l.hit('1.2.3.4');
-      const until = performance.now() + 250;
-      while (performance.now() < until);
-      assert.deepEqual(await second, { ok: false, retryAfter: 60 });
+      const hit = l.hit('1.2.3.4'); // the store counts 2: over the limit; this process alone would count 1
+      const start = performance.now();
+      while (Atomics.load(flag, 0) !== 2 || performance.now() - start < 200);
+      assert.deepEqual(await hit, { ok: false, retryAfter: 60 });
     } finally {
       await w.terminate();
     }

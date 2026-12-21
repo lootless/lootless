@@ -355,6 +355,35 @@ describe('shield: upstream failures and config', () => {
     }
   });
 
+  test('an upstream that answers before it has read the body: the connection takes the next request, and closes with its client', async () => {
+    const up = http.createServer((q, r) => { if (q.url === '/early') r.writeHead(401).end('no'); else r.end('ok'); });
+    await new Promise((r) => up.listen(0, '127.0.0.1', r));
+    const s = await createShield({ upstream: `http://127.0.0.1:${up.address().port}`, env: 'test', onEvent: () => {} }).listen(0, '127.0.0.1');
+    const early = 'POST /early HTTP/1.1\r\nHost: localhost\r\nContent-Type: text/plain\r\nContent-Length: 900000\r\n\r\n';
+    try {
+      const c = net.connect(s.address().port, '127.0.0.1', () => c.write(`${early}${'x'.repeat(900_000)}GET /next HTTP/1.1\r\nHost: localhost\r\n\r\n`));
+      let out = '';
+      c.on('error', () => {}).on('data', (d) => { out += d; });
+      for (let i = 0; i < 30 && !out.includes(' 200 OK'); i++) await new Promise((r) => setTimeout(r, 50));
+      assert.match(out, /401 Unauthorized[^]*200 OK/);
+      c.destroy();
+      // the same with a client that leaves halfway through its body
+      await Promise.all(Array.from({ length: 40 }, () => new Promise((r) => {
+        const d = net.connect(s.address().port, '127.0.0.1', () => { d.write(early + 'x'.repeat(700_000)); setTimeout(() => { d.destroy(); r(); }, 60); });
+        d.on('error', () => {}).resume();
+      })));
+      let open;
+      for (let i = 0; i < 20 && open !== 0; i++) {
+        await new Promise((r) => setTimeout(r, 50));
+        open = await new Promise((r) => s.getConnections((e, n) => r(n)));
+      }
+      assert.equal(open, 0);
+    } finally {
+      await new Promise((r) => s.close(r));
+      await new Promise((r) => up.close(r));
+    }
+  });
+
   test('configuration fails closed', () => {
     assert.throws(() => createShield({ upstream: 'http://127.0.0.1:1', env: 'production' }), /allowedHosts/);
     assert.throws(() => createShield({ upstream: 'http://127.0.0.1:1', env: 'test', pollutonGuard: false }), /unknown option/);
