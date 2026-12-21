@@ -487,7 +487,7 @@ describe('[policy] lootless.codegen.lock: only code that was recorded is generat
       assert.equal(recorded.out.trim(), '2', recorded.err);
       assert.match(recorded.err, /1 new source in lootless\.codegen\.lock/);
       const lock = lockOf(dir);
-      assert.equal(lock.version, 1);
+      assert.equal(lock.version, 2);
       assert.deepEqual(Object.values(lock.sources), ['gen'], 'the package that generated it, for reviewers');
       assert.equal((await run(dir, 'return 1 + 1')).out.trim(), '2');
       assert.match((await run(dir, 'return 1 + 2')).out, /^refused: /, 'one character changed is another source');
@@ -533,8 +533,52 @@ describe('[policy] lootless.codegen.lock: only code that was recorded is generat
     }
   });
 
+  test('a lock recorded on another OS holds: the path below the root is hashed without its separators', async () => {
+    const { rootForms, sourceHash } = await import(new URL('../src/codegen-lock.js', import.meta.url).href);
+    const dir = project(files);
+    try {
+      // the same template on the other OS: its root, its separators, as JSON.stringify writes them in a string literal
+      const win = process.platform === 'win32';
+      const [otherRoot, otherOs, join] = win ? ['/srv/app', 'linux', path.posix.join] : ['C:\\srv\\app', 'win32', path.win32.join];
+      const other = `return ${JSON.stringify(join(otherRoot, 'views', 'partials', 'x.ejs'))}.length`;
+      const h = sourceHash('Function', JSON.stringify([other]), rootForms([otherRoot], otherOs));
+      writeFileSync(path.join(dir, 'lootless.codegen.lock'), JSON.stringify({ version: 2, sources: { [h]: 'gen' } }));
+      const sep = win ? '\\\\' : '/';
+      const r = await run(dir, `return "ROOT${sep}views${sep}partials${sep}x.ejs".length`);
+      assert.equal(r.out.trim(), String(path.join(dir, 'views', 'partials', 'x.ejs').length), r.err);
+      // another file is another source
+      assert.match((await run(dir, `return "ROOT${sep}views${sep}partials${sep}y.ejs".length`)).out, /^refused: /);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('a lock of version 1 stops the app with how to record it again; record writes version 2 from this run', async () => {
+    const dir = project({ ...files, 'lootless.codegen.lock': { version: 1, sources: { ['f'.repeat(64)]: 'gen' } } });
+    try {
+      const r = await run(dir, 'return 1');
+      assert.equal(r.code, 2);
+      assert.match(r.err, /lootless\.codegen\.lock: version 1 \(Lootless before 0\.11\) hashed the path separators of the OS it was recorded on; record it again: npx lootless-start --codegen record app\.js/);
+      assert.equal(r.out, '');
+      const reported = await run(dir, 'return 3', '--codegen', 'report');
+      assert.equal(reported.out.trim(), '3', reported.err);
+      assert.match(reported.err, /is of version 1: every source is reported/);
+      assert.equal(lockOf(dir).version, 1, 'report writes nothing');
+      const recorded = await run(dir, 'return 1', '--codegen', 'record');
+      assert.equal(recorded.out.trim(), '1', recorded.err);
+      assert.match(recorded.err, /is of version 1: recording it again from what this run generates/);
+      const lock = lockOf(dir);
+      assert.equal(lock.version, 2);
+      assert.deepEqual(Object.values(lock.sources), ['gen']);
+      assert.equal(lock.sources['f'.repeat(64)], undefined, 'the hashes of version 1 are dropped');
+      assert.equal((await run(dir, 'return 1')).out.trim(), '1');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test('a malformed lock stops the app before it starts', async () => {
-    const dir = project({ ...files, 'lootless.codegen.lock': { version: 1, sources: { 'not-a-hash': 'gen' } } });
+    const dir = project({ ...files, 'lootless.codegen.lock': { version: 2, sources: { 'not-a-hash': 'gen' } } });
     try {
       const r = await run(dir, 'return 1');
       assert.equal(r.code, 2);
@@ -546,7 +590,7 @@ describe('[policy] lootless.codegen.lock: only code that was recorded is generat
   });
 
   test('the app may not write the lock, and --codegen needs packages in allow.codeGeneration', async () => {
-    const dir = project({ ...files, 'lootless.codegen.lock': { version: 1, sources: {} } });
+    const dir = project({ ...files, 'lootless.codegen.lock': { version: 2, sources: {} } });
     try {
       writeFileSync(path.join(dir, 'lootless.policy.json'), JSON.stringify({ version: 1, allow: { write: [{ path: './lootless.codegen.lock', reason: 'tries to' }] } }));
       assert.throws(() => loadPolicy(path.join(dir, 'lootless.policy.json')), /allow\.write\[0\].*holds the app's code/);
@@ -743,7 +787,7 @@ describe('[policy] audit (2026-12-20): the realm, the lock, and what the checks 
       crypto.hash = () => 'f'.repeat(64);
       fs.realpathSync.native = (p) => String(p).replace('other', 'gen');
       nodeModule.syncBuiltinESMExports();
-      console.log(JSON.stringify({ unrecorded: r(() => gen.run('return 7')), other: r(() => require('other').run('return 4')) }));`, [], { 'lootless.codegen.lock': { version: 1, sources: { ['f'.repeat(64)]: 'gen' } } });
+      console.log(JSON.stringify({ unrecorded: r(() => gen.run('return 7')), other: r(() => require('other').run('return 4')) }));`, [], { 'lootless.codegen.lock': { version: 2, sources: { ['f'.repeat(64)]: 'gen' } } });
     assert.match(out.unrecorded, /^refused: .*not in lootless\.codegen\.lock/);
     assert.match(out.other, /^(refused|error)/);
     assert.notEqual(out.other, '4');

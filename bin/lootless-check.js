@@ -206,7 +206,8 @@ function policySince(dir, base, diff) {
       throw new Error(`${POLICY_FILE} ${what}: not valid JSON (${e.message})`);
     }
   };
-  const lock = (text) => (text === null ? null : parseLock(text));
+  // the lock before the change may be of version 1: a change that records it again shows every hash as new
+  const lock = (text, anyVersion) => (text === null ? null : parseLock(text, { anyVersion }));
   const after = parse(now(POLICY_FILE), 'in the working tree');
   const policy = policyChanges(parse(atRef(POLICY_FILE), `at ${base.slice(0, 12)}`), after);
   // the files compare as text, but a path resolves through the filesystem: a link the change made at, above, or below
@@ -234,7 +235,7 @@ function policySince(dir, base, diff) {
     return sourceMatches(readFileSync(file, 'utf8'), h, pkg) ? 'ok' : 'mismatch';
   };
   const lockAfter = lock(now(LOCK_FILE));
-  const changes = lockChanges(lock(atRef(LOCK_FILE)), lockAfter, sourceOf);
+  const changes = lockChanges(lock(atRef(LOCK_FILE), true), lockAfter, sourceOf);
   // every source file the change touched, not only those of new hashes: one rewritten for a hash already locked, or
   // one for a hash that is in no lock, is what a reviewer would otherwise read as the source
   const sourcesDir = path.join(dir, SOURCES_DIR);

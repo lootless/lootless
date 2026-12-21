@@ -6,45 +6,87 @@
 // what the app does, and a string an attacker shaped is refused before it becomes code.
 //
 //   {
-//     "version": 1,
+//     "version": 2,
 //     "sources": { "<sha256 of the source>": "ejs", ... }   (the value: the package that generated it, for reviewers)
 //   }
 //
 // lootless-start --codegen record runs the app (or its tests) and adds what it generates; review a change to this file
 // like a change to code. The project root in a source (ejs puts the template's file name in it) is replaced before
-// hashing, so the file is the same on every machine with the same path separator: record on the OS you deploy to.
+// hashing, and so are the separators of the path below it as JSON.stringify writes it (C:\\app\\views\\a.ejs on Windows,
+// /app/views/a.ejs elsewhere), so the file is the same on every machine and every OS. Version 1 hashed the separators
+// as they were: such a lock is recorded again.
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { CryptoHash, JSONParse, JSONStringify, ObjectGetPrototypeOf, ObjectSetPrototypeOf, ReflectOwnKeys, StringPrototypeIncludes, StringPrototypeReplaceAll } from './primordials.js';
+import { CryptoHash, JSONParse, JSONStringify, ObjectGetPrototypeOf, ObjectSetPrototypeOf, ReflectOwnKeys, StringPrototypeCharCodeAt, StringPrototypeIncludes, StringPrototypeIndexOf, StringPrototypeReplaceAll, StringPrototypeSlice, StringPrototypeStartsWith } from './primordials.js';
 
 export const LOCK_FILE = 'lootless.codegen.lock';
+export const LOCK_VERSION = 2;
 const HASH = /^[0-9a-f]{64}$/;
 // what a project root becomes in a hashed source, one marker per form (each holds NUL, which a recorded source would
 // not): a form put in place of another (the raw root, whose \ escapes the quote after it, for the escaped one) then
 // changes the hash
 const MARK = (form) => `\u0000ROOT:${form}\u0000`;
-
+// a separator of the path below the root, after the "path" marker: \\ on Windows and / elsewhere both become it, and
+// nothing else does (a / after the root on Windows stays a /: in a regular expression literal it is not a \\)
+const SEP = MARK('/');
 /**
  * The forms a path inside the project root takes in generated source: the root followed by a separator, as is,
  * escaped in a string literal, with /, and as a URL. Only with the separator: a short root (/app) would otherwise
  * also match unrelated text.
+ *
+ * The path as JSON.stringify writes it is the same form on every OS: C:\\app\\ on Windows, /app/ elsewhere (where the
+ * raw root is that form too). Its kind is "path", and the separators of the path below it are replaced as well (sep).
+ * The other forms keep a kind of their own, Windows' only: the raw root with \ is not the escaped one in a string
+ * literal, and C:/app/ is not C:\\app\\ in a regular expression literal.
  */
 export function rootForms(roots, platform = process.platform) {
   const forms = new Map(); // form → its kind
+  const win = platform === 'win32';
   for (const r of roots) {
     const posix = r.replace(/\\/g, '/');
-    forms.set(r + '/', 'raw/');
+    forms.set(r + '/', win ? 'raw/' : 'path');
     // \ separates only on Windows; elsewhere a root followed by \ is the root escaping the next character
-    if (platform === 'win32') {
+    if (win) {
       forms.set(r + '\\', 'raw\\');
-      forms.set(`${JSONStringify(r).slice(1, -1)}\\\\`, 'json');
+      forms.set(`${JSONStringify(r).slice(1, -1)}\\\\`, 'path');
     }
     forms.set(`${posix}/`, forms.get(`${posix}/`) ?? 'posix');
     forms.set(`${pathToFileURL(r).href}/`, 'url');
+    // pug writes a file name with / as \u002F (js-stringify): a kind of its own, since a / ends a regular expression
+    // literal and \u002F does not; on Windows the name has no / to escape, and pug's is the "path" form
+    if (!win) forms.set(`${r.replaceAll('/', '\\u002F')}\\u002F`, 'path-u002F');
   }
   // longest first: one form can contain another
-  return [...forms].filter(([f]) => f.length > 1).sort((a, b) => b[0].length - a[0].length).map(([form, kind]) => ({ form, mark: MARK(kind) }));
+  return [...forms]
+    .filter(([f]) => f.length > 1)
+    .sort((a, b) => b[0].length - a[0].length)
+    // without a prototype, and sep always its own: an Object.prototype.sep would otherwise reach separatorsBelow
+    .map(([form, kind]) => ({ __proto__: null, form, mark: MARK(kind), sep: kind === 'path' ? (win ? '\\\\' : '/') : kind === 'path-u002F' ? '\\u002F' : undefined }));
+}
+
+// what a name in the path below the root may hold: not a control character, a space, a quote, a separator, or a
+// character no file name on Windows holds (< > | * ? :), so that the path ends where code would go on
+const notInName = (c) => c <= 32 || c === 127 || c === 34 || c === 39 || c === 96 || c === 92 || c === 47 || c === 60 || c === 62 || c === 124 || c === 42 || c === 63 || c === 58;
+
+/** a with each separator of the path after each mark (names, each followed by sep) replaced by SEP. */
+function separatorsBelow(a, mark, sep) {
+  let out = '';
+  let from = 0;
+  let at;
+  while ((at = StringPrototypeIndexOf(a, mark, from)) !== -1) {
+    let k = at + mark.length;
+    out += StringPrototypeSlice(a, from, k);
+    for (;;) {
+      let end = k;
+      while (end < a.length && !notInName(StringPrototypeCharCodeAt(a, end))) end++;
+      if (!StringPrototypeStartsWith(a, sep, end)) break;
+      out += StringPrototypeSlice(a, k, end) + SEP;
+      k = end + sep.length;
+    }
+    from = k;
+  }
+  return out + StringPrototypeSlice(a, from);
 }
 
 /**
@@ -64,8 +106,10 @@ export function canonicalArgs(argsJson, forms) {
   for (let i = 0; i < args.length; i++) {
     let a = args[i];
     if (typeof a !== 'string') throw new TypeError('[lootless] code generation: arguments must be strings');
-    // a source that already holds a marker is hashed as it is, so it cannot pose as another
-    if (!StringPrototypeIncludes(a, '\u0000ROOT:')) for (let j = 0; j < forms.length; j++) a = StringPrototypeReplaceAll(a, forms[j].form, forms[j].mark);
+    // a source that already holds a marker would hash as the one with the root in its place: no generator writes one
+    if (StringPrototypeIncludes(a, '\u0000ROOT:')) throw new TypeError('[lootless] code generation: a source holds the lock\'s root marker (NUL ROOT:)');
+    for (let j = 0; j < forms.length; j++) a = StringPrototypeReplaceAll(a, forms[j].form, forms[j].mark);
+    for (let j = 0; j < forms.length; j++) if (forms[j].sep !== undefined && StringPrototypeIncludes(a, forms[j].mark)) a = separatorsBelow(a, forms[j].mark, forms[j].sep);
     args[i] = a;
   }
   return args;
@@ -160,8 +204,11 @@ export function sourceMatches(text, hash, pkg) {
   return parsed !== null && parsed.hash === hash && (pkg === undefined || parsed.package === pkg) && hashCanonical(parsed.kind, parsed.args) === hash;
 }
 
-/** The lock's sources (hash → package), or null when there is no lock file. Throws on a malformed one. */
-export function readLock(dir) {
+/**
+ * The lock's sources (hash → package), or null when there is no lock file. Throws on a malformed one, and on one of
+ * version 1 (with code LOOTLESS_LOCK_VERSION) unless anyVersion: its hashes of paths are those of one OS.
+ */
+export function readLock(dir, options) {
   const file = path.join(dir, LOCK_FILE);
   let text;
   try {
@@ -170,19 +217,24 @@ export function readLock(dir) {
     if (e.code === 'ENOENT') return null;
     throw e;
   }
-  return parseLock(text);
+  return parseLock(text, options);
 }
 
-/** The sources (hash → package) of a lock's text. Throws on a malformed one. */
-export function parseLock(text) {
+/** The sources (hash → package) of a lock's text. Throws on a malformed one, and as readLock on version 1. */
+export function parseLock(text, { anyVersion = false } = {}) {
   let raw;
   try {
     raw = JSONParse(text);
   } catch (e) {
     throw new Error(`[lootless] ${LOCK_FILE}: not valid JSON (${e.message})`);
   }
-  if (raw === null || typeof raw !== 'object' || raw.version !== 1 || raw.sources === null || typeof raw.sources !== 'object' || Array.isArray(raw.sources)) {
-    throw new Error(`[lootless] ${LOCK_FILE}: expected { "version": 1, "sources": { "<sha256>": "<package>" } }`);
+  if (raw === null || typeof raw !== 'object' || (raw.version !== LOCK_VERSION && raw.version !== 1) || raw.sources === null || typeof raw.sources !== 'object' || Array.isArray(raw.sources)) {
+    throw new Error(`[lootless] ${LOCK_FILE}: expected { "version": ${LOCK_VERSION}, "sources": { "<sha256>": "<package>" } }`);
+  }
+  if (raw.version === 1 && !anyVersion) {
+    const e = new Error(`[lootless] ${LOCK_FILE}: version 1 (Lootless before 0.11) hashed the path separators of the OS it was recorded on; record it again: npx lootless-start --codegen record app.js, then review the change`);
+    e.code = 'LOOTLESS_LOCK_VERSION';
+    throw e;
   }
   const sources = new Map();
   const keys = ReflectOwnKeys(raw.sources);
@@ -198,5 +250,5 @@ export function parseLock(text) {
 export function lockText(sources) {
   const sorted = {};
   for (const k of [...sources.keys()].sort()) sorted[k] = sources.get(k);
-  return `${JSON.stringify({ version: 1, sources: sorted }, null, 2)}\n`;
+  return `${JSON.stringify({ version: LOCK_VERSION, sources: sorted }, null, 2)}\n`;
 }

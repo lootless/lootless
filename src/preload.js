@@ -470,7 +470,15 @@ if (preloaded && LAUNCH.policy) {
   if (stringsRefused()) refuseCodeGeneration(packages, { sitesAbove: (fn, limit) => (guarded ? callSitesAbove(fn, limit) : null) });
   if (packages.size && !policy.codeGenerationEverywhere) {
     if (mode !== 'enforce' && mode !== 'report' && mode !== 'record') throw new Error(`[lootless] LOOTLESS_CODEGEN: unknown mode ${mode}`);
-    const known = readLock(policy.dir) ?? new SafeMap();
+    let known;
+    try {
+      known = readLock(policy.dir) ?? new SafeMap();
+    } catch (e) {
+      // lootless-start allows a lock of version 1 only to record it again (or report): nothing in it counts (a worker
+      // is enforced, so it refuses every source then; the main thread, enforced, never started with one)
+      if (e.code !== 'LOOTLESS_LOCK_VERSION' || (mode === 'enforce' && isMainThread)) throw e;
+      known = new SafeMap();
+    }
     // the root as the app may spell it (a Windows short name), as well as canonical
     let asGiven = policy.dir;
     try {

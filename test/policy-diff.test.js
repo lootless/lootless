@@ -105,7 +105,7 @@ describe('[policy-diff] lootless-check --since', () => {
     return { dir, git };
   }
   const check = (dir, ...args) => spawnSync(process.execPath, [CHECK, ...args], { cwd: dir, encoding: 'utf8' });
-  const lock = (sources) => JSON.stringify({ version: 1, sources });
+  const lock = (sources) => JSON.stringify({ version: 2, sources });
 
   test('a pull request that opens a folder and adds recorded code: listed, exit 0; with --fail-on-widening, exit 1', () => {
     const { dir } = repo({ 'lootless.policy.json': { version: 1, allow: { codeGeneration: [{ package: 'ejs', reason: 'views' }] } }, 'lootless.codegen.lock': lock({ [H('a')]: 'ejs' }) });
