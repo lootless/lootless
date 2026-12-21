@@ -2,7 +2,8 @@
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import type { RateLimitOptions } from './index.js';
 
-export type { RateLimitOptions } from './index.js';
+export type { RateLimitOptions, RateLimitStore } from './index.js';
+export { MemoryStore } from './index.js';
 
 export interface ShieldLimits {
   /** Body bytes. Default 1048576. */

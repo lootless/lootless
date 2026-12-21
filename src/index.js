@@ -1,4 +1,5 @@
 export { App, createApp } from './app.js';
+export { MemoryStore } from './ratelimit.js';
 export { html, unsafeRaw, safeUrl, jsonScript, escapeHtml, isSafeHtml } from './html.js';
 export { s, validate, ValidationError } from './validate.js';
 export { sql } from './sql.js';

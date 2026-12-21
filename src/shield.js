@@ -19,6 +19,7 @@ import { lockdown } from './lockdown.js';
 import http from 'node:http';
 import { onSocketClose } from './socket-close.js';
 import { RateLimiter, positiveInt, checkKeys, normalizeIp } from './ratelimit.js';
+export { MemoryStore } from './ratelimit.js';
 
 const KEYS = new Set(['upstream', 'allowedHosts', 'env', 'trustProxy', 'rateLimit', 'limits', 'csrf', 'allowedOrigins', 'paths', 'pollutionGuard', 'hideErrors', 'headers', 'cookies', 'timeouts', 'onEvent', 'lockdown']);
 const LIMIT_KEYS = new Set(['body', 'url', 'jsonDepth', 'queryParams']);
@@ -200,7 +201,7 @@ export class Shield {
       upstreamTimeout: positiveInt('shield.timeouts.upstream', timeouts.upstream ?? 30_000),
     };
     if (this.#o.csp !== undefined && (typeof this.#o.csp !== 'string' || /[\r\n]/.test(this.#o.csp))) throw new TypeError('[lootless] shield.headers.csp must be a single-line string');
-    this.#limiter = options.rateLimit === false ? null : new RateLimiter(options.rateLimit ?? { max: 600 });
+    this.#limiter = options.rateLimit === false ? null : new RateLimiter(options.rateLimit ?? { max: 600 }, { scope: 'shield' });
     if (options.onEvent !== undefined && typeof options.onEvent !== 'function') throw new TypeError('[lootless] shield.onEvent must be a function');
     this.#onEvent = options.onEvent ?? ((e) => process.stderr.write(`[lootless:shield] ${JSON.stringify(e)}\n`));
     this.#agent = new http.Agent({ keepAlive: true, maxSockets: 256 });
@@ -354,7 +355,12 @@ export class Shield {
     try {
       this.#checkRequest(req);
       if (this.#limiter) {
-        const r = this.#limiter.hit(this.#clientIp(req));
+        let r = this.#limiter.hit(this.#clientIp(req));
+        if (typeof r.then === 'function') {
+          r = await r;
+          if (req.socket.destroyed) return; // the client left meanwhile
+        }
+        if (r.storeError) this.#event('rate_limit_store_error', req, r.storeError);
         if (!r.ok) {
           res.setHeader('retry-after', String(r.retryAfter));
           throw new Reject(429, 'Too many requests', 'rate_limited');

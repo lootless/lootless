@@ -284,7 +284,7 @@ export class App {
     if (options.rateLimit !== undefined && options.rateLimit !== false && (typeof options.rateLimit !== 'object' || options.rateLimit === null)) {
       problems.add('rateLimit must be an options object or false', 'rateLimit: { windowMs: 60_000, max: 300 } (or false behind a limiter of your own)');
     } else if (options.rateLimit !== false) {
-      this._rateLimiter = problems.check(() => new RateLimiter(options.rateLimit), 'rateLimit: { windowMs: 60_000, max: 300, maxKeys: 100_000 }').value ?? null;
+      this._rateLimiter = problems.check(() => new RateLimiter(options.rateLimit, { scope: 'app' }), 'rateLimit: { windowMs: 60_000, max: 300, maxKeys: 100_000 } (and a shared store: store: { increment(key, windowMs) })').value ?? null;
     }
     this._rateLimiter ??= null;
     this._csp = options.csp ?? {};
@@ -394,7 +394,7 @@ export class App {
     if (options.rateLimit !== undefined && (typeof options.rateLimit !== 'object' || options.rateLimit === null)) {
       problems.add(`rateLimit must be an options object (${where})`, 'rateLimit: { windowMs: 60_000, max: 10 }');
     } else if (options.rateLimit) {
-      limiter = problems.check(() => new RateLimiter(options.rateLimit), 'rateLimit: { windowMs: 60_000, max: 10 }').value ?? null;
+      limiter = problems.check(() => new RateLimiter(options.rateLimit, { scope: `route ${where}` }), 'rateLimit: { windowMs: 60_000, max: 10 }').value ?? null;
     }
     if (options.allow !== undefined && typeof options.allow !== 'function') problems.add(`"allow" must be a function (${where})`, 'allow: (user, ctx) => user.isAdmin');
     const matcher = problems.check(() => compilePath(pattern), "a path such as '/users/:id' or '/files/*'").value;
@@ -813,7 +813,10 @@ export class App {
       const ip = this.#clientIp(req);
       const target = parseTarget(req.url, this._limits.params);
 
-      if (this._rateLimiter) this.#limit(this._rateLimiter, ip, req, res);
+      if (this._rateLimiter) {
+        const waiting = this.#limit(this._rateLimiter, ip, req, res);
+        if (waiting) await waiting;
+      }
       if (applyCors(this._cors, req, res)) return; // preflight answered
 
       const { route, params, allowed } = this.#match(req.method, target.segments);
@@ -827,7 +830,10 @@ export class App {
         }
         throw new HttpError(405);
       }
-      if (route.limiter) this.#limit(route.limiter, ip, req, res);
+      if (route.limiter) {
+        const waiting = this.#limit(route.limiter, ip, req, res);
+        if (waiting) await waiting;
+      }
 
       const ctx = new Context({
         app: this, req, res, requestId, nonce, ip,
@@ -923,8 +929,16 @@ export class App {
     }
   }
 
+  // a limiter with a shared store may answer with a promise; with the default store it answers at once, and the
+  // request does not wait for a turn of the event loop
   #limit(limiter, ip, req, res) {
     const r = limiter.hit(ip);
+    if (typeof r.then === 'function') return r.then((v) => this.#limited(v, ip, req, res));
+    this.#limited(r, ip, req, res);
+  }
+
+  #limited(r, ip, req, res) {
+    if (r.storeError) this._event('rate_limit_store_error', { req, ip }, { error: r.storeError });
     if (!r.ok) {
       res.setHeader('Retry-After', String(r.retryAfter));
       this._event('rate_limited', { req, ip }, {});

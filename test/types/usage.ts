@@ -535,3 +535,16 @@ try {
     void code;
   }
 }
+
+// Rate-limit stores: a shared one (async), the default one, and what is not a store
+import { MemoryStore, type RateLimitStore } from 'lootless';
+const shared: RateLimitStore = {
+  async increment(key: string, windowMs: number) {
+    return { count: key.length, resetMs: windowMs };
+  },
+};
+createApp({ rateLimit: { max: 100, store: shared, storeTimeoutMs: 50 } });
+createApp({ rateLimit: { store: new MemoryStore({ maxKeys: 1000 }) } });
+createShield({ upstream: 'http://127.0.0.1:3000', allowedHosts: ['example.com'], rateLimit: { store: shared } });
+// @ts-expect-error a store counts: increment returns { count, resetMs }
+createApp({ rateLimit: { store: { increment: () => 1 } } });
