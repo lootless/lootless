@@ -392,8 +392,27 @@ export interface RateLimitOptions {
   windowMs?: number;
   /** Requests per window per client (IPv6 grouped by /64). App default 300. */
   max?: number;
-  /** Cap on tracked clients. Default 100000. */
+  /** Cap on clients counted in this process's memory (the default store, and the fallback of a shared one). Default 100000. */
   maxKeys?: number;
+  /**
+   * Where requests are counted. Default: this process's memory (one limit per instance). A store shared by every
+   * instance (Redis, a database) makes one limit of all of them. Keys are `lootless:<scope>:<client>`.
+   */
+  store?: RateLimitStore;
+  /** How long to wait for the store, at most 60000; past it, or when it fails, this process counts instead. Default 100. */
+  storeTimeoutMs?: number;
+}
+
+/** Counts requests in fixed windows. */
+export interface RateLimitStore {
+  /** Add one request to the key's current window: the requests so far in it, and milliseconds until it ends. */
+  increment(key: string, windowMs: number): { count: number; resetMs: number } | Promise<{ count: number; resetMs: number }>;
+}
+
+/** The default store: this process's memory, at most maxKeys clients per window length (the oldest windows go first). */
+export class MemoryStore implements RateLimitStore {
+  constructor(options?: { maxKeys?: number });
+  increment(key: string, windowMs: number): { count: number; resetMs: number };
 }
 
 export type CorsMethod = 'GET' | 'HEAD' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
@@ -424,6 +443,8 @@ export type SecurityEvent = {
   /** A response contained one of the app's secrets (named, never the value; the URL is redacted). */
   | { type: 'secret_leak'; secret: string }
   | { type: 'rate_limited' }
+  /** The shared rate-limit store failed or answered late: this process counted the request (at most every 10 s). */
+  | { type: 'rate_limit_store_error'; error: string }
   | { type: 'open_redirect_blocked' }
 );
 

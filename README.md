@@ -203,7 +203,7 @@ npm run example:notes   # notes: sign-in, isolated API, broker.resource, Vault â
 
 Moving an existing app? See [docs/MIGRATION.md](docs/MIGRATION.md) for every known friction point (tracking query parameters, CSP, templates, subdomain cookies, paths, Express middleware) and how to handle it.
 
-- The rate limiter and the example session store are in memory. Multi-instance deployments need a shared store.
+- The rate limiter counts in memory, one limit per instance, unless it is given a shared store ([docs/RATE_LIMITS.md](docs/RATE_LIMITS.md)). The example session store is in memory too: several instances need a shared one.
 - The cell tier shares a process per shard. V8 engine bugs and Spectre-class side channels are a documented residual risk; use the process tier for high-assurance routes.
 - Vault cannot tell an attacker who controls the app process from the app: such an attacker opens values at the key server's rate limit until evicted. It never obtains keys.
 - No external security audit yet.

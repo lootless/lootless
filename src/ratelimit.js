@@ -1,7 +1,22 @@
-// In-memory fixed-window rate limiter. A cap on the number of keys makes it resist memory exhaustion attacks.
-// For multi-instance deployments, replace it with a shared-store implementation such as Redis.
+import { isIP } from 'node:net';
 
-const KEYS = new Set(['windowMs', 'max', 'maxKeys']);
+// Fixed-window rate limiter. Counts live in a store: by default one in this process's memory (MemoryStore), capped in
+// keys so that it resists memory exhaustion; with several instances, a shared store (`rateLimit: { store }`) makes one
+// limit of all of them, instead of one per instance.
+//
+// A store counts: increment(key, windowMs) adds one request to the key's current window and returns
+// { count, resetMs } (requests so far in the window, milliseconds until it ends), or a promise of it. When it throws,
+// rejects, answers late (storeTimeoutMs), or answers something else, this process counts the request in its own memory
+// instead, and says so: a store that is down neither lifts the limit nor refuses every client.
+
+const KEYS = new Set(['windowMs', 'max', 'maxKeys', 'store', 'storeTimeoutMs']);
+// how often a failing store is reported (an event per request would flood the log while it is down)
+const REPORT_EVERY_MS = 10_000;
+// after a failure the store is left alone this long: a store that hangs would otherwise hold every request for
+// storeTimeoutMs, and leave a call pending for each
+const RETRY_AFTER_MS = 1_000;
+// requests waiting for the store at once, per limiter: more are counted here (a slow store under a flood)
+const MAX_WAITING = 10_000;
 
 /** Security limits are fail-closed: an invalid value throws immediately instead of becoming unlimited (body-parser CVE-2026-12590 class) */
 export function positiveInt(name, value) {
@@ -50,40 +65,159 @@ export function rateKey(ip) {
   return `${g.slice(0, 4).map((x) => x.toString(16)).join(':')}::/64`;
 }
 
-export class RateLimiter {
-  #map = new Map();
-  constructor(options = {}) {
-    checkKeys('rateLimit', options, KEYS);
-    const { windowMs = 60_000, max = 300, maxKeys = 100_000 } = options;
-    this.windowMs = positiveInt('rateLimit.windowMs', windowMs);
-    this.max = positiveInt('rateLimit.max', max);
+/**
+ * The default store: counts in this process's memory, at most maxKeys clients per window length (the oldest windows go
+ * first).
+ */
+export class MemoryStore {
+  // one map per window length: keys are inserted only when new or expired, so within one length insertion order is
+  // expiry order (limiters with different windows may share a store)
+  #maps = new Map();
+  constructor({ maxKeys = 100_000 } = {}) {
     this.maxKeys = positiveInt('rateLimit.maxKeys', maxKeys);
   }
 
-  // Keys are inserted only when new or expired, with a fixed window, so insertion order is expiry order: expired
-  // entries are at the front. Stopping at the first live one keeps this O(1) amortized (scanning the whole map on every
-  // new key capped a full limiter near 1,000 new clients per second per core).
-  #sweep(now) {
-    for (const [k, e] of this.#map) {
+  // Expired entries are at the front. Stopping at the first live one keeps this O(1) amortized (scanning the whole map
+  // on every new key capped a full limiter near 1,000 new clients per second per core).
+  #sweep(map, now) {
+    for (const [k, e] of map) {
       if (e.reset > now) break;
-      this.#map.delete(k);
+      map.delete(k);
     }
-    while (this.#map.size >= this.maxKeys) this.#map.delete(this.#map.keys().next().value);
+    while (map.size >= this.maxKeys) map.delete(map.keys().next().value);
   }
 
-  hit(ip) {
-    const key = rateKey(ip);
+  increment(key, windowMs) {
+    let map = this.#maps.get(windowMs);
+    if (!map) this.#maps.set(windowMs, (map = new Map()));
     const now = performance.now(); // monotonic: a wall clock set back an hour extended every block by an hour
-    let e = this.#map.get(key);
+    let e = map.get(key);
     if (!e || e.reset <= now) {
-      if (e) this.#map.delete(key);
-      if (this.#map.size >= this.maxKeys) this.#sweep(now);
-      e = { count: 0, reset: now + this.windowMs };
-      this.#map.set(key, e);
+      if (e) map.delete(key);
+      if (map.size >= this.maxKeys) this.#sweep(map, now);
+      e = { count: 0, reset: now + windowMs };
+      map.set(key, e);
     }
     e.count++;
-    if (e.count > this.max) return { ok: false, retryAfter: Math.ceil((e.reset - now) / 1000) };
+    return { count: e.count, resetMs: e.reset - now };
+  }
+}
+
+/** { count, resetMs } read once from a store's answer, or null when it is not one (a getter that throws included). */
+function readAnswer(r) {
+  try {
+    const { count, resetMs } = r;
+    return Number.isSafeInteger(count) && count > 0 && typeof resetMs === 'number' && Number.isFinite(resetMs) && resetMs >= 0 ? { count, resetMs } : null;
+  } catch {
+    return null;
+  }
+}
+function messageOf(e) {
+  try {
+    return String(e?.message ?? e).slice(0, 200);
+  } catch {
+    return 'unknown error';
+  }
+}
+const NOT_AN_ANSWER = new TypeError('the store answered something other than { count, resetMs }');
+
+export class RateLimiter {
+  #local;
+  #store;
+  #scope;
+  #reported = -Infinity;
+  #retryAt = -Infinity;
+  #failed = false; // since the last failure, no answer has come: one request at a time asks
+  #waiting = 0;
+  /**
+   * scope: what this limiter counts ('app', 'route GET /login', 'shield'), in the key given to a shared store, so that
+   * limiters sharing one count apart: lootless:<scope>:<client>.
+   */
+  constructor(options = {}, { scope = 'app' } = {}) {
+    checkKeys('rateLimit', options, KEYS);
+    const { windowMs = 60_000, max = 300, maxKeys = 100_000, store, storeTimeoutMs = 100 } = options;
+    this.windowMs = positiveInt('rateLimit.windowMs', windowMs);
+    this.max = positiveInt('rateLimit.max', max);
+    this.maxKeys = positiveInt('rateLimit.maxKeys', maxKeys);
+    this.storeTimeoutMs = positiveInt('rateLimit.storeTimeoutMs', storeTimeoutMs);
+    // a timer past 2^31 ms fires at once: the store would never be waited for
+    if (this.storeTimeoutMs > 60_000) throw new TypeError('[lootless] rateLimit.storeTimeoutMs must be at most 60000');
+    if (store !== undefined && (store === null || typeof store !== 'object' || typeof store.increment !== 'function')) {
+      throw new TypeError('[lootless] rateLimit.store must be an object with increment(key, windowMs) returning { count, resetMs } (or a promise of it)');
+    }
+    // this process's count: the store, when there is none; the fallback while a shared one fails
+    this.#local = new MemoryStore({ maxKeys: this.maxKeys });
+    this.#store = store ?? null;
+    this.#scope = String(scope);
+  }
+
+  /**
+   * Count one request of this client. { ok: true } or { ok: false, retryAfter } (seconds), and storeError when the
+   * shared store failed and this process counted instead (at most once every 10 s, to report). A promise when the
+   * store answers with one.
+   */
+  hit(ip) {
+    const key = rateKey(ip);
+    if (!this.#store) return this.#count(key);
+    // left alone after a failure, then asked by one request at a time until it answers
+    if (performance.now() < this.#retryAt || (this.#failed && this.#waiting > 0)) return this.#count(key);
+    if (this.#waiting >= MAX_WAITING) return this.#fallback(key, new Error(`${MAX_WAITING} requests are waiting for the store`));
+    let answer;
+    let thenable;
+    try {
+      answer = this.#store.increment(`lootless:${this.#scope}:${key}`, this.windowMs);
+      thenable = answer !== null && (typeof answer === 'object' || typeof answer === 'function') && typeof answer.then === 'function';
+    } catch (e) {
+      return this.#fallback(key, e);
+    }
+    if (!thenable) return this.#answered(key, answer);
+    this.#waiting++;
+    return new Promise((resolve) => {
+      // settled once: an answer or an error after the timeout is not counted a second time
+      let done = false;
+      const settle = (result) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        this.#waiting--;
+        resolve(result());
+      };
+      const timer = setTimeout(() => {
+        // when this process was busy, the answer may be here already, behind this timer: read it first
+        setImmediate(() => settle(() => this.#fallback(key, new Error(`the store did not answer within ${this.storeTimeoutMs}ms`))));
+      }, this.storeTimeoutMs);
+      Promise.resolve(answer).then(
+        (r) => settle(() => this.#answered(key, r)),
+        (e) => settle(() => this.#fallback(key, e)),
+      );
+    });
+  }
+
+  #answered(key, answer) {
+    const r = readAnswer(answer);
+    if (!r) return this.#fallback(key, NOT_AN_ANSWER);
+    this.#failed = false;
+    return this.#verdict(r);
+  }
+
+  #count(key) {
+    return this.#verdict(this.#local.increment(key, this.windowMs));
+  }
+
+  #verdict({ count, resetMs }) {
+    if (count > this.max) return { ok: false, retryAfter: Math.max(1, Math.ceil(Math.min(resetMs, this.windowMs) / 1000)) };
     return { ok: true };
   }
-}import { isIP } from 'node:net';
 
+  #fallback(key, error) {
+    const r = this.#count(key);
+    const now = performance.now();
+    this.#failed = true;
+    this.#retryAt = now + RETRY_AFTER_MS;
+    if (now - this.#reported >= REPORT_EVERY_MS) {
+      this.#reported = now;
+      r.storeError = messageOf(error);
+    }
+    return r;
+  }
+}

@@ -304,6 +304,57 @@ describe('shield: upstream failures and config', () => {
     }
   });
 
+  test('a shared rate-limit store: two Shields share one limit; while it fails, each still limits', async () => {
+    const up = http.createServer((q, r) => r.end('ok'));
+    await new Promise((r) => up.listen(0, '127.0.0.1', r));
+    const counts = new Map();
+    let down = false;
+    const store = {
+      async increment(key, windowMs) {
+        if (down) throw new Error('store down');
+        counts.set(key, (counts.get(key) ?? 0) + 1);
+        return { count: counts.get(key), resetMs: windowMs };
+      },
+    };
+    const seenEvents = [];
+    const make = () => createShield({ upstream: `http://127.0.0.1:${up.address().port}`, env: 'test', rateLimit: { max: 2, store }, onEvent: (e) => seenEvents.push(e) }).listen(0, '127.0.0.1');
+    const servers = [await make(), await make()];
+    const get = async (s) => (await request(s.address().port, 'GET', '/', { headers: { host: 'localhost' } })).status;
+    try {
+      assert.deepEqual([await get(servers[0]), await get(servers[1]), await get(servers[0])], [200, 200, 429]);
+      assert.deepEqual([...counts.keys()], ['lootless:shield:127.0.0.1']);
+      down = true;
+      assert.deepEqual([await get(servers[1]), await get(servers[1]), await get(servers[1])], [200, 200, 429]);
+      assert.deepEqual(seenEvents.filter((e) => e.type === 'rate_limit_store_error').map((e) => e.detail), ['store down']);
+    } finally {
+      for (const s of servers) await new Promise((r) => s.close(r));
+      await new Promise((r) => up.close(r));
+    }
+  });
+
+  test('a client that leaves while the rate-limit store is asked costs no upstream request', async () => {
+    let asked = 0;
+    const up = http.createServer((q, r) => { asked++; r.end('ok'); });
+    await new Promise((r) => up.listen(0, '127.0.0.1', r));
+    const store = { increment: async (key, windowMs) => { await new Promise((r) => setTimeout(r, 80)); return { count: 1, resetMs: windowMs }; } };
+    const s = await createShield({ upstream: `http://127.0.0.1:${up.address().port}`, env: 'test', rateLimit: { max: 1000, store, storeTimeoutMs: 2000 }, onEvent: () => {} }).listen(0, '127.0.0.1');
+    try {
+      await Promise.all(Array.from({ length: 60 }, (_, i) => new Promise((r) => {
+        const c = net.connect(s.address().port, '127.0.0.1', () => {
+          c.write(i % 2 ? 'GET / HTTP/1.1\r\nHost: localhost\r\n\r\n' : 'POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\n\r\n12345');
+          setTimeout(() => { c.destroy(); r(); }, 30);
+        });
+        c.on('error', () => {});
+      })));
+      await new Promise((r) => setTimeout(r, 200));
+      assert.equal(asked, 0);
+      assert.equal((await request(s.address().port, 'GET', '/', { headers: { host: 'localhost' } })).status, 200);
+    } finally {
+      await new Promise((r) => s.close(r));
+      await new Promise((r) => up.close(r));
+    }
+  });
+
   test('configuration fails closed', () => {
     assert.throws(() => createShield({ upstream: 'http://127.0.0.1:1', env: 'production' }), /allowedHosts/);
     assert.throws(() => createShield({ upstream: 'http://127.0.0.1:1', env: 'test', pollutonGuard: false }), /unknown option/);
