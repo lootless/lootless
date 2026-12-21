@@ -111,10 +111,12 @@ describe('[secrets] scanner', () => {
     const sparse = [];
     sparse.length = 2 ** 32 - 1;
     // the log calls only, not building the objects: the walk stops at the budget (it took seconds)
-    const start = performance.now();
+    // in CPU time: other tests running at once make the clock run on
+    const start = process.cpuUsage();
     log.info(wide);
     log.info(sparse);
-    assert.ok(performance.now() - start < 1500, `${Math.round(performance.now() - start)}ms`);
+    const { user, system } = process.cpuUsage(start);
+    assert.ok((user + system) / 1000 < 1500, `${Math.round((user + system) / 1000)}ms`);
     assert.equal(lines[4][0]['[not inspected]'], '990000 more');
   });
 });

@@ -303,7 +303,8 @@ export class Shield {
         chunks.push(c);
       });
       req.on('end', () => resolve(Buffer.concat(chunks)));
-      req.on('error', reject);
+      // a client that left while sending: not an error of Shield's
+      req.on('error', () => reject(new Reject(400, 'Bad request', 'client_aborted')));
     });
   }
 
@@ -424,6 +425,14 @@ export class Shield {
       res.once('close', () => {
         unwatch();
         left();
+        // An upstream may answer before it has read the body (a 401 to an upload), and stop reading. Left there, the
+        // connection to it stayed taken, and the client's paused: its next request was not seen, nor that it had left.
+        // The rest is read, up to the size limit, and dropped.
+        if (body === undefined && !req.readableEnded) {
+          req.unpipe(up);
+          up.destroy();
+          req.resume();
+        }
       });
       // an upstream that ends without a response Shield can pass on (a 101 nobody asked for): not a request that waits
       up.on('upgrade', (ur, socket) => {

@@ -115,7 +115,8 @@ test('audit: linear time on large and adversarial inputs, and no crash on deep n
   // absolute bound still catches a blow-up.
   const linear = (make, n, what) => {
     time(make(n / 8)); // warm up
-    const small = Math.max(time(make(n / 8)), 1);
+    // at least 5ms: against 1ms, 29ms of linear code was 24.2x on a CI runner. Quadratic, these take seconds
+    const small = Math.max(time(make(n / 8)), 5);
     const large = time(make(n));
     assert.ok(large / small < 24, `${what}: 8x the input took ${(large / small).toFixed(1)}x the time (${small.toFixed(0)}ms to ${large.toFixed(0)}ms)`);
     assert.ok(large < 10_000, `${what}: ${large.toFixed(0)}ms`);
