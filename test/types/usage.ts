@@ -548,3 +548,18 @@ createApp({ rateLimit: { store: new MemoryStore({ maxKeys: 1000 }) } });
 createShield({ upstream: 'http://127.0.0.1:3000', allowedHosts: ['example.com'], rateLimit: { store: shared } });
 // @ts-expect-error a store counts: increment returns { count, resetMs }
 createApp({ rateLimit: { store: { increment: () => 1 } } });
+
+// Shield's route schemas: s.*, JSON, and what is neither
+import { s as shieldSchemas } from 'lootless/shield';
+createShield({
+  upstream: 'http://127.0.0.1:3000',
+  allowedHosts: ['example.com'],
+  routesMode: 'report',
+  onlyDeclared: true,
+  routes: {
+    'POST /api/users/:id': { params: { id: shieldSchemas.uuid() }, body: { name: s.string({ max: 100 }), tags: { type: 'array', items: { type: 'string' }, optional: true } } },
+    'POST /upload': { body: 'any' },
+  },
+});
+// @ts-expect-error an unknown type
+createShield({ upstream: 'http://127.0.0.1:3000', routes: { 'GET /': { query: { a: { type: 'text' } } } } });

@@ -4,7 +4,7 @@
   "type": "module",
   "description": "Compatibility matrix: common libraries under each Lootless protection layer (run in CI, not part of npm test)",
   "scripts": {
-    "test": "node --test --test-concurrency=1 compat.test.js together.test.js build.test.js templates.test.js"
+    "test": "node --test --test-concurrency=1 compat.test.js together.test.js build.test.js templates.test.js shield-fuzz.test.js"
   },
   "dependencies": {
     "ajv": "8.20.0",
