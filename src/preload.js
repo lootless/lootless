@@ -43,7 +43,7 @@ import { guardWorkerEgress } from './egress.js';
 import { registerHooks, sealHooks, refuseWritableLoads } from './module-hooks.js';
 import { LOCK_FILE, readLock, rootForms, canonicalArgs, hashCanonical } from './codegen-lock.js';
 import { withHint, SEE, FIX_LINE } from './hints.js';
-import { refuseCodeGeneration, stringsRefused } from './codegen-refusal.js';
+import { refuseCodeGeneration, stringsRefused, guardVm } from './codegen-refusal.js';
 import {
   ReflectApply,
   ReflectDefineProperty,
@@ -58,6 +58,7 @@ import {
   ObjectFreeze,
   ObjectGetPrototypeOf,
   ObjectGetOwnPropertyNames,
+  ObjectSetPrototypeOf,
   JSONStringify,
   JSONParse,
   SymbolFor,
@@ -97,6 +98,11 @@ let rawCallSites = false; // take() and the recorder read callers' files
 let guarded = false; // Error.prepareStackTrace is guardStackTraces' accessor
 const rawSites = (_, sites) => sites;
 
+// vm as it was before guardVm (below) wrapped it: this module's own fixed sources and syntax checks
+// lootless-ignore vm: captured for the realm's fixed setup source
+const VmScript = vm.Script;
+// lootless-ignore vm: captured for looksCommonJS, which compiles to check syntax and never runs
+const VmCompileFunction = vm.compileFunction;
 const IMPORT_REFUSED = withHint('[lootless] import() is not available to generated code', 'generated code cannot load modules: pass what it needs in as data (a template\'s data or helpers)', SEE.codegen);
 const IMPORT_IN_SOURCE = withHint('[lootless] code generation: import() is not available to generated code', 'generated code cannot load modules: pass what it needs in as data (a template\'s data or helpers)', SEE.codegen);
 const refuseImport = () => {
@@ -105,6 +111,10 @@ const refuseImport = () => {
 
 /** The call sites above fn (all of them when fn is undefined), at most `limit`, raw (past the guard). */
 function callSitesAbove(fn, limit) {
+  // Node asks globalThis.Error.prepareStackTrace first: a stand-in Error of the app's would hand back sites it chose
+  // (taken where another package called): none then
+  const g = ReflectGetOwnPropertyDescriptor(globalThis, 'Error');
+  if (!g || g.value !== MainError) return [];
   const holder = {};
   // other code may have set stackTraceLimit to 0 (no frames: take() would refuse every module) or made it an
   // accessor (which would run while raw call sites are handed out): a plain value for the capture, then put back
@@ -172,7 +182,7 @@ function insertAt(src, commonjs) {
 function looksCommonJS(src) {
   try {
     // lootless-ignore vm: compiled to check its syntax, never run
-    vm.compileFunction(src, ['exports', 'require', 'module', '__filename', '__dirname']);
+    ReflectApply(VmCompileFunction, vm, [src, ['exports', 'require', 'module', '__filename', '__dirname']]);
     return true;
   } catch {
     return false;
@@ -269,13 +279,21 @@ function makeCheck({ mode, known, forms, packages, root, record }) {
     } catch {}
     return 'unknown';
   };
-  return function check(kind, source) {
+  // who: for vm (src/codegen-refusal.js guardVm), the calling package (or "the app"), and a refusal that says vm
+  return function check(kind, source, who) {
     try {
       const canonical = canonicalArgs(source, forms);
       const h = hashCanonical(kind, canonical);
       if (MapPrototypeHas(known, h)) return '';
       const args = JSONParse(source);
       for (let i = 0; i < args.length; i++) if (RegExpExec(IMPORT, args[i])) return IMPORT_IN_SOURCE;
+      if (mode === 'enforce' && who !== undefined) {
+        return withHint(
+          `[lootless] vm: ${who} compiled a string with ${kind} that is not in ${LOCK_FILE} (sha256 ${StringPrototypeSlice(h, 0, 12)}); vm runs it with all of Node, so it is refused`,
+          `if the app generated it: npx lootless-start --codegen record app.js, then review the change to ${LOCK_FILE}${FIX_LINE}a package that must compile what it cannot record (jsdom runs a page's scripts): "allow": { "vm": [{ "package": "${who === 'the app' ? '<package>' : who}", "reason": "..." }] }${FIX_LINE}if it was built from input, it is an injection: do not record it; run such input in iso.transformer()`,
+          SEE.codegen,
+        );
+      }
       if (mode === 'enforce') {
         return withHint(
           `[lootless] code generation: this source is not in ${LOCK_FILE} (sha256 ${StringPrototypeSlice(h, 0, 12)})`,
@@ -285,10 +303,15 @@ function makeCheck({ mode, known, forms, packages, root, record }) {
       }
       if (!SetPrototypeHas(seen, h)) {
         SetPrototypeAdd(seen, h);
-        const pkg = packageOfCaller();
+        const pkg = who ?? packageOfCaller();
         // the source goes with its hash, as JSON (one line: JSON has no raw line breaks), for lootless-start to write
         // lootless.codegen.sources/<hash>.txt
-        if (mode === 'record') record(`${h}\t${pkg}\t${JSONStringify([kind, canonical])}\n`);
+        if (mode === 'record') {
+          // without a prototype, as canonical is: an Array.prototype.toJSON of the app's would write another source
+          const line = [kind, canonical];
+          ObjectSetPrototypeOf(line, null);
+          record(`${h}\t${pkg}\t${JSONStringify(line)}\n`);
+        }
         else FsWriteSync(2, `${withHint(`[lootless] code generation (report): a source from ${pkg} is not in ${LOCK_FILE} (sha256 ${StringPrototypeSlice(h, 0, 12)}); enforced, it would be refused`, `record what the app generates: npx lootless-start --codegen record app.js`, SEE.codegen)}\n`);
       }
       return '';
@@ -303,7 +326,7 @@ function installRealm(packages, root, check) {
   // the main Object)
   const realm = vm.createContext(vm.constants.DONT_CONTEXTIFY, { codeGeneration: { strings: true, wasm: false }, importModuleDynamically: refuseImport });
   // lootless-ignore vm: fixed source, run once at startup in the realm this module makes
-  const setup = new vm.Script(
+  const setup = new VmScript(
     `(function setup(check) {
       'use strict';
       const R = Reflect;
@@ -468,7 +491,9 @@ if (preloaded && LAUNCH.policy) {
   const packages = new SafeSet(policy.codeGeneration.map((c) => c.package));
   // after guardStackTraces (below, with a realm), call sites come through it
   if (stringsRefused()) refuseCodeGeneration(packages, { sitesAbove: (fn, limit) => (guarded ? callSitesAbove(fn, limit) : null) });
-  if (packages.size && !policy.codeGenerationEverywhere) {
+  // the lock decides for the realm of allow.codeGeneration and for vm, wherever V8 refuses strings as code
+  const vmGuarded = stringsRefused();
+  if (!policy.codeGenerationEverywhere && (packages.size || vmGuarded)) {
     if (mode !== 'enforce' && mode !== 'report' && mode !== 'record') throw new Error(`[lootless] LOOTLESS_CODEGEN: unknown mode ${mode}`);
     let known;
     try {
@@ -489,7 +514,33 @@ if (preloaded && LAUNCH.policy) {
         FsWriteSync(recordFd, `${recordKey}\t${line}`);
       } catch {}
     };
-    installRealm(packages, policy.dir, makeCheck({ mode, known, forms: rootForms([policy.dir, asGiven]), packages, root: policy.dir, record }));
+    const check = makeCheck({ mode, known, forms: rootForms([policy.dir, asGiven]), packages, root: policy.dir, record });
+    if (packages.size) installRealm(packages, policy.dir, check);
+    if (vmGuarded) {
+      const fullTrust = new SafeSet(policy.vm.map((v) => v.package));
+      const packageOfFile = (file) => {
+        try {
+          return file ? packageOf(canonical(file), policy.dir) : null;
+        } catch {
+          return null;
+        }
+      };
+      guardVm(
+        (kind, args, file) => {
+          // no prototype: an Array.prototype.toJSON set by app code would otherwise choose what is hashed
+          ObjectSetPrototypeOf(args, null);
+          return check(kind, JSONStringify(args), packageOfFile(file) ?? 'the app');
+        },
+        {
+          sitesAbove: (fn, limit) => (guarded ? callSitesAbove(fn, limit) : null),
+          // allow.vm: its packages compile anything
+          trusted: (file) => {
+            const pkg = packageOfFile(file);
+            return pkg !== null && SetPrototypeHas(fullTrust, pkg);
+          },
+        },
+      );
+    }
   }
   // last: no hook after these (a hook can give any module any source; see src/module-hooks.js)
   sealHooks();

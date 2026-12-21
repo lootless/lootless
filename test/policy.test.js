@@ -589,15 +589,19 @@ describe('[policy] lootless.codegen.lock: only code that was recorded is generat
     }
   });
 
-  test('the app may not write the lock, and --codegen needs packages in allow.codeGeneration', async () => {
+  test('the app may not write the lock, and --codegen needs a policy that keeps V8\'s refusal', async () => {
     const dir = project({ ...files, 'lootless.codegen.lock': { version: 2, sources: {} } });
     try {
       writeFileSync(path.join(dir, 'lootless.policy.json'), JSON.stringify({ version: 1, allow: { write: [{ path: './lootless.codegen.lock', reason: 'tries to' }] } }));
       assert.throws(() => loadPolicy(path.join(dir, 'lootless.policy.json')), /allow\.write\[0\].*holds the app's code/);
-      writeFileSync(path.join(dir, 'lootless.policy.json'), JSON.stringify({ version: 1 }));
+      writeFileSync(path.join(dir, 'lootless.policy.json'), JSON.stringify({ version: 1, allow: { codeGenerationEverywhere: { reason: 'legacy' } } }));
       const r = await run(dir, 'return 1', '--codegen', 'record');
       assert.equal(r.code, 2);
-      assert.match(r.err, /--codegen: the policy names no packages in allow\.codeGeneration/);
+      assert.match(r.err, /--codegen: allow\.codeGenerationEverywhere lifts the refusal for the whole process: there is nothing to record/);
+      rmSync(path.join(dir, 'lootless.policy.json'));
+      const none = await run(dir, 'return 1', '--codegen', 'record');
+      assert.equal(none.code, 2);
+      assert.match(none.err, /--codegen: needs a lootless\.policy\.json/);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

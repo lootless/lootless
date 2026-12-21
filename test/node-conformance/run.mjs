@@ -34,6 +34,13 @@ const SUITES = [
     preload: `import { guardEgress } from ${JSON.stringify(pathToFileURL(path.join(HERE, '..', '..', 'src', 'egress.js')).href)};\nguardEgress({ mode: 'enforce', log() {} });\n`,
     tests: /^test-worker/,
   },
+  {
+    // the vm guard wraps every function of vm that compiles a string (src/codegen-refusal.js): here it allows every
+    // source, so that only the wrapping is checked (arguments, errors, classes, this)
+    name: 'vm',
+    preload: `import { guardVm } from ${JSON.stringify(pathToFileURL(path.join(HERE, '..', '..', 'src', 'codegen-refusal.js')).href)};\nguardVm(() => '');\n`,
+    tests: /^test-vm-/,
+  },
 ];
 
 async function fetchSource() {

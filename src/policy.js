@@ -12,6 +12,7 @@
 //       "read":         [{ "path": "/etc/app/ca.pem", "reason": "the database's CA" }],
 //       "addons":       [{ "package": "bcrypt", "reason": "password hashing" }],
 //       "codeGeneration": [{ "package": "ejs", "reason": "templates compiled at run time" }],
+//       "vm":           [{ "package": "jsdom", "reason": "runs a page's scripts, which cannot be recorded" }],
 //       "childProcess": { "reason": "image conversion with an external tool" },
 //       "worker":       { "reason": "CPU-heavy reports off the event loop" },
 //       "proto":        { "reason": "an old library reads __proto__" },
@@ -293,7 +294,7 @@ export function loadPolicy(file, { entry } = {}) {
   only(raw, '', ['$schema', 'version', 'allow', 'check']);
   if (raw.version !== 1) note('version', 'must be 1', '"version": 1');
   const allow = section(() => object(raw.allow ?? {}, 'allow')) ?? {};
-  only(allow, 'allow', ['write', 'read', 'addons', 'codeGeneration', 'codeGenerationEverywhere', 'childProcess', 'worker', 'proto', 'egress', 'egressMetadata']);
+  only(allow, 'allow', ['write', 'read', 'addons', 'codeGeneration', 'codeGenerationEverywhere', 'vm', 'childProcess', 'worker', 'proto', 'egress', 'egressMetadata']);
   const check = section(() => object(raw.check ?? {}, 'check')) ?? {};
   only(check, 'check', ['ignore']);
 
@@ -306,6 +307,9 @@ export function loadPolicy(file, { entry } = {}) {
     codeGeneration: section(() => packageEntries(allow.codeGeneration, 'allow.codeGeneration', 'ejs')) ?? [],
     // the whole process: what --allow-code-generation did; prefer naming packages (src/preload.js)
     codeGenerationEverywhere: section(() => switchEntry(allow.codeGenerationEverywhere, 'allow.codeGenerationEverywhere')),
+    // packages that may compile any string with vm, recorded or not (src/codegen-refusal.js guardVm); the rest compile
+    // only what lootless.codegen.lock holds
+    vm: section(() => packageEntries(allow.vm, 'allow.vm', 'jsdom')) ?? [],
     childProcess: section(() => switchEntry(allow.childProcess, 'allow.childProcess')),
     worker: section(() => switchEntry(allow.worker, 'allow.worker')),
     proto: section(() => switchEntry(allow.proto, 'allow.proto')),

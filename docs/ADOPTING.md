@@ -107,7 +107,7 @@ The app runs without the permission model or the refusal of code from strings, a
 
 ## 4. Record the lock
 
-A package under `allow.codeGeneration` may compile only source the app recorded. A template engine generates the same source from the same template, so record it while the app runs through its pages:
+A package under `allow.codeGeneration` may compile only source the app recorded, and so may any code that compiles a string with `vm` (a package that must compile what it cannot record goes in `allow.vm`; see [LOCKDOWN.md](LOCKDOWN.md#vm-recorded-code-only-or-allowvm)). A template engine generates the same source from the same template, so record it while the app runs through its pages:
 
 ```sh
 npx lootless-start --codegen record app.js

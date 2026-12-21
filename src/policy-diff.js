@@ -10,6 +10,7 @@ const LISTS = [
   { at: ['allow', 'read'], key: (e) => e?.path, says: (k) => `may read ${k} (outside the project)` },
   { at: ['allow', 'addons'], key: (e) => e?.package, says: (k) => `${k} may load a native addon` },
   { at: ['allow', 'codeGeneration'], key: (e) => e?.package, says: (k) => `${k} may turn recorded strings into code` },
+  { at: ['allow', 'vm'], key: (e) => e?.package, says: (k) => `${k} may compile any string with vm, recorded or not` },
   { at: ['check', 'ignore'], key: (e) => (e?.rule === undefined ? undefined : `${e.rule} in ${e.path}`), says: (k) => `lootless-check no longer reports ${k}` },
 ];
 
