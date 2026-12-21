@@ -92,7 +92,7 @@ test('[codegen-sources] audit: --since checks every changed source file, not onl
     write('package-lock.json', '{}');
     write('src/app.js', 'export {};\n');
     write('lootless.policy.json', JSON.stringify({ version: 1, allow: { codeGeneration: [{ package: 'ejs', reason: 'views' }] } }));
-    write('lootless.codegen.lock', JSON.stringify({ version: 1, sources: { [H('a')]: 'ejs' } }));
+    write('lootless.codegen.lock', JSON.stringify({ version: 2, sources: { [H('a')]: 'ejs' } }));
     write(`lootless.codegen.sources/${H('a')}.txt`, 'placeholder\n');
     git('init', '-q', '-b', 'main');
     git('add', '-A');

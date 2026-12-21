@@ -8,7 +8,7 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSy
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { rootForms, sourceHash } from '../src/codegen-lock.js';
+import { lockText, parseLock, rootForms, sourceHash } from '../src/codegen-lock.js';
 
 const START = fileURLToPath(new URL('../bin/lootless-start.js', import.meta.url));
 const SRC = new URL('../src/', import.meta.url).href;
@@ -272,6 +272,61 @@ describe('[audit-rc] the code-generation lock', () => {
     assert.notEqual(sourceHash('Function', JSON.stringify([escaped]), forms), sourceHash('Function', JSON.stringify([raw]), forms));
     // \ separates only on Windows
     assert.equal(rootForms(['/app'], 'linux').some((f) => f.form === '/app\\'), false);
+  });
+
+  test('the path below the root as JSON.stringify writes it hashes the same on Windows and elsewhere', () => {
+    const win = rootForms(['C:\\Users\\dev\\app'], 'win32');
+    const posix = rootForms(['/home/dev/app'], 'linux');
+    const hash = (forms, file, rest = '') => sourceHash('Function', JSON.stringify([`var __filename = ${JSON.stringify(file)}${rest}; return 1`]), forms);
+    assert.equal(hash(win, 'C:\\Users\\dev\\app\\views\\users\\show.ejs'), hash(posix, '/home/dev/app/views/users/show.ejs'));
+    // a path that ends in a separator, and text after the string, which is not the path
+    assert.equal(hash(win, 'C:\\Users\\dev\\app\\views\\', ' / 2 // a/b'), hash(posix, '/home/dev/app/views/', ' / 2 // a/b'));
+    // the file name is part of the hash
+    assert.notEqual(hash(win, 'C:\\Users\\dev\\app\\views\\a.ejs'), hash(posix, '/home/dev/app/views/b.ejs'));
+    // an escaped quote after a separator ends the path where it ends the name
+    assert.equal(hash(win, 'C:\\Users\\dev\\app\\a\\"b'), hash(posix, '/home/dev/app/a/"b'));
+  });
+
+  test('on Windows, only an escaped backslash below the escaped root is a separator: / and the other forms keep their own hash', () => {
+    const forms = rootForms(['C:\\app'], 'win32');
+    const hash = (s) => sourceHash('Function', JSON.stringify([s]), forms);
+    // / and \\ are not one character in a regular expression literal: /C:\\app\\a\\/ is not /C:\\app\\a//
+    assert.notEqual(hash('x = /C:\\\\app\\\\a\\\\/; return 1'), hash('x = /C:\\\\app\\\\a//; return 1'));
+    // the raw root (\ escapes what follows) and C:/app/ are not the escaped root
+    assert.notEqual(hash('return "C:\\app\\a"'), hash('return "C:\\\\app\\\\a"'));
+    assert.notEqual(hash('return "C:/app/a"'), hash('return "C:\\\\app\\\\a"'));
+    // a source that already holds a marker is refused: it would hash as the one with the root in its place
+    assert.throws(() => hash('return "\u0000ROOT:path\u0000a\u0000ROOT:/\u0000b"'), /holds the lock's root marker/);
+  });
+
+  test('pug\'s file names (/ as \\u002F) are replaced too, and are not the / form', () => {
+    const forms = rootForms(['/srv/app'], 'linux');
+    const hash = (s) => sourceHash('Function', JSON.stringify([s]), forms);
+    const pug = (root) => `var pug_debug_filename = "${root.replaceAll('/', '\\u002F')}\\u002Fviews\\u002Fa.pug"; return 1`;
+    assert.equal(hash(pug('/srv/app')), sourceHash('Function', JSON.stringify([pug('/home/other/place')]), rootForms(['/home/other/place'], 'linux')));
+    assert.notEqual(hash(pug('/srv/app')), hash('var pug_debug_filename = "/srv/app/views/a.pug"; return 1'));
+  });
+
+  test('Object.prototype.sep does not reach the hash', () => {
+    const forms = rootForms(['/srv/app'], 'linux');
+    const src = JSON.stringify(['return "file:///srv/app/a/b"']);
+    const clean = sourceHash('Function', src, forms);
+    for (const sep of ['/', '', { toString: () => '/' }]) {
+      Object.defineProperty(Object.prototype, 'sep', { value: sep, configurable: true, writable: true });
+      try {
+        assert.equal(sourceHash('Function', src, forms), clean);
+      } finally {
+        delete Object.prototype.sep;
+      }
+    }
+  });
+
+  test('a lock of version 1 is refused with how to record it again, unless any version is asked for', () => {
+    const v1 = JSON.stringify({ version: 1, sources: { ['a'.repeat(64)]: 'ejs' } });
+    assert.throws(() => parseLock(v1), (e) => e.code === 'LOOTLESS_LOCK_VERSION' && /record it again/.test(e.message));
+    assert.deepEqual([...parseLock(v1, { anyVersion: true })], [['a'.repeat(64), 'ejs']]);
+    assert.throws(() => parseLock(JSON.stringify({ version: 3, sources: {} })), /expected \{ "version": 2/);
+    assert.equal(JSON.parse(lockText(new Map())).version, 2);
   });
 
   test('record: a line written to the pipe without this run\'s key is not added to the lock', () => {

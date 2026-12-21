@@ -116,7 +116,7 @@ npx lootless-start --codegen record app.js
 
 On exit, the new sources are added to `lootless.codegen.lock`, next to the policy. Review the change and commit the file. A template an attacker injects is a source that was never recorded. In enforce mode it is refused before it becomes code: the example's test renders `<%= global.process.env.SECRET %>` and gets a refusal, not the secret.
 
-Record on the operating system you deploy to: a source can contain the template's path, and the path separator is part of what is hashed. If you are not sure the tests cover every page, run the app in staging with `--codegen report`: it allows unrecorded sources and logs each one, and you record what it found. With `NODE_ENV=production`, `record` and `report` are refused: production runs only what was recorded and reviewed.
+The lock is the same on every operating system: a source can contain the template's path, and both the project root and the separators below it are replaced before hashing, so a lock recorded on a Windows laptop holds on a Linux server (pug's sources are the exception: record those on the OS you deploy to). A lock of version 1 (Lootless before 0.11) hashed the separators as they were: the app refuses to start with it, and `--codegen record` records it again. If you are not sure the tests cover every page, run the app in staging with `--codegen report`: it allows unrecorded sources and logs each one, and you record what it found. With `NODE_ENV=production`, `record` and `report` are refused: production runs only what was recorded and reviewed.
 
 ## 5. Enforce
 

@@ -111,11 +111,15 @@ if (policyFile) {
 const realm = policy && policy.codeGeneration.length > 0 && !policy.codeGenerationEverywhere;
 if (codegen && !realm) fail('--codegen: the policy names no packages in allow.codeGeneration');
 let lock = null;
+// a lock of version 1, recorded again: its hashes are dropped, since those of paths no longer match
+let relocked = false;
 if (realm) {
   try {
     lock = readLock(policy.dir);
   } catch (e) {
-    fail(e.message);
+    if (e.code !== 'LOOTLESS_LOCK_VERSION' || (codegen !== 'record' && codegen !== 'report')) fail(e.message);
+    relocked = codegen === 'record';
+    process.stderr.write(`[lootless-start] ${LOCK_FILE} is of version 1: ${relocked ? 'recording it again from what this run generates' : 'every source is reported'}\n`);
   }
   if (!lock && (codegen ?? 'enforce') === 'enforce') process.stderr.write(`[lootless-start] no ${LOCK_FILE}: the packages in allow.codeGeneration will be refused every source; record what the app generates with --codegen record\n`);
   // Node 22.19 to 22.22: while module hooks are registered (the realm's), a CommonJS module that require()s an ES module
@@ -338,7 +342,7 @@ function writeRecorded() {
       written++;
     } catch {}
   }
-  if (added) writeFileSync(path.join(policy.dir, LOCK_FILE), lockText(sources));
+  if (added || relocked) writeFileSync(path.join(policy.dir, LOCK_FILE), lockText(sources));
   if (written) process.stderr.write(`[lootless-start] --codegen record: ${written} source${written === 1 ? '' : 's'} written to ${SOURCES_DIR}/ (review them with the lock)\n`);
   process.stderr.write(`[lootless-start] --codegen record: ${added} new source${added === 1 ? '' : 's'} in ${LOCK_FILE} (${sources.size} in all)\n`);
 }
