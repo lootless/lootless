@@ -39,6 +39,7 @@ import { isMainThread } from 'node:worker_threads';
 import { loadPolicy, packageOf, canonical } from './policy.js';
 import { limitAddons } from './lockdown.js';
 import { guardWorkers, LAUNCH, writableDirs, inWritable } from './worker-guard.js';
+import { guardWorkerEgress } from './egress.js';
 import { registerHooks, sealHooks, refuseWritableLoads } from './module-hooks.js';
 import { LOCK_FILE, readLock, rootForms, canonicalArgs, hashCanonical } from './codegen-lock.js';
 import { withHint, SEE, FIX_LINE } from './hints.js';
@@ -443,6 +444,9 @@ delete process.env.LOOTLESS_PRELOAD;
 delete process.env.LOOTLESS_CODEGEN;
 delete process.env.LOOTLESS_CODEGEN_FD;
 delete process.env.LOOTLESS_CODEGEN_KEY;
+// in a worker: the egress options its creator's guard carried (src/worker-guard.js sets them; the app's env cannot)
+const carriedEgress = isMainThread ? '' : process.env.LOOTLESS_EGRESS || '';
+delete process.env.LOOTLESS_EGRESS;
 if (preloaded && LAUNCH.policy) {
   // lockdown refuses Module.prototype._compile on anything but the file's own content; a CommonJS module of an allowed
   // package required after lockdown (lazily, by a route) compiles its rewritten source. Defined here first, always
@@ -456,7 +460,10 @@ if (preloaded && LAUNCH.policy) {
   const policy = loadPolicy(LAUNCH.policy);
   limitAddons(policy.addons.map((a) => a.package), policy.dir);
   // allow.worker opens worker threads under the same flags and policy, and not code from strings: from the first line
-  if (policy.worker) guardWorkers();
+  if (policy.worker) guardWorkers({ preloaded: true });
+  // a worker's net is guarded before its first line (after guardWorkers, whose Worker it then keeps): with its creator's egress options, or, when the worker was created
+  // before the main thread's guard, with the policy's destinations, enforced
+  guardWorkerEgress(carriedEgress, { allow: policy.egress?.map((e) => e.to) ?? null, allowMetadata: policy.egressMetadata !== null, mode: 'enforce', policy: true });
   refuseWritableLoads(writableDirs(), inWritable, FileURLToPath);
   const packages = new SafeSet(policy.codeGeneration.map((c) => c.package));
   // after guardStackTraces (below, with a realm), call sites come through it

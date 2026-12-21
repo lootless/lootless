@@ -1,7 +1,9 @@
 // Node's own tests, run against Lootless's wrappers: where Lootless replaces a Node API (egress wraps net and dgram),
 // the call must behave as Node's does, errors included, unless the difference is the point. Each of Node's tests for
 // the wrapped modules runs without and then with the wrapper preloaded; a test that passes without it and fails with
-// it is a difference, and every difference must be listed in expected.json with why. Run on CI's Node versions.
+// it is a difference, and every difference must be listed in expected.json with why. Run on CI's Node versions. The
+// run without the wrapper preloads an empty module, so that loading a preload (async_hooks resources, the inspector's
+// view of the first lines) is the same in both runs and only the wrapper differs.
 //
 //   node test/node-conformance/run.mjs            (downloads Node's source for this Node version, once, into the cache)
 //
@@ -19,12 +21,18 @@ const version = process.version;
 const cache = process.env.LOOTLESS_NODE_SRC || path.join(tmpdir(), 'lootless-node-src');
 const root = path.join(cache, `node-${version}`);
 
-// what is checked: a preload that installs a wrapper, and the tests of the modules it wraps
+// what is checked: a preload that installs a wrapper, and the tests of the modules it wraps (LOOTLESS_SUITE: one suite)
 const SUITES = [
   {
     name: 'egress',
     preload: `import { guardEgress } from ${JSON.stringify(pathToFileURL(path.join(HERE, '..', '..', 'src', 'egress.js')).href)};\nguardEgress({ mode: 'enforce', log() {} });\n`,
     tests: /^test-(net|dgram)-|^test-http-(client|agent)/,
+  },
+  {
+    // the guard wraps Worker (a worker created after it starts with the guard): Node's worker tests, under that wrapper
+    name: 'egress-workers',
+    preload: `import { guardEgress } from ${JSON.stringify(pathToFileURL(path.join(HERE, '..', '..', 'src', 'egress.js')).href)};\nguardEgress({ mode: 'enforce', log() {} });\n`,
+    tests: /^test-worker/,
   },
 ];
 
@@ -58,7 +66,10 @@ await fetchSource();
 const expected = JSON.parse(readFileSync(path.join(HERE, 'expected.json'), 'utf8'));
 const dir = path.join(root, 'test', 'parallel');
 let failed = false;
-for (const suite of SUITES) {
+const emptyFile = path.join(cache, 'preload-empty.mjs');
+writeFileSync(emptyFile, '');
+const empty = pathToFileURL(emptyFile).href;
+for (const suite of SUITES.filter((s) => !process.env.LOOTLESS_SUITE || s.name === process.env.LOOTLESS_SUITE)) {
   const preloadFile = path.join(cache, `preload-${suite.name}.mjs`);
   writeFileSync(preloadFile, suite.preload);
   const preload = pathToFileURL(preloadFile).href;
@@ -67,7 +78,7 @@ for (const suite of SUITES) {
   const differences = [];
   let compared = 0;
   for (const f of files) {
-    if (!run(dir, f, null).ok) continue; // fails here without Lootless (platform, environment): not ours to judge
+    if (!run(dir, f, empty).ok) continue; // fails here without Lootless (platform, environment): not ours to judge
     compared++;
     const r = run(dir, f, preload);
     if (!r.ok) differences.push([f, r.tail]);

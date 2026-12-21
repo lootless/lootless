@@ -508,7 +508,7 @@ export interface EgressOptions {
   allowMetadata?: boolean;
 }
 
-/** Check the outbound TCP connections of this thread (`app.listen()` does it). Idempotent; other options than the first call throw. */
+/** Check the outbound TCP and UDP connections of this thread and of worker threads created after it (`app.listen()` does it). Idempotent; other options than the first call throw. */
 export declare function guardEgress(options?: EgressOptions & { mode?: 'enforce' | 'report'; log?: (line: string) => void; onRefused?: (info: { host: string; address: string; port: number; reason: string }) => void }): void;
 /** null until `guardEgress()` has run. */
 export declare function egressStatus(): { allow: string[] | null; allowMetadata: boolean; mode: 'enforce' | 'report' } | null;
