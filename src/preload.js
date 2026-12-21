@@ -40,10 +40,10 @@ import { loadPolicy, packageOf, canonical } from './policy.js';
 import { limitAddons } from './lockdown.js';
 import { guardWorkers, LAUNCH, writableDirs, inWritable } from './worker-guard.js';
 import { guardWorkerEgress } from './egress.js';
-import { registerHooks, sealHooks, refuseWritableLoads } from './module-hooks.js';
+import { registerHooks, sealHooks, refuseWritableLoads, refuseCodeUrls } from './module-hooks.js';
 import { LOCK_FILE, readLock, rootForms, canonicalArgs, hashCanonical } from './codegen-lock.js';
 import { withHint, SEE, FIX_LINE } from './hints.js';
-import { refuseCodeGeneration, stringsRefused, guardVm } from './codegen-refusal.js';
+import { refuseCodeGeneration, stringsRefused, guardVm, guardModuleCompile } from './codegen-refusal.js';
 import {
   ReflectApply,
   ReflectDefineProperty,
@@ -488,9 +488,15 @@ if (preloaded && LAUNCH.policy) {
   // before the main thread's guard, with the policy's destinations, enforced
   guardWorkerEgress(carriedEgress, { allow: policy.egress?.map((e) => e.to) ?? null, allowMetadata: policy.egressMetadata !== null, mode: 'enforce', policy: true });
   refuseWritableLoads(writableDirs(), inWritable, FileURLToPath);
+  // code from data: and http: URLs, from the first line (lockdown refused them only from listen() on)
+  refuseCodeUrls();
   const packages = new SafeSet(policy.codeGeneration.map((c) => c.package));
   // after guardStackTraces (below, with a realm), call sites come through it
-  if (stringsRefused()) refuseCodeGeneration(packages, { sitesAbove: (fn, limit) => (guarded ? callSitesAbove(fn, limit) : null) });
+  if (stringsRefused()) {
+    refuseCodeGeneration(packages, { sitesAbove: (fn, limit) => (guarded ? callSitesAbove(fn, limit) : null) });
+    // Module.prototype._compile on a string, from the first line (lockdown refused it only from listen() on)
+    guardModuleCompile();
+  }
   // the lock decides for the realm of allow.codeGeneration and for vm, wherever V8 refuses strings as code
   const vmGuarded = stringsRefused();
   if (!policy.codeGenerationEverywhere && (packages.size || vmGuarded)) {

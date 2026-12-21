@@ -8,7 +8,7 @@
 import { guardWorkers, LAUNCH, writableDirs, inWritable } from './worker-guard.js';
 import { isMainThread } from 'node:worker_threads';
 import { guardWorkerEgress } from './egress.js';
-import { sealHooks, refuseWritableLoads } from './module-hooks.js';
+import { sealHooks, refuseWritableLoads, refuseCodeUrls } from './module-hooks.js';
 import { withHint, SEE, FIX_LINE } from './hints.js';
 import {
   ArrayIsArray,
@@ -19,7 +19,9 @@ import {
   ReflectGetOwnPropertyDescriptor,
   ReflectDeleteProperty,
   FileURLToPath,
+  FsReadFileSync,
   FsRealpathSyncNative,
+  SymbolFor,
   ObjectDefineProperty,
   ObjectGetPrototypeOf,
   ObjectSetPrototypeOf,
@@ -505,6 +507,75 @@ export function guardVm(decide = null, options = {}) {
   process.getBuiltinModule('node:module').syncBuiltinESMExports();
 }
 
+/**
+ * Module.prototype._compile turns a string into a CommonJS module: Node's loader passes it what it read from the
+ * module's file, and anything else (new Module()._compile(input), what require-from-string does) is code from a
+ * string, which V8's flag does not stop. From the first line, a call goes on when it is the loader's: the module
+ * Module._extensions is loading, once (each extension is wrapped to say which), or a call from Node's ESM
+ * translators (from the stack, for the few CommonJS modules import loads). Any other is compared with the file on
+ * disk (and the realm's sources for packages in allow.codeGeneration), and refused when it differs. lockdown() at
+ * listen() wraps it again.
+ */
+export function guardModuleCompile() {
+  const Module = process.getBuiltinModule('node:module').Module;
+  const compile = Module.prototype._compile;
+  let loading = null; // the module an extension of the loader is loading, until its _compile starts
+  const extensions = Module._extensions;
+  const names = ReflectOwnKeys(extensions);
+  for (let i = 0; i < names.length; i++) {
+    const name = names[i];
+    const original = extensions[name];
+    if (typeof original !== 'function') continue;
+    const wrapped = {
+      [name](module, filename) {
+        const before = loading;
+        loading = module;
+        try {
+          return ReflectApply(original, this, arguments);
+        } finally {
+          loading = before;
+        }
+      },
+    }[name];
+    ObjectDefineProperty(wrapped, 'length', { value: original.length });
+    ObjectDefineProperty(extensions, name, { value: wrapped, writable: true, enumerable: true, configurable: true });
+  }
+  const fromTranslators = (fn) => {
+    try {
+      const sites = rawSitesAbove(fn, 8);
+      for (let i = 0; i < sites.length; i++) {
+        const f = fileOf(sites[i]);
+        if (typeof f !== 'string') continue;
+        if (StringPrototypeStartsWith(f, SRC_DIR)) continue; // lockdown's wrapper passes the loader's call on
+        return f === 'node:internal/modules/esm/translators';
+      }
+    } catch {}
+    return false;
+  };
+  const wrapper = function _compile(content, filename) {
+    if (loading !== null && this === loading) {
+      loading = null; // once: the module's own code may not compile another string as itself
+      return ReflectApply(compile, this, arguments);
+    }
+    if (!fromTranslators(wrapper)) {
+      let same = false;
+      try {
+        const rewritten = globalThis[SymbolFor('lootless.rewritten')];
+        same = typeof filename === 'string' && typeof content === 'string' && (FsReadFileSync(filename, 'utf8') === content || (rewritten !== undefined && rewritten.has(filename, content) === true));
+      } catch {}
+      if (!same) {
+        const e = new NativeEvalError(withHint('[lootless] lootless-start: compiling a module from a string is refused (Module.prototype._compile)', 'load the module from its file (require or import), or bundle it ahead of time; there is no exception for this', SEE.inProcess));
+        ErrorCaptureStackTrace(e, wrapper);
+        throw ObjectDefineProperty(e, 'code', { value: 'ERR_LOOTLESS_LOCKDOWN', writable: true, enumerable: false, configurable: true });
+      }
+    }
+    return ReflectApply(compile, this, arguments);
+  };
+  ObjectDefineProperty(wrapper, 'length', { value: compile.length });
+  // as Node defines it: lockdown() replaces it with its own wrapper (which calls this one)
+  ObjectDefineProperty(Module.prototype, '_compile', { value: wrapper, writable: true, enumerable: false, configurable: true });
+}
+
 /** Whether V8 refuses strings as code in this process (lootless-start's flag, unless the policy lifted it). */
 export function stringsRefused() {
   try {
@@ -524,7 +595,9 @@ if (preloaded && !LAUNCH.policy) {
   if (stringsRefused()) {
     refuseCodeGeneration(null);
     guardVm(null);
+    guardModuleCompile();
   }
+  refuseCodeUrls();
   // --allow-worker: workers under the same flags, from the first line (src/worker-guard.js)
   if (process.execArgv.includes('--allow-worker')) guardWorkers({ preloaded: true });
   // in a worker created after the main thread's egress guard: the same guard, before the worker's first line
