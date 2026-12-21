@@ -1,4 +1,4 @@
-import { readdirSync } from 'node:fs';
+import { readdirSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 
 /** Only the minimal variables node.exe needs to start on Windows. Nothing that could be a secret. */
@@ -37,25 +37,59 @@ const SECRET_DIRS = new Set(['.git', '.ssh', '.aws', '.gnupg']);
 /**
  * Refuse to start if a directory the sandbox can read contains a file that looks like a secret.
  * The permission model grants reads "per directory", so a .env in the app root would be readable by the sandbox as-is.
+ * Links are followed (a link named `config` to ~/.aws is a way in), each real directory once. A scan cut short (too
+ * many entries, too deep) is not a pass: `warn` gets what was left unchecked, since the sandbox can read it anyway.
  */
-export function assertNoSecretsReadable(dirs, { maxEntries = 20_000, maxDepth = 6 } = {}) {
+export function assertNoSecretsReadable(dirs, { maxEntries = 20_000, maxDepth = 6, warn = (line) => process.stderr.write(`${line}\n`) } = {}) {
   const found = [];
+  const cut = new Set();
+  const visited = new Set();
   let seen = 0;
+  const secretFile = (name) => !NOT_SECRET.test(name) && SECRET_FILES.some((re) => re.test(name));
   const walk = (dir, depth) => {
-    if (depth > maxDepth || found.length >= 5 || seen > maxEntries) return;
+    if (found.length >= 5) return;
+    let real;
+    try {
+      real = realpathSync(dir);
+    } catch {
+      return;
+    }
+    if (visited.has(real)) return;
+    if (depth > maxDepth) {
+      cut.add(`${dir} (deeper than ${maxDepth} levels)`);
+      return;
+    }
+    if (seen >= maxEntries) {
+      cut.add(`${dir} (past ${maxEntries} entries)`);
+      return;
+    }
+    visited.add(real);
     let entries;
     try {
       entries = readdirSync(dir, { withFileTypes: true });
     } catch {
-      return;
+      return; // unreadable to this process, which the sandbox runs as
     }
     for (const e of entries) {
-      if (++seen > maxEntries) return;
+      if (++seen > maxEntries) {
+        cut.add(`${dir} (past ${maxEntries} entries)`);
+        return;
+      }
       const full = path.join(dir, e.name);
-      if (e.isDirectory()) {
-        if (SECRET_DIRS.has(e.name)) found.push(full);
+      let isDir = e.isDirectory();
+      let names = [e.name];
+      if (e.isSymbolicLink()) {
+        try {
+          isDir = statSync(full).isDirectory();
+          names = [e.name, path.basename(realpathSync(full))];
+        } catch {
+          continue; // a dangling link reads nothing
+        }
+      }
+      if (isDir) {
+        if (names.some((n) => SECRET_DIRS.has(n))) found.push(full);
         else if (e.name !== 'node_modules') walk(full, depth + 1);
-      } else if (!NOT_SECRET.test(e.name) && SECRET_FILES.some((re) => re.test(e.name))) {
+      } else if (names.some(secretFile)) {
         found.push(full);
       }
       if (found.length >= 5) return;
@@ -68,4 +102,11 @@ export function assertNoSecretsReadable(dirs, { maxEntries = 20_000, maxDepth = 
         'Move them out of the handler directory, or point `module` at a directory that contains only handler code.',
     );
   }
+  if (cut.size) {
+    warn(
+      `[lootless] not every file the sandbox can read was checked for secrets; the scan stopped at:\n  ${[...cut].slice(0, 5).join('\n  ')}\n` +
+        '  fix: point the handler file (module or source) and allowRead at folders that hold only what the sandbox needs',
+    );
+  }
+  return { incomplete: [...cut] };
 }
