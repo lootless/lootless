@@ -35,6 +35,12 @@ export function rateKey(ip) {
   const s = String(ip).split('%')[0];
   const mapped = s.match(/^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i);
   if (mapped) return mapped[1];
+  // the same IPv4-mapped address in hex (::ffff:a00:1 is 10.0.0.1): one key, whichever way a proxy writes it
+  const hex = s.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i);
+  if (hex) {
+    const [hi, lo] = [parseInt(hex[1], 16), parseInt(hex[2], 16)];
+    return `${hi >> 8}.${hi & 255}.${lo >> 8}.${lo & 255}`;
+  }
   if (!s.includes(':')) return s;
   const [head, tail] = s.split('::');
   const h = head ? head.split(':') : [];
