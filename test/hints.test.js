@@ -26,11 +26,12 @@ function run(script) {
 /** GitHub's anchor for a heading: lower case, punctuation dropped, spaces to hyphens. */
 const anchor = (heading) => heading.trim().toLowerCase().replace(/[^\p{L}\p{N} _-]/gu, '').replace(/ /g, '-');
 
-test('[hints] every README link a refusal gives is a heading of the README', () => {
-  const headings = new Set(readFileSync(new URL('../README.md', import.meta.url), 'utf8').split('\n').filter((l) => /^#{2,4} /.test(l)).map((l) => anchor(l.replace(/^#+ /, ''))));
+test('[hints] every docs link a refusal gives is a heading of the file it names', () => {
+  const headings = (file) => new Set(readFileSync(new URL(`../${file}`, import.meta.url), 'utf8').split('\n').filter((l) => /^#{1,4} /.test(l)).map((l) => anchor(l.replace(/^#+ /, ''))));
   for (const [name, url] of Object.entries(SEE)) {
-    assert.match(url, /^https:\/\/github\.com\/lootless\/lootless#/);
-    assert.ok(headings.has(url.split('#')[1]), `${name}: ${url} is not a README heading`);
+    const m = /^https:\/\/github\.com\/lootless\/lootless(?:\/blob\/main\/(docs\/[A-Z]+\.md))?#(.+)$/.exec(url);
+    assert.ok(m, `${name}: ${url} is not a link to the README or a file of docs/`);
+    assert.ok(headings(m[1] ?? 'README.md').has(m[2]), `${name}: ${url} is not a heading of ${m[1] ?? 'README.md'}`);
   }
 });
 
@@ -44,7 +45,7 @@ test('[hints] the format: message, then fix and see lines', () => {
 });
 
 describe('[hints] lockdown refusals', () => {
-  test('enforced: each refusal names its fix and README section', async () => {
+  test('enforced: each refusal names its fix and docs section', async () => {
     const r = await run(`
       import { lockdown } from ${LOCKDOWN};
       import { Worker } from 'node:worker_threads';

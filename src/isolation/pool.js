@@ -70,7 +70,7 @@ export class SandboxPool {
     if (options.remote !== undefined && typeof options.remote !== 'string') problems.add('pool.remote must be a socket path', "remote: '/run/lootless/sandbox.sock'");
     if (production && !options.remote && options.unsafeLocal !== true) {
       problems.add(
-        'local isolation is not a security boundary in production: the Node permission model does not stop malicious code. Run sandboxes on a remote sandbox host (remote: socketPath; see the README section "Production: a sandbox host without a network"), or pass unsafeLocal: true to accept the risk',
+        'local isolation is not a security boundary in production: the Node permission model does not stop malicious code. Run sandboxes on a remote sandbox host (remote: socketPath; see "Production: a sandbox host without a network" in docs/ISOLATION.md), or pass unsafeLocal: true to accept the risk',
         "remote: '/run/lootless/sandbox.sock'   (a sandbox host in a container without a network)\nor unsafeLocal: true   (accepting that a sandbox escape reaches this host)\nor the wasm tier, which needs neither: iso.wasm({ source })",
       );
     }

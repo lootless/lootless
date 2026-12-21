@@ -1,4 +1,4 @@
-// Code users write (scripts, plugins), run as the README's "Running what users write" says: inside the wasm sandbox,
+// Code users write (scripts, plugins), run as "Running what users write" in docs/ISOLATION.md says: inside the wasm sandbox,
 // never in the app's process. These tests keep its examples true.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
