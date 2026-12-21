@@ -69,9 +69,7 @@
     "types/",
     "deploy/",
     "wasm/",
-    "docs/MIGRATION.md",
-    "docs/ADOPTING.md",
-    "docs/TIERS.md",
+    "docs/",
     "SECURITY.md"
   ],
   "engines": {

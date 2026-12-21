@@ -212,7 +212,7 @@ export function defineAttackSuite({ tier, makePool, makeTransformer, offHeapBomb
 
     test(
       'off-heap memory bomb (Buffer): watchdog terminates only that sandbox',
-      offHeapBombContained ? {} : { todo: "the process tier cannot limit a child process's off-heap memory with Node alone. Requires the OS layer (cgroup, Job Object) (see README: Production)" },
+      offHeapBombContained ? {} : { todo: "the process tier cannot limit a child process's off-heap memory with Node alone. Requires the OS layer (cgroup, Job Object) (see docs/ISOLATION.md: Production)" },
       async () => {
         // distinguish from ending by timeout (3s): if the memory defense works, it must end much sooner
         const t0 = Date.now();
@@ -241,7 +241,7 @@ export function defineAttackSuite({ tier, makePool, makeTransformer, offHeapBomb
 
     test(
       'network blocked: neither the app server (internal service) nor the outside is reachable',
-      networkContained ? {} : { todo: 'the Node permission model has no network restrictions. Requires the OS layer: run the remote sandbox host in a --network none container (test/os/; see README: Production)' },
+      networkContained ? {} : { todo: 'the Node permission model has no network restrictions. Requires the OS layer: run the remote sandbox host in a --network none container (test/os/; see docs/ISOLATION.md: Production)' },
       async () => {
         // The target is this test app server, which is actually running (an unused port is meaningless since it refuses connections anyway).
         // Test with raw TCP rather than fetch: in cells, the WebAssembly seal makes fetch (undici's wasm parser) fail, producing a false pass.

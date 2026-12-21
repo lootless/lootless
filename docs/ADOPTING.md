@@ -32,7 +32,7 @@ npx lootless-shield shield.json
 
 `allowedHosts` lists the `Host` headers the app answers to. Include the port when it is not 80 or 443 (`localhost:8080` while trying it out). Behind a load balancer that sets `X-Forwarded-*`, add `"trustProxy": true`. Behind Shield, every request reaches the app from 127.0.0.1; Shield replaces `X-Forwarded-For` with the client it saw, so let the app trust that header from loopback (Express: `app.set('trust proxy', 'loopback')`), or a per-client rate limit becomes one limit for everyone.
 
-What it refuses: headers that only proxies should set, path tricks (`..%2f`, `;`, `//`), prototype-pollution keys in bodies and query strings, request smuggling, cross-site state-changing requests, and unknown hosts. On the way back it hides 5xx bodies and adds security headers the app does not set. The full list is in the [README](../README.md#shield-put-lootless-in-front-of-an-existing-app). Shield is a filter, not isolation: a request that looks normal (an IDOR, an SQL injection in an ordinary parameter) still reaches the app. The steps below are about what such a request can do once it gets in.
+What it refuses: headers that only proxies should set, path tricks (`..%2f`, `;`, `//`), prototype-pollution keys in bodies and query strings, request smuggling, cross-site state-changing requests, and unknown hosts. On the way back it hides 5xx bodies and adds security headers the app does not set. The full list is in the [Shield docs](SHIELD.md#shield-put-lootless-in-front-of-an-existing-app). Shield is a filter, not isolation: a request that looks normal (an IDOR, an SQL injection in an ordinary parameter) still reaches the app. The steps below are about what such a request can do once it gets in.
 
 ## 2. Find what would be refused, without refusing it
 
@@ -88,11 +88,11 @@ Every exception goes in `lootless.policy.json`, at the project root, each with a
 }
 ```
 
-The other entries are `read`, `addons` (a native addon refusal names the package), `childProcess`, `worker`, and `proto`. The [README](../README.md#the-policy-file-lootlesspolicyjson) describes each one. Review a change to this file like a change to code: it is the list of what the app may do beyond the defaults.
+The other entries are `read`, `addons` (a native addon refusal names the package), `childProcess`, `worker`, and `proto`. [docs/LOCKDOWN.md](LOCKDOWN.md#the-policy-file-lootlesspolicyjson) describes each one. Review a change to this file like a change to code: it is the list of what the app may do beyond the defaults.
 
 **Before you add `codeGeneration`,** check whether the code can be generated ahead of time instead. Then no package needs the exception, and the whole process refuses code generation:
 
-- `npx lootless-build views` compiles ejs, pug, handlebars, and nunjucks templates into a module that `app.engine()` takes ([README](../README.md#templates-compiled-ahead-of-time-lootless-build)).
+- `npx lootless-build views` compiles ejs, pug, handlebars, and nunjucks templates into a module that `app.engine()` takes ([docs/LOCKDOWN.md](LOCKDOWN.md#templates-compiled-ahead-of-time-lootless-build)).
 - Ajv and fastify can compile their schemas ahead of time (standalone code).
 
 Routers and drivers that build functions from what they are given at run time (fastify's `find-my-way`, better-sqlite3) need the policy.
@@ -178,6 +178,6 @@ The step fails on findings the pull request brings into `src`: in a line it chan
 
 ## Further
 
-- [Egress](../README.md#egress-where-the-app-may-connect): `guardEgress({ mode: process.env.NODE_ENV === 'production' ? 'enforce' : 'report' })`, called next to `lockdown()`, refuses cloud metadata addresses (SSRF) when enforced, and with `allow.egress` in the policy (`{ "to": "api.stripe.com:443", "reason": "payments" }`), every destination not listed. In report mode it only logs what it would refuse: that is the list to write.
-- [Secrets](../README.md#secrets-tripwires-on-responses-and-logs): tripwires that block a response or a log line containing the app's secrets.
-- [Isolation](../README.md#isolation-experimental-limit-what-a-breach-can-reach): run the most exposed handlers where a breach cannot reach other users' data. This one asks for code changes.
+- [Egress](EGRESS.md#egress-where-the-app-may-connect): `guardEgress({ mode: process.env.NODE_ENV === 'production' ? 'enforce' : 'report' })`, called next to `lockdown()`, refuses cloud metadata addresses (SSRF) when enforced, and with `allow.egress` in the policy (`{ "to": "api.stripe.com:443", "reason": "payments" }`), every destination not listed. In report mode it only logs what it would refuse: that is the list to write.
+- [Secrets](SECRETS.md#secrets-tripwires-on-responses-and-logs): tripwires that block a response or a log line containing the app's secrets.
+- [Isolation](ISOLATION.md#isolation-experimental-limit-what-a-breach-can-reach): run the most exposed handlers where a breach cannot reach other users' data. This one asks for code changes.

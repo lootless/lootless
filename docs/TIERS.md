@@ -5,7 +5,7 @@ Isolation is chosen per route. Routes without `isolate` run in the main process 
 ## Short version
 
 1. **Start with the wasm tier** (`iso.wasm()`). Its cost does not grow with the number of users, every request starts from a clean snapshot, and there is nothing inside to escape to.
-2. **Use the cell tier** (`iso.cells()`) for handlers that need Node APIs or npm packages that need them. Pure-JS packages run in the wasm tier once bundled ([README](../README.md#isolation-experimental-limit-what-a-breach-can-reach)); they cost startup time and memory there, not time per request.
+2. **Use the cell tier** (`iso.cells()`) for handlers that need Node APIs or npm packages that need them. Pure-JS packages run in the wasm tier once bundled ([docs/ISOLATION.md](ISOLATION.md#isolation-experimental-limit-what-a-breach-can-reach)); they cost startup time and memory there, not time per request.
 3. **Use the process tier** (`iso.pool()`) for a few high-assurance routes (payments, account settings) with modest traffic.
 4. **Use a transformer** (`iso.transformer()`) to parse or render data written by other users (markdown, YAML, rich text, images): no capability, fresh sandbox per call. Give it `source` to run it on the wasm tier (pure-JS parsers, bundled: about 4ms per call for marked), or `module` for the cell tier (parsers that need Node, or large binary inputs: a new isolate per call, about 40ms). Its output is untrusted either way: sanitize HTML before showing it.
 
@@ -34,7 +34,7 @@ Lower `idleMs` to trade memory for more sandbox startups, or use `fresh: true` o
 
 ## What each tier protects against
 
-This table assumes sandboxes run on the [sandbox host](../README.md#production-a-sandbox-host-without-a-network) (a container with no network, no secrets, and a read-only file system), which production requires unless you pass `unsafeLocal: true`. Locally, the Node permission model is one layer, not a boundary.
+This table assumes sandboxes run on the [sandbox host](ISOLATION.md#production-a-sandbox-host-without-a-network) (a container with no network, no secrets, and a read-only file system), which production requires unless you pass `unsafeLocal: true`. Locally, the Node permission model is one layer, not a boundary.
 
 | An attacker who runs code in the sandbox, with no further bug, can | wasm | cell | process |
 |---|---|---|---|

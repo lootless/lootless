@@ -13,7 +13,7 @@
 // - upstream 5xx bodies (stack traces, SQL errors) are replaced; Server/X-Powered-By are removed; security headers and
 //   cookie attributes are added when the app does not set them
 // Shield is a filter in front of the app, not isolation: a bug the filter does not recognize still reaches the app.
-// Pair it with the isolation layer for code you control (see README).
+// Pair it with the isolation layer for code you control (see docs/ISOLATION.md).
 import { pipeline } from 'node:stream';
 import { lockdown } from './lockdown.js';
 import http from 'node:http';
