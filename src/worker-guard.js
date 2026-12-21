@@ -13,6 +13,7 @@
 // first line by src/preload.js (with a policy that allows workers) and src/codegen-refusal.js (--allow-worker), and
 // by lockdown at listen(). Applies to Worker as imported later and to named imports (synced); a reference taken
 // before keeps the original.
+import { leaves } from './paths.js';
 import {
   ArrayPrototypeSome,
   FileURLToPath,
@@ -21,7 +22,6 @@ import {
   ReflectApply,
   ReflectOwnKeys,
   StringPrototypeSplit,
-  StringPrototypeStartsWith,
   RegExpPrototypeExec,
 } from './primordials-core.js';
 import { withHint, SEE } from './hints.js';
@@ -33,7 +33,6 @@ const URLCtor = URL;
 const hrefOf = Object.getOwnPropertyDescriptor(URL.prototype, 'href').get;
 const pathRelative = path.relative;
 const pathResolve = path.resolve;
-const pathIsAbsolute = path.isAbsolute;
 const DELIMITER = path.delimiter;
 
 // what lootless-start gave this thread, before any app code ran (a worker's own copy comes from its parent's guard)
@@ -49,7 +48,7 @@ const canonical = (p) => {
 };
 const inside = (p, d) => {
   const rel = pathRelative(d, p);
-  return rel === '' || (!StringPrototypeStartsWith(rel, '..') && !pathIsAbsolute(rel));
+  return rel === '' || !leaves(rel);
 };
 /** The folders the app may write, canonical. */
 export function writableDirs() {

@@ -58,7 +58,11 @@ export interface KeyStore {
   /** Store `wrapped` unless the user already has a key; return the stored one (first writer wins). */
   create(sub: string, wrapped: string): Awaitable<string>;
   replace(sub: string, wrapped: string): Awaitable<unknown>;
-  delete(sub: string): Awaitable<unknown>;
+  /**
+   * Delete the user's key if it is still `wrapped` (DELETE ... WHERE user_id = ? AND wrapped = ?). Another instance may
+   * have stored a new key for a returning user since it was read: deleting that one loses what it sealed.
+   */
+  delete(sub: string, wrapped: string): Awaitable<unknown>;
 }
 
 /** In-memory key store for tests and development. */
@@ -66,7 +70,7 @@ export declare function memoryKeyStore(): KeyStore & {
   get(sub: string): Promise<string | null>;
   create(sub: string, wrapped: string): Promise<string>;
   replace(sub: string, wrapped: string): Promise<void>;
-  delete(sub: string): Promise<void>;
+  delete(sub: string, wrapped?: string): Promise<void>;
   entries(): Array<[string, string]>;
 };
 

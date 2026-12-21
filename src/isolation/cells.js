@@ -386,7 +386,11 @@ export class CellPool {
         const status = Number.isInteger(e?.status) ? e.status : 500;
         reply = { t: 'ret', id: m.id, session: m.session, ok: false, status, error: status < 500 ? e.reason ?? 'denied' : 'internal error' };
       }
-      this.#send(shard, reply);
+      if (!this.#send(shard, reply) && !shard.dead && shard.child.connected) {
+        // what the op returned does not become JSON (a BigInt from a database driver, a cycle)
+        this.#o.log(`[lootless] broker op ${sanitizeLogText(String(m.op)).slice(0, 100)}: its result cannot be sent to the sandbox (not JSON: a BigInt, a cycle)`);
+        this.#send(shard, { t: 'ret', id: m.id, session: m.session, ok: false, status: 500, error: 'internal error' });
+      }
     } else if (m.t === 'cell-exit') {
       shard.sessions.delete(m.session);
       if (m.reason === 'external_memory') this.#onEvent({ type: 'cell_memory_exceeded', session: m.session });

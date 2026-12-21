@@ -30,6 +30,7 @@
 //
 // allow.egress is the other way round: without it the app may connect anywhere but cloud metadata; with it, only to
 // the destinations listed (src/egress.js). createApp and guardEgress take it from here when a policy exists.
+import { leaves } from './paths.js';
 import { readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { projectRoot, isTop } from './project.js';
@@ -50,7 +51,7 @@ export const canonical = (p) => FsRealpathSyncNative(p);
 /** Whether p is d or inside it (case-insensitive where the platform's paths are, on Windows). */
 export const inside = (p, d) => {
   const rel = path.relative(d, p);
-  return rel === '' || (!StringPrototypeStartsWith(rel, '..') && !path.isAbsolute(rel));
+  return rel === '' || !leaves(rel);
 };
 
 const exists = (p) => {
@@ -104,7 +105,7 @@ export function findPolicy(from) {
 export function packageOf(file, root) {
   // primordials: this runs in the module load hook, inside whatever code is loading a module
   const rel = path.relative(root, file);
-  if (!rel || StringPrototypeStartsWith(rel, '..') || path.isAbsolute(rel)) return null;
+  if (!rel || leaves(rel)) return null;
   const parts = StringPrototypeSplit(rel, path.sep);
   let name = null;
   let i = 0;
@@ -134,7 +135,7 @@ export function packageOf(file, root) {
  */
 export function installedPackageOf(file, root) {
   const rel = path.relative(root, file);
-  if (!rel || StringPrototypeStartsWith(rel, '..') || path.isAbsolute(rel)) return null;
+  if (!rel || leaves(rel)) return null;
   const parts = StringPrototypeSplit(rel, path.sep);
   if (parts[0] !== 'node_modules') return null;
   let i = 1;
