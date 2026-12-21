@@ -35,7 +35,7 @@
 // realm's Object.prototype (row instanceof Object is false; JSON, spread, and property access are unchanged).
 import module from 'node:module';
 import vm from 'node:vm';
-import { isMainThread } from 'node:worker_threads';
+import { isMainThread, workerData } from 'node:worker_threads';
 import { loadPolicy, packageOf, canonical } from './policy.js';
 import { limitAddons } from './lockdown.js';
 import { guardWorkers, LAUNCH, writableDirs, inWritable } from './worker-guard.js';
@@ -515,7 +515,11 @@ if (preloaded && LAUNCH.policy) {
       } catch {}
     };
     const check = makeCheck({ mode, known, forms: rootForms([policy.dir, asGiven]), packages, root: policy.dir, record });
-    if (packages.size) installRealm(packages, policy.dir, check);
+    // not in createTemplates' worker (src/template-worker.js): its engine runs in a sealed realm of its own, and the
+    // realm's stack-trace guard would keep the worker from fixing Error.prepareStackTrace. Marked by its creator: a
+    // worker of the app's marked so goes without the realm, which only refuses more
+    const templateWorker = !isMainThread && workerData !== null && typeof workerData === 'object' && workerData.lootlessTemplateWorker === true;
+    if (packages.size && !templateWorker) installRealm(packages, policy.dir, check);
     if (vmGuarded) {
       const fullTrust = new SafeSet(policy.vm.map((v) => v.package));
       const packageOfFile = (file) => {

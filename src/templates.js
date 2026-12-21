@@ -62,7 +62,7 @@ export function createTemplates({ engine, views = null, root, timeoutMs = 1000, 
     let w;
     try {
       w = new Worker(new URL('./template-worker.js', import.meta.url), {
-        workerData: { projectRoot: projectDir, engine, views: viewsDir, limits: { ...limits } },
+        workerData: { projectRoot: projectDir, engine, views: viewsDir, limits: { ...limits }, lootlessTemplateWorker: true },
         env: {},
         stdin: false,
         resourceLimits: { maxOldGenerationSizeMb: memoryMb, maxYoungGenerationSizeMb: Math.max(4, Math.floor(memoryMb / 8)), stackSizeMb: 4 },
@@ -75,6 +75,8 @@ export function createTemplates({ engine, views = null, root, timeoutMs = 1000, 
     ready = new Promise((resolve, reject) => {
       w.once('message', (m) => (m?.ready ? resolve() : reject(new Error('[lootless] templates: the worker did not start'))));
       w.once('error', reject);
+      // a worker that ends before it is ready (no error event: it exited) would leave every render waiting
+      w.once('exit', (code) => reject(new Error(`[lootless] templates: the worker exited before it started (code ${code})`)));
     });
     ready.catch(() => {});
     w.on('message', (m) => {
@@ -108,9 +110,10 @@ export function createTemplates({ engine, views = null, root, timeoutMs = 1000, 
       if (!worker) start();
       await ready;
     } catch (e) {
+      // the worker's error handler (stop) may have failed this render already
       const failed = current;
       current = null;
-      failed.reject(e);
+      failed?.reject(e);
       worker = null;
       return pump();
     }

@@ -145,6 +145,23 @@ describe('[templates] under lootless-start', () => {
     }
   });
 
+  // the realm of allow.codeGeneration guards Error.prepareStackTrace in every worker; the template worker could then
+  // not fix it, its own handlers swallowed the failure, and the render waited for ever (AUDITS #33)
+  test('with allow.worker and allow.codeGeneration together it renders, and does not wait for ever', { timeout: 60_000 }, async () => {
+    const p = project({
+      'lootless.policy.json': JSON.stringify({ version: 1, allow: { worker: { reason: 'templates in a sealed worker' }, codeGeneration: [{ package: 'ejs', reason: 'views' }] } }),
+      'main.js': `const timer = setTimeout(() => { console.log('still waiting'); process.exit(5); }, 20_000);
+        ${MAIN}
+        clearTimeout(timer);`,
+    });
+    try {
+      const r = await run(p, 'main.js');
+      assert.equal(r.out.trim(), '<h1>ok</h1>', r.err);
+    } finally {
+      rmSync(p, { recursive: true, force: true });
+    }
+  });
+
   test('with allow.worker it renders, and workers from strings or URLs stay refused from the first line', async () => {
     const p = project({
       'lootless.policy.json': JSON.stringify({ version: 1, allow: { worker: { reason: 'templates in a sealed worker' } } }),
