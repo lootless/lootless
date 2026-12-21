@@ -19,6 +19,7 @@
 //
 // Templates known when the app is built need none of this: lootless-build compiles them ahead of time. This is for
 // templates compiled at run time: a views folder without a build step, or templates that users write.
+import { leaves } from './paths.js';
 import { Worker } from 'node:worker_threads';
 import path from 'node:path';
 import { projectRoot } from './project.js';
@@ -153,7 +154,7 @@ export function createTemplates({ engine, views = null, root, timeoutMs = 1000, 
   const express = (file, data, callback) => {
     if (!viewsDir) return callback(new Error('[lootless] templates: no views folder'));
     const rel = path.relative(viewsDir, file);
-    if (rel.startsWith('..') || path.isAbsolute(rel)) return callback(new Error(`[lootless] templates: ${file} is outside the views folder`));
+    if (leaves(rel)) return callback(new Error(`[lootless] templates: ${file} is outside the views folder`));
     render(rel, data).then((html) => callback(null, html), callback);
   };
   const close = async () => {

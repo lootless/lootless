@@ -3,6 +3,17 @@ import { hmac, safeEqual } from './crypto.js';
 const NAME_RE = /^[A-Za-z0-9!#$%&'*+\-.^_`|~]{1,64}$/;
 const MAX_COOKIES = 100;
 
+// Spaces and tabs only, as RFC 6265 says. String.prototype.trim also drops other whitespace (a no-break space, a BOM),
+// which a browser keeps as part of the name: "\u00a0__Host-sid", set by a sibling subdomain (the browser does not see
+// the __Host- prefix), was read as __Host-sid.
+function trimSpace(s) {
+  let a = 0;
+  let b = s.length;
+  while (a < b && (s[a] === ' ' || s[a] === '\t')) a++;
+  while (b > a && (s[b - 1] === ' ' || s[b - 1] === '\t')) b--;
+  return s.slice(a, b);
+}
+
 /**
  * Defaults: HttpOnly, Secure, SameSite=Lax, Path=/, __Host- prefix (over HTTPS).
  * The __Host- prefix prevents subdomains from overwriting the cookie (cookie tossing).
@@ -41,10 +52,10 @@ export class Cookies {
     for (const part of header.split(';').slice(0, MAX_COOKIES)) {
       const eq = part.indexOf('=');
       if (eq < 1) continue;
-      const k = part.slice(0, eq).trim();
+      const k = trimSpace(part.slice(0, eq));
       if (this.#parsed.has(k)) continue; // first value wins
       try {
-        this.#parsed.set(k, decodeURIComponent(part.slice(eq + 1).trim()));
+        this.#parsed.set(k, decodeURIComponent(trimSpace(part.slice(eq + 1))));
       } catch {
         /* ignore invalid encoding */
       }

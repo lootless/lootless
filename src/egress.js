@@ -97,7 +97,8 @@ function groups(ip) {
 
 /**
  * The IPv4 address an IPv6 one carries, where the network reaches it through that IPv4: NAT64 (64:ff9b::/96),
- * IPv4-compatible (::/96), SIIT (::ffff:0:0/96), 6to4 (2002::/16), Teredo (2001::/32, the client's address).
+ * IPv4-compatible (::/96), SIIT (::ffff:0:0/96), 6to4 (2002::/16), Teredo (2001::/32, the client's address), ISATAP
+ * (an interface id of [0200:]0:5efe:a.b.c.d).
  */
 function embeddedIPv4(ip) {
   if (!net.isIPv6(ip)) return null;
@@ -107,6 +108,7 @@ function embeddedIPv4(ip) {
   if (g[0] === 0x64 && g[1] === 0xff9b && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) return v4(g[6], g[7]);
   if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && (g[5] === 0 || g[5] === 0xffff)) return v4(g[6], g[7]);
   if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0xffff && g[5] === 0) return v4(g[6], g[7]);
+  if ((g[4] === 0 || g[4] === 0x200) && g[5] === 0x5efe) return v4(g[6], g[7]); // ISATAP, under any prefix
   if (g[0] === 0x2002) return v4(g[1], g[2]);
   if (g[0] === 0x2001 && g[1] === 0) return v4(g[6] ^ 0xffff, g[7] ^ 0xffff);
   return null;
@@ -172,7 +174,12 @@ function makePolicy(allow, allowMetadata) {
     const inner = embeddedIPv4(ip);
     return inner !== null && PRIVATE.check(inner, 'ipv4');
   };
-  const always = (ip) => ALWAYS.check(ip, family(ip)) || (ip !== unmap(ip) && ALWAYS.check(unmap(ip), 'ipv4'));
+  const always = (ip) => {
+    if (ALWAYS.check(ip, family(ip)) || (ip !== unmap(ip) && ALWAYS.check(unmap(ip), 'ipv4'))) return true;
+    // the same address inside IPv6, in every form a translator reaches it through (SIIT and Teredo included)
+    const inner = embeddedIPv4(ip);
+    return inner !== null && ALWAYS.check(inner, 'ipv4');
+  };
   return {
     /** Before DNS: a reason to refuse, or null. IP literals are decided here; names are decided per resolved address. */
     host(host, port) {

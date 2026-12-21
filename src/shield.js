@@ -17,6 +17,7 @@
 import { pipeline } from 'node:stream';
 import { lockdown } from './lockdown.js';
 import http from 'node:http';
+import { onSocketClose } from './socket-close.js';
 import { RateLimiter, positiveInt, checkKeys, normalizeIp } from './ratelimit.js';
 
 const KEYS = new Set(['upstream', 'allowedHosts', 'env', 'trustProxy', 'rateLimit', 'limits', 'csrf', 'allowedOrigins', 'paths', 'pollutionGuard', 'hideErrors', 'headers', 'cookies', 'timeouts', 'onEvent', 'lockdown']);
@@ -83,6 +84,23 @@ function checkTarget(rawUrl, { maxUrl, allowSemicolon }) {
     if (seg === '' || bare === '.' || bare === '..' || /[\x00-\x1f\x7f]/.test(seg)) throw new Reject(400, 'Bad path', 'bad_path', 'dot or empty segment');
   }
   return q === -1 ? '' : rawUrl.slice(q + 1);
+}
+
+// A body is checked as UTF-8 text, so it must be what the app will read: in UTF-7, "+AF8AXw-proto+AF8AXw-" is
+// __proto__ to an app that honours the charset. The charsets accepted are those where an ASCII name, quote, or
+// backslash is the same bytes as in UTF-8 (so not UTF-7, UTF-16, or Shift_JIS).
+const CHARSETS = /^(utf-?8|(us-)?ascii|iso-8859-\d{1,2}|latin1|windows-125\d|euc-kr)$/i;
+
+/** Every charset the Content-Type mentions must be one of these, written plainly. */
+function checkCharset(type) {
+  const mentioned = type.match(/charset/gi)?.length ?? 0;
+  if (mentioned === 0) return;
+  let plain = 0;
+  for (const part of type.split(';').slice(1)) {
+    const m = /^[ \t]*charset[ \t]*=[ \t]*(?:"([^"\\]*)"|([^\s"]+))[ \t]*$/i.exec(part);
+    if (m && CHARSETS.test(m[1] ?? m[2])) plain++;
+  }
+  if (plain !== mentioned) throw new Reject(415, 'Unsupported charset', 'charset_rejected', type.slice(0, 80));
 }
 
 /** qs-style keys: a[__proto__][x], a.constructor.prototype, __proto__ */
@@ -351,6 +369,7 @@ export class Shield {
       if (this.#o.pollutionGuard && hasBody && encoding !== 'identity') throw new Reject(415, 'Encoded request bodies are not accepted', 'encoded_body_rejected', encoding.slice(0, 40));
       let body;
       if (inspect) {
+        checkCharset(type);
         body = await this.#readBody(req);
         if (body.length) {
           if (JSON_TYPE.test(media)) checkJson(body, this.#o.maxDepth);
@@ -365,6 +384,7 @@ export class Shield {
 
   #proxy(req, res, body) {
     return new Promise((resolve, reject) => {
+      if (res.destroyed) return resolve(); // the client left while its body was read: no events would come any more
       const up = http.request({
         ...this.#upstream,
         agent: this.#agent,
@@ -382,7 +402,38 @@ export class Shield {
       };
       up.on('timeout', () => fail(new Reject(504, 'Upstream timeout', 'upstream_timeout')));
       up.on('error', () => fail(new Reject(502, 'Bad gateway', 'upstream_unavailable')));
-      up.on('response', (ur) => {
+      // The client left before the upstream answered: give the upstream connection back now. Answering a closed response
+      // threw from the event handler (pipeline on a destroyed stream), which ended the process.
+      let answered = false;
+      const left = () => {
+        if (!answered) fail(new Reject(400, 'Bad request', 'client_aborted'));
+        else if (!res.writableFinished) {
+          // answered, and queued behind another response: without a socket yet, it emits nothing when destroyed
+          res.destroy();
+          up.destroy();
+          resolve();
+        }
+      };
+      const unwatch = onSocketClose(req.socket, left);
+      res.once('close', () => {
+        unwatch();
+        left();
+      });
+      // an upstream that ends without a response Shield can pass on (a 101 nobody asked for): not a request that waits
+      up.on('upgrade', (ur, socket) => {
+        socket.destroy();
+        fail(new Reject(502, 'Bad gateway', 'upstream_invalid'));
+      });
+      up.on('close', () => {
+        if (!answered) fail(new Reject(502, 'Bad gateway', 'upstream_unavailable'));
+      });
+      const respond = (ur) => {
+        if (failed || res.destroyed) {
+          ur.destroy();
+          if (!failed) fail(new Reject(400, 'Bad request', 'client_aborted'));
+          return;
+        }
+        answered = true;
         const status = ur.statusCode ?? 502;
         if (this.#o.hideErrors && status >= 500) {
           ur.resume();
@@ -403,6 +454,15 @@ export class Shield {
         // pipeline, not pipe: when the client goes away it destroys the upstream response too, so the socket goes back
         // (pipe left it paused forever; 256 aborted downloads exhausted the agent and stalled Shield)
         pipeline(ur, res, () => resolve());
+      };
+      up.on('response', (ur) => {
+        try {
+          respond(ur);
+        } catch {
+          // a status or header Node refuses to send (status 099): thrown from this handler, it ended the process
+          ur.destroy();
+          fail(new Reject(502, 'Bad gateway', 'upstream_invalid'));
+        }
       });
       if (body !== undefined) {
         up.end(body);

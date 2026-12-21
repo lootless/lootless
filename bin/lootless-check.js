@@ -18,6 +18,7 @@
 // `// lootless-ignore <rule>: <reason>`), 2 files that could not be read (reported, the rest still scanned).
 // Findings under a path and rule listed in the project's lootless.policy.json (check.ignore) are not reported; the
 // JSON output counts them.
+import { leaves } from '../src/paths.js';
 import { execFileSync } from 'node:child_process';
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
@@ -155,7 +156,7 @@ if (since) {
     const rootPaths = roots.filter((r) => existsSync(r)).map((r) => realpathSync.native(r));
     const under = (f, r) => {
       const rel = path.relative(r, f);
-      return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+      return rel === '' || !leaves(rel);
     };
     for (const f of diff.files) {
       if (!EXT.test(f) || !existsSync(f)) continue;
@@ -241,7 +242,7 @@ function policySince(dir, base, diff) {
   const sourcesDir = path.join(dir, SOURCES_DIR);
   for (const f of diff.files) {
     const rel = path.relative(sourcesDir, f);
-    if (rel.startsWith('..') || path.isAbsolute(rel) || !/^[0-9a-f]{64}\.txt$/.test(rel)) continue;
+    if (leaves(rel) || !/^[0-9a-f]{64}\.txt$/.test(rel)) continue;
     const h = rel.slice(0, 64);
     const state = lockAfter?.has(h) ? sourceOf(h, lockAfter.get(h)) : 'not in the lock';
     if (state !== 'ok') policy.widened.push({ section: SOURCES_DIR, says: `${SOURCES_DIR}/${rel} changed and ${state === 'not in the lock' ? 'is for no hash in the lock' : state === 'missing' ? 'is gone' : 'does not match its hash and package'}: do not read it as the source`, reason: '' });
