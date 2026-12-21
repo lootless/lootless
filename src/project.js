@@ -1,5 +1,6 @@
 // Where an app's code lives, shared by bin/lootless-start (what the app may read) and src/hostcheck.js (what it must
 // not be able to write).
+import { leaves } from './paths.js';
 import { existsSync as exists } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
@@ -41,7 +42,7 @@ export function codePaths(file) {
   const paths = new Set([root, file, path.join(root, 'package.json')]);
   for (let dir = path.dirname(file); ; dir = path.dirname(dir)) {
     paths.add(path.join(dir, 'node_modules'));
-    if (dir === root || path.dirname(dir) === dir || path.relative(root, dir).startsWith('..')) break;
+    if (dir === root || path.dirname(dir) === dir || leaves(path.relative(root, dir))) break;
   }
   return [...paths].filter((p) => existsSync(p));
 }

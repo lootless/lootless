@@ -225,6 +225,8 @@ export interface SandboxPoolOptions {
   idleMs?: number;
   /** Default 5000. */
   timeoutMs?: number;
+  /** How long a sandbox may take to load the handler module, before it is stopped. Default 60000. */
+  startTimeoutMs?: number;
   /** Default 262144. */
   maxMessageBytes?: number;
   /** Environment for the sandbox. Never put secrets here. */

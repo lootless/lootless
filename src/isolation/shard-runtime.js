@@ -88,12 +88,21 @@ function onCellMessage(cell, m) {
   if (!m || typeof m !== 'object') return;
   if (m.t === 'res' && cell.pending.has(m.id)) {
     cell.pending.delete(m.id);
-    send({ t: 'res', id: m.id, ok: m.ok === true, value: m.value, status: m.status, error: m.error });
+    // postMessage carries what JSON does not (a BigInt): thrown here, it ended the shard and every user's requests on it
+    try {
+      send({ t: 'res', id: m.id, ok: m.ok === true, value: m.value, status: m.status, error: m.error });
+    } catch {
+      send({ t: 'res', id: m.id, ok: false, status: 500 });
+    }
     if (cell.requests >= cfg.maxRequests && cell.pending.size === 0) destroy(cell, 'max_requests');
   } else if (m.t === 'call' && cell.pending.has(m.req)) {
     // attach the session from the shard's own assignment info, not from a value the cell claims; the app attaches the
     // capability for that request (capabilities never enter the shard)
-    send({ t: 'call', id: m.id, req: m.req, session: cell.session, op: m.op, args: m.args });
+    try {
+      send({ t: 'call', id: m.id, req: m.req, session: cell.session, op: m.op, args: m.args });
+    } catch {
+      cell.worker.postMessage({ t: 'ret', id: m.id, ok: false, status: 400, error: 'arguments are not JSON' });
+    }
   } else if (m.t === 'call') {
     cell.worker.postMessage({ t: 'ret', id: m.id, ok: false, status: 403, error: 'request_not_pending' });
   }

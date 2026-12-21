@@ -98,7 +98,8 @@ export function memoryKeyStore() {
       return m.get(sub);
     },
     replace: async (sub, wrapped) => void m.set(sub, wrapped),
-    delete: async (sub) => void m.delete(sub),
+    // only the key it was asked about: by now the user may have a new one
+    delete: async (sub, wrapped) => void ((wrapped === undefined || m.get(sub) === wrapped) && m.delete(sub)),
     entries: () => [...m.entries()],
   };
 }
@@ -302,6 +303,8 @@ function idOf(value, what) {
 
 // ───────── Key core: the only code that touches keys (in the key server, or in the app with local keys) ─────────
 
+const fingerprint = (key) => createHash('sha256').update(key).digest('base64url');
+
 class KeyCore {
   #keks = new Map();
   #current;
@@ -309,7 +312,11 @@ class KeyCore {
   #cache = new Map();
   #cacheMax;
   #cacheTtl;
-  /** hashes of wrapped keys deleted by forget(): copies cached by other app instances stop working at once */
+  /**
+   * Fingerprints of keys deleted by forget(): of the key itself, so that every wrapped copy stops working (cached by
+   * another app instance, or in a backup from before a KEK rotation, which wraps the same key in other bytes); of the
+   * wrapped text when it does not unwrap here.
+   */
   #forgotten = new Set();
 
   #signer;
@@ -420,16 +427,23 @@ class KeyCore {
   }
 
   forget(sub, wrapped = []) {
+    const mark = (key) => {
+      this.#forgotten.add(fingerprint(key));
+      if (this.#forgotten.size > MAX_FORGOTTEN) this.#forgotten.delete(this.#forgotten.values().next().value);
+    };
     this.#cache.delete(sub);
     for (const w of wrapped) {
       if (typeof w !== 'string') continue;
-      this.#forgotten.add(createHash('sha256').update(w).digest('base64url'));
-      if (this.#forgotten.size > MAX_FORGOTTEN) this.#forgotten.delete(this.#forgotten.values().next().value);
+      let key = w;
+      try {
+        key = this.#unwrap(sub, w).dek;
+      } catch {}
+      mark(key);
     }
   }
 
   #dek(sub, wrapped) {
-    if (typeof wrapped === 'string' && this.#forgotten.size > 0 && this.#forgotten.has(createHash('sha256').update(wrapped).digest('base64url'))) {
+    if (typeof wrapped === 'string' && this.#forgotten.size > 0 && this.#forgotten.has(fingerprint(wrapped))) {
       throw new VaultError('key_forgotten');
     }
     const hit = this.#cache.get(sub);
@@ -438,22 +452,26 @@ class KeyCore {
       this.#cache.set(sub, hit);
       return { dek: hit.dek };
     }
+    const { dek, kid } = this.#unwrap(sub, wrapped);
+    if (this.#forgotten.size > 0 && this.#forgotten.has(fingerprint(dek))) throw new VaultError('key_forgotten');
+    // Lazy rotation: hand back the key wrapped under the current KEK, for the store
+    const rewrapped = kid === this.#current ? undefined : this.#wrap(sub, dek);
+    this.#cache.delete(sub);
+    this.#cache.set(sub, { wrapped: rewrapped ?? wrapped, dek, until: Date.now() + this.#cacheTtl });
+    while (this.#cache.size > this.#cacheMax) this.#cache.delete(this.#cache.keys().next().value);
+    return { dek, rewrapped, from: rewrapped ? kid : undefined };
+  }
+
+  #unwrap(sub, wrapped) {
     const m = typeof wrapped === 'string' ? WRAPPED.exec(wrapped) : null;
     if (!m) throw new VaultError('malformed_key');
     const kek = this.#keks.get(m[1]);
     if (!kek) throw new VaultError('unknown_kek');
-    let dek;
     try {
-      dek = gcmOpen(kek, unb64(m[2]), unb64(m[3]), dekAad(m[1], sub));
+      return { dek: gcmOpen(kek, unb64(m[2]), unb64(m[3]), dekAad(m[1], sub)), kid: m[1] };
     } catch {
       throw new VaultError('key_unwrap_failed'); // a wrapped key copied from another user, or tampered
     }
-    // Lazy rotation: hand back the key wrapped under the current KEK, for the store
-    const rewrapped = m[1] === this.#current ? undefined : this.#wrap(sub, dek);
-    this.#cache.delete(sub);
-    this.#cache.set(sub, { wrapped: rewrapped ?? wrapped, dek, until: Date.now() + this.#cacheTtl });
-    while (this.#cache.size > this.#cacheMax) this.#cache.delete(this.#cache.keys().next().value);
-    return { dek, rewrapped, from: rewrapped ? m[1] : undefined };
   }
 
   #wrap(sub, dek) {
@@ -521,8 +539,9 @@ class Lane {
     return nonce;
   }
   seal(obj) {
+    const text = JSON.stringify(obj); // before the counter moves: what is not JSON would leave the two ends out of step
     const c = createCipheriv('aes-256-gcm', this.#key, this.#nonce());
-    return { c: b64(Buffer.concat([c.update(JSON.stringify(obj)), c.final(), c.getAuthTag()])) };
+    return { c: b64(Buffer.concat([c.update(text), c.final(), c.getAuthTag()])) };
   }
   open(frame) {
     if (typeof frame?.c !== 'string') throw new Error('plaintext frame');
@@ -913,12 +932,21 @@ export class Vault {
   async forget(sub) {
     const user = idOf(sub, 'user id');
     this.#generation++;
-    const wrapped = new Set([this.#cache.get(user)?.wrapped, await this.#store.get(user)].filter((w) => typeof w === 'string'));
+    const stored = await this.#store.get(user);
+    const wrapped = new Set([this.#cache.get(user)?.wrapped, stored].filter((w) => typeof w === 'string'));
     this.#cache.delete(user);
-    await this.#store.delete(user);
+    // The store first: a user who comes back meanwhile, on another instance, gets a new key that nothing here deletes
+    if (typeof stored === 'string') await this.#store.delete(user, stored);
+    try {
+      // The key server refuses this key from now on, so copies cached by other app instances stop working.
+      await this.#call('forget', { sub: user, wrapped: [...wrapped] });
+    } catch (e) {
+      // not refused yet: put the key back, so that a retry can name it (create keeps a new one, if there is one by now)
+      if (typeof stored === 'string') await this.#store.create(user, stored);
+      throw e;
+    }
     this.#cache.delete(user);
-    // The key server refuses these wrapped keys from now on, so copies cached by other app instances stop working.
-    await this.#call('forget', { sub: user, wrapped: [...wrapped] });
+    await this.#dropIfForgotten(user); // another instance may have re-wrapped the key meanwhile
     this.#onEvent({ type: 'vault_key_forgotten', sub: user });
   }
 
@@ -959,9 +987,17 @@ export class Vault {
       const { signer, signedAt, sig } = await this.#call('attest', { sub: user, field, recordId: rec, digest: envelopeDigest(prefix) });
       return `${prefix}.${signer}.${signedAt}.${sig}`;
     }
-    const generation = this.#generation;
-    const wrapped = await this.#wrapped(user, true);
-    const r = await this.#call('seal', { sub: user, wrapped, field, recordId: rec, value });
+    let generation = this.#generation;
+    let wrapped = await this.#wrapped(user, true);
+    let r;
+    try {
+      r = await this.#call('seal', { sub: user, wrapped, field, recordId: rec, value });
+    } catch (e) {
+      if (!(await this.#dropForgotten(user, wrapped, e))) throw e;
+      generation = this.#generation;
+      wrapped = await this.#wrapped(user, true); // the user is back after forget(): a new key
+      r = await this.#call('seal', { sub: user, wrapped, field, recordId: rec, value });
+    }
     await this.#after(user, r, generation);
     return r.envelope;
   }
@@ -976,9 +1012,37 @@ export class Vault {
       this.#onEvent({ type: 'vault_open_failed', reason: 'no_key', sub: user, field });
       throw new VaultError('no_key');
     }
-    const r = await this.#call('open', { sub: user, wrapped, field, recordId: rec, envelope });
+    let r;
+    try {
+      r = await this.#call('open', { sub: user, wrapped, field, recordId: rec, envelope });
+    } catch (e) {
+      await this.#dropForgotten(user, wrapped, e);
+      throw e;
+    }
     await this.#after(user, r, generation);
     return r.value;
+  }
+
+  /**
+   * The key server refused this key as forgotten: a copy cached here, or one another instance was writing (re-wrapped)
+   * while forget() ran. Drop it, from the store too if it is still the one there, so that it cannot come back.
+   */
+  async #dropForgotten(user, wrapped, e) {
+    if (!(e instanceof VaultError) || e.reason !== 'key_forgotten') return false;
+    this.#cache.delete(user);
+    if ((await this.#store.get(user)) === wrapped) await this.#store.delete(user, wrapped);
+    return true;
+  }
+
+  /** Ask the key server about the key now in the store, and delete that key if it was forgotten. */
+  async #dropIfForgotten(user) {
+    const wrapped = await this.#store.get(user);
+    if (typeof wrapped !== 'string') return;
+    try {
+      await this.#backend.call('rewrap', { sub: user, wrapped });
+    } catch (e) {
+      if (e instanceof VaultError && e.reason === 'key_forgotten') await this.#store.delete(user, wrapped);
+    }
   }
 
   /** Store a key the backend re-wrapped under the current KEK, unless forget() ran meanwhile (it would revive the key). */
@@ -986,7 +1050,9 @@ export class Vault {
     if (!r.rewrapped || generation !== this.#generation) return;
     await this.#store.replace(user, r.rewrapped);
     // forget() may have run while the store was writing: undo our write if it is still the one in place
-    if (generation !== this.#generation && (await this.#store.get(user)) === r.rewrapped) await this.#store.delete(user);
+    if (generation !== this.#generation && (await this.#store.get(user)) === r.rewrapped) await this.#store.delete(user, r.rewrapped);
+    // or in another instance: the key server knows (it would work again after a restart of the key server)
+    await this.#dropIfForgotten(user);
     this.#cache.delete(user);
     this.#onEvent({ type: 'vault_key_rewrapped', sub: user, from: r.from });
   }
