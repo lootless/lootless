@@ -185,7 +185,7 @@ Declared fields are encrypted with a key per user, and the keys live in a separa
 
 ## Shield: put Lootless in front of an existing app
 
-A hardening reverse proxy for apps you cannot rewrite, in any language: it strips headers only proxies should set, rejects path tricks, prototype-pollution keys, request smuggling, and cross-site state-changing requests, and hides 5xx bodies on the way back. `npx lootless-shield shield.json`. [docs/SHIELD.md](docs/SHIELD.md).
+A hardening reverse proxy for apps you cannot rewrite, in any language: it strips headers only proxies should set, rejects path tricks, prototype-pollution keys, request smuggling, and cross-site state-changing requests, and hides 5xx bodies on the way back. Declared routes take only what their schemas say (`routes`), without changing the app. `npx lootless-shield shield.json`. [docs/SHIELD.md](docs/SHIELD.md).
 
 ## Running
 

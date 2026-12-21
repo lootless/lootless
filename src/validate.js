@@ -13,6 +13,9 @@ export class ValidationError extends Error {
 
 const INVALID = Symbol('invalid');
 
+/** A field name as the least exact parsers compare it: without case (as Unicode folds it), "_", or "-" (user_name, userName). */
+export const foldName = (name) => name.toUpperCase().toLowerCase().replace(/[_-]/g, '');
+
 function issue(ctx, path, message) {
   ctx.issues.push({ path: path || '(root)', message });
   return INVALID;
@@ -75,7 +78,7 @@ function string({ min = 0, max = 1000, pattern, trim = true } = {}) {
   return new Schema((v, p, c) => {
     if (notArray(v, p, c)) return INVALID;
     if (typeof v !== 'string') return issue(c, p, 'expected string');
-    if (trim) v = v.trim();
+    if (trim && !c.asSent) v = v.trim();
     // NUL, and lone surrogates (not valid UTF-16: they break encodeURIComponent, cookies, and many encoders downstream)
     if (v.includes('\0') || !v.isWellFormed()) return issue(c, p, 'invalid characters');
     if (v.length < min) return issue(c, p, `must be at least ${min} characters`);
@@ -143,7 +146,8 @@ function object(shape, { unknown = 'reject' } = {}) {
   if (unknown !== 'reject' && unknown !== 'strip') throw new TypeError(`[lootless] s.object: unknown must be 'reject' or 'strip' (got ${JSON.stringify(unknown)})`);
   const entries = Object.entries(shape).map(([k, sch]) => [k, toSchema(sch)]);
   const keys = new Set(entries.map(([k]) => k));
-  return new Schema((v, p, c) => {
+  const folded = new Set(entries.map(([k]) => foldName(k)));
+  const schema = new Schema((v, p, c) => {
     if (typeof v !== 'object' || v === null || Array.isArray(v)) return issue(c, p, 'expected object');
     let bad = false;
     const out = {};
@@ -159,9 +163,20 @@ function object(shape, { unknown = 'reject' } = {}) {
           bad = true;
         }
       }
+    } else if (c.asSent) {
+      // unknown fields go on to the app, some of which read a field without its case (Go, .NET) or as user_name for
+      // userName (protobuf): not one that reads like a declared field
+      for (const k of Object.keys(v)) {
+        if (!keys.has(k) && folded.has(foldName(k))) {
+          issue(c, join(p, k.slice(0, 50)), 'reads like a declared field');
+          bad = true;
+        }
+      }
     }
     return bad ? INVALID : out;
   });
+  schema.fields = keys;
+  return schema;
 }
 
 const EMAIL = /^[^\s@<>()[\]\\,;:"]+@[^\s@<>()[\]\\,;:"]+\.[^\s@<>()[\]\\,;:"]+$/;
@@ -186,8 +201,9 @@ export function toSchema(x) {
   throw new TypeError(`[lootless] expected a schema (s.*) or an object shape (got ${x === null ? 'null' : typeof x})`);
 }
 
-export function validate(schema, value, { coerce = false } = {}) {
-  const ctx = { issues: [], coerce };
+/** asSent: check a value that goes on as it is (Shield), instead of the cleaned copy this returns: strings are not trimmed first. */
+export function validate(schema, value, { coerce = false, asSent = false } = {}) {
+  const ctx = { issues: [], coerce, asSent };
   const result = toSchema(schema)._run(value, '', ctx);
   if (ctx.issues.length) throw new ValidationError(ctx.issues.slice(0, 20));
   return result;

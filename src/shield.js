@@ -10,6 +10,7 @@
 // - request smuggling signals (Content-Length together with Transfer-Encoding), unknown methods, upgrades
 // - cross-site state-changing requests (Fetch Metadata and Origin), unknown Host headers (DNS rebinding)
 // - oversized bodies, slow clients, request floods
+// - what a declared route does not take, when `routes` declares some (src/shield-routes.js)
 // - upstream 5xx bodies (stack traces, SQL errors) are replaced; Server/X-Powered-By are removed; security headers and
 //   cookie attributes are added when the app does not set them
 // Shield is a filter in front of the app, not isolation: a bug the filter does not recognize still reaches the app.
@@ -18,10 +19,13 @@ import { pipeline } from 'node:stream';
 import { lockdown } from './lockdown.js';
 import http from 'node:http';
 import { onSocketClose } from './socket-close.js';
+import { ShieldRoutes } from './shield-routes.js';
+import { ValidationError } from './validate.js';
 import { RateLimiter, positiveInt, checkKeys, normalizeIp } from './ratelimit.js';
 export { MemoryStore } from './ratelimit.js';
+export { s } from './validate.js';
 
-const KEYS = new Set(['upstream', 'allowedHosts', 'env', 'trustProxy', 'rateLimit', 'limits', 'csrf', 'allowedOrigins', 'paths', 'pollutionGuard', 'hideErrors', 'headers', 'cookies', 'timeouts', 'onEvent', 'lockdown']);
+const KEYS = new Set(['upstream', 'allowedHosts', 'env', 'trustProxy', 'rateLimit', 'limits', 'csrf', 'allowedOrigins', 'paths', 'pollutionGuard', 'hideErrors', 'headers', 'cookies', 'timeouts', 'onEvent', 'lockdown', 'routes', 'routesMode', 'onlyDeclared']);
 const LIMIT_KEYS = new Set(['body', 'url', 'jsonDepth', 'queryParams']);
 const PATH_KEYS = new Set(['allowSemicolon']);
 const HEADER_KEYS = new Set(['frameOptions', 'hsts', 'referrerPolicy', 'csp', 'cspReportOnly']);
@@ -75,6 +79,8 @@ function parseUpstream(u) {
 /** Reject path manipulation instead of normalizing it: the app and Shield must never disagree about which path was asked for. */
 function checkTarget(rawUrl, { maxUrl, allowSemicolon }) {
   if (typeof rawUrl !== 'string' || !rawUrl.startsWith('/') || rawUrl.length > maxUrl) throw new Reject(400, 'Bad request target', 'bad_path');
+  // a request target has no fragment: an app that cuts it off (Express) would route /admin#x to /admin
+  if (rawUrl.includes('#')) throw new Reject(400, 'Bad path', 'bad_path', 'fragment');
   const q = rawUrl.indexOf('?');
   const rawPath = q === -1 ? rawUrl : rawUrl.slice(0, q);
   if (/%2f|%5c|%00/i.test(rawPath) || rawPath.includes('\\')) throw new Reject(400, 'Bad path', 'bad_path', 'encoded separator');
@@ -147,6 +153,7 @@ export class Shield {
   #upstream;
   #agent;
   #limiter;
+  #routes = null;
   #hosts;
   #origins;
   #onEvent;
@@ -209,6 +216,12 @@ export class Shield {
     };
     if (this.#o.csp !== undefined && (typeof this.#o.csp !== 'string' || /[\r\n]/.test(this.#o.csp))) throw new TypeError('[lootless] shield.headers.csp must be a single-line string');
     this.#limiter = options.rateLimit === false ? null : new RateLimiter(options.rateLimit ?? { max: 600 }, { scope: 'shield' });
+    if (options.routesMode !== undefined && options.routesMode !== 'enforce' && options.routesMode !== 'report') throw new TypeError("[lootless] shield.routesMode must be 'enforce' or 'report'");
+    if (options.onlyDeclared !== undefined && typeof options.onlyDeclared !== 'boolean') throw new TypeError('[lootless] shield.onlyDeclared must be a boolean');
+    if (options.routes === undefined && (options.routesMode !== undefined || options.onlyDeclared !== undefined)) throw new Error('[lootless] shield.routesMode and shield.onlyDeclared need shield.routes');
+    if (options.routes !== undefined) this.#routes = new ShieldRoutes(options.routes, { maxParams: this.#o.maxParams });
+    this.#o.routesReport = options.routesMode === 'report';
+    this.#o.onlyDeclared = options.onlyDeclared === true;
     if (options.onEvent !== undefined && typeof options.onEvent !== 'function') throw new TypeError('[lootless] shield.onEvent must be a function');
     this.#onEvent = options.onEvent ?? ((e) => process.stderr.write(`[lootless:shield] ${JSON.stringify(e)}\n`));
     this.#agent = new http.Agent({ keepAlive: true, maxSockets: 256 });
@@ -364,6 +377,41 @@ export class Shield {
     res.end(req.method === 'HEAD' ? undefined : body);
   }
 
+  /** The declared route of this request, its path parameters and query checked; null when there is none to check. */
+  #declared(req, hasBody) {
+    const found = this.#routes.match(req.method, req.url);
+    if (found?.preflight) {
+      this.#schema(req, found.preflight[0], () => this.#routes.checkPreflight(found.preflight, req.url, hasBody));
+      return null;
+    }
+    if (found?.route) {
+      this.#schema(req, found, () => this.#routes.checkTarget(found, req.url));
+      return found;
+    }
+    if (found?.spelling) this.#undeclared(req, 400, 'Bad path', `another spelling of ${found.spelling.name}`);
+    else if (found) this.#undeclared(req, 405, 'Method not allowed', `${found.methods.join(', ')} declared`);
+    else if (this.#o.onlyDeclared) this.#undeclared(req, 404, 'Not found', 'no such route');
+    return null;
+  }
+
+  #undeclared(req, status, message, detail) {
+    if (!this.#o.routesReport) throw new Reject(status, message, 'undeclared_route', detail);
+    this.#event('undeclared_route', req, `${detail} (report)`);
+  }
+
+  /** Run one check of a declared route: a refusal, or an event when only reporting. Issues name fields, never values. */
+  #schema(req, { route }, check) {
+    try {
+      return check();
+    } catch (e) {
+      if (!(e instanceof ValidationError)) throw e;
+      const detail = `${route.name}: ${e.issues.slice(0, 5).map((i) => `${i.path}: ${i.message}`).join('; ')}`.slice(0, 500);
+      if (!this.#o.routesReport) throw new Reject(400, 'Invalid request', 'schema_rejected', detail);
+      this.#event('schema_rejected', req, `${detail} (report)`);
+      return undefined;
+    }
+  }
+
   /** Request handler: usable with http.createServer, or mounted in an existing server. */
   handle = async (req, res) => {
     try {
@@ -388,15 +436,18 @@ export class Shield {
       // A compressed body cannot be inspected, and apps that inflate request bodies would parse what Shield never saw
       const encoding = String(req.headers['content-encoding'] ?? 'identity').trim().toLowerCase();
       if (this.#o.pollutionGuard && hasBody && encoding !== 'identity') throw new Reject(415, 'Encoded request bodies are not accepted', 'encoded_body_rejected', encoding.slice(0, 40));
+      const declared = this.#routes ? this.#declared(req, hasBody) : null;
+      const wanted = declared !== null && this.#schema(req, declared, () => this.#routes.needsBody(declared, { hasBody, type, encoding })) === true;
       let body;
+      if (inspect) checkCharset(type);
+      if (inspect || (wanted && hasBody)) body = await this.#readBody(req);
       if (inspect) {
-        checkCharset(type);
-        body = await this.#readBody(req);
         if (body.length) {
           if (JSON_TYPE.test(media)) checkJson(body, this.#o.maxDepth);
           else checkParams(body.toString('utf8'), this.#o.maxParams, 'form');
         }
       }
+      if (wanted) this.#schema(req, declared, () => this.#routes.checkBody(declared, body ?? null, type));
       await this.#proxy(req, res, body);
     } catch (err) {
       this.#deny(req, res, err);

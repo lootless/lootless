@@ -1,9 +1,9 @@
 // Type declarations for "lootless/shield" (src/shield.js). Hand-written; keep in sync with the runtime.
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
-import type { RateLimitOptions } from './index.js';
+import type { RateLimitOptions, Schema } from './index.js';
 
 export type { RateLimitOptions, RateLimitStore } from './index.js';
-export { MemoryStore } from './index.js';
+export { MemoryStore, s } from './index.js';
 
 export interface ShieldLimits {
   /** Body bytes. Default 1048576. */
@@ -54,6 +54,28 @@ export interface ShieldEvent {
   detail?: unknown;
 }
 
+/** A schema as JSON (shield.json). */
+export type ShieldJsonSchema = { optional?: boolean } & (
+  /** `pattern` must match the whole value. */
+  | { type: 'string'; min?: number; max?: number; pattern?: string }
+  | { type: 'int' | 'number'; min?: number; max?: number }
+  | { type: 'boolean' | 'email' | 'uuid' }
+  | { type: 'enum'; values: readonly (string | number | boolean)[] }
+  | { type: 'array'; items: ShieldSchema; min?: number; max?: number }
+  /** unknown: 'strip' lets undeclared fields pass to the app. Default 'reject'. */
+  | { type: 'object'; fields: { [field: string]: ShieldSchema }; unknown?: 'reject' | 'strip' }
+);
+export type ShieldSchema = Schema<any, any> | ShieldJsonSchema;
+
+export interface ShieldRoute {
+  /** The path's `:name` parameters. */
+  params?: { [name: string]: ShieldSchema };
+  /** Undeclared query parameters pass, unless one reads like a declared one (`id[$ne]`). */
+  query?: { [name: string]: ShieldSchema };
+  /** JSON or a form. Undeclared fields are refused. 'any': not checked. Without it, the route takes no body. */
+  body?: ShieldSchema | { [field: string]: ShieldSchema } | 'any';
+}
+
 export interface ShieldOptions {
   /** The app: a plain http://host:port URL, or { socketPath }. Required. */
   upstream: string | URL | { socketPath: string };
@@ -78,6 +100,12 @@ export interface ShieldOptions {
   headers?: ShieldHeaders;
   cookies?: ShieldCookies;
   timeouts?: ShieldTimeouts;
+  /** What each declared route takes, by method and path: `{ 'POST /api/users/:id': { params, query, body } }`. */
+  routes?: { [methodAndPath: string]: ShieldRoute };
+  /** 'report' logs what would be refused, and passes it. Default 'enforce'. */
+  routesMode?: 'enforce' | 'report';
+  /** Refuse paths that `routes` does not declare (404). Default false. */
+  onlyDeclared?: boolean;
   /** Default: JSON lines on stderr. */
   onEvent?: (event: ShieldEvent) => void;
   /** Lock the process down when Shield listens (default outside development). `false` when Shield shares the process with other code. */
