@@ -29,6 +29,7 @@
 // outside the project. The V8 flag stops eval and Function; lockdown() (app.listen) refuses Module._compile on strings
 // and code from writable directories, which it learns from LOOTLESS_WRITABLE, and makes new vm contexts refuse eval and
 // Function too (Node allows them in every new context, whatever the flag). vm itself is not refused: lootless-check finds it.
+import { leaves } from '../src/paths.js';
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
@@ -137,7 +138,7 @@ if (realm) {
 
 const root = rootOption ?? projectRoot(main);
 if (isTop(root)) fail(`refusing ${root} as the project root (it would open everything below it); pass --root`);
-if (path.relative(root, main).startsWith('..')) fail(`${main} is outside the project root ${root}`);
+if (leaves(path.relative(root, main))) fail(`${main} is outside the project root ${root}`);
 // lootless itself may be installed outside the project (a linked or global install): it must stay readable
 const lootless = realpathSync.native(fileURLToPath(new URL('..', import.meta.url)));
 process.stderr.write(`[lootless-start] project root (readable): ${root}${writes.length ? `; writable: ${writes.join(', ')}` : ''}${policy ? `; policy: ${policy.file}` : ''}\n`);

@@ -8,6 +8,7 @@
 // worker threads started, strings turned into code (Function, eval), __proto__ used, and outbound TCP and UDP
 // destinations. Lines go to lootless-start on a pipe, each with the run's key (taken out of the environment here,
 // before the app's first line), and lootless-start writes the proposal.
+import { leaves } from './paths.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
@@ -74,7 +75,7 @@ export function installLearning({ fd, key, root }) {
       const pkg = packageFromPath(file);
       if (pkg) return { package: pkg };
       const rel = path.relative(root, file);
-      return { file: rel.startsWith('..') || path.isAbsolute(rel) ? file : rel.split(path.sep).join('/'), line: s.getLineNumber?.() ?? null };
+      return { file: leaves(rel) ? file : rel.split(path.sep).join('/'), line: s.getLineNumber?.() ?? null };
     }
     return { file: '(unknown)', line: null };
   };
@@ -123,7 +124,7 @@ export function installLearning({ fd, key, root }) {
   };
   const outside = (p) => {
     const rel = path.relative(root, p);
-    return rel.startsWith('..') || path.isAbsolute(rel);
+    return leaves(rel);
   };
   const write = (p) => {
     const abs = asPath(p);

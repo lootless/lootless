@@ -6,6 +6,7 @@
 // that marks *.js binary, or a diff driver, would otherwise hide every line). It fails closed: a file git lists as
 // changed whose lines could not be read counts as changed in full, and a renamed file is new code (where it came from
 // may never have been scanned).
+import { leaves } from './paths.js';
 import { execFileSync } from 'node:child_process';
 import { realpathSync } from 'node:fs';
 import path from 'node:path';
@@ -135,7 +136,7 @@ export function changedSince(dir, ref) {
       } catch {
         return true;
       }
-      if (rel.startsWith('..') || path.isAbsolute(rel)) return true;
+      if (leaves(rel)) return true;
       rel = rel.split(path.sep).join('/');
       if (!tracked.has(rel)) return true;
       const lines = changed.get(rel);

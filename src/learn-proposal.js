@@ -4,6 +4,7 @@
 // Every entry has the reason "TODO ...", which the policy refuses until it is replaced, and evidence: where each use
 // came from, and whether it happened while a request was handled (then a request may have chosen it: a path or a
 // destination taken from input belongs in no policy).
+import { leaves } from './paths.js';
 import { readdirSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { packageFromPath } from './hints.js';
@@ -37,7 +38,7 @@ const LOOPBACK = /^(localhost|127\.\d+\.\d+\.\d+|\[?::1\]?)(:|$)/i;
 
 const inside = (p, d) => {
   const rel = path.relative(d, p);
-  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+  return rel === '' || !leaves(rel);
 };
 const where = (from) => (from.package ? `package ${from.package}` : `${from.file}${from.line ? `:${from.line}` : ''}`);
 

@@ -62,8 +62,10 @@ export class SecureChannel {
   /** Encrypt a message into a frame for process.send / child.send. */
   seal(message) {
     if (!this.established) throw new ChannelError('not established');
+    // before the counter moves: a message that does not become JSON (a BigInt) would leave the two ends out of step
+    const text = JSON.stringify(message);
     const cipher = createCipheriv('aes-256-gcm', this.#tx, SecureChannel.#nonce(this.#txCount++));
-    const ct = Buffer.concat([cipher.update(JSON.stringify(message), 'utf8'), cipher.final(), cipher.getAuthTag()]);
+    const ct = Buffer.concat([cipher.update(text, 'utf8'), cipher.final(), cipher.getAuthTag()]);
     return { t: 'x', c: ct.toString('base64') };
   }
 

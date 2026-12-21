@@ -1,5 +1,6 @@
 import { pipeline } from 'node:stream/promises';
 import { createReadStream } from 'node:fs';
+import { onSocketClose } from './socket-close.js';
 import { realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { HttpError } from './errors.js';
@@ -78,10 +79,21 @@ export async function serveStatic(ctx, root, segments) {
     return;
   }
   // pipeline closes the file when the client goes away (pipe left one descriptor open per aborted download)
+  let unwatch;
+  const left = new Promise((_, reject) => {
+    unwatch = onSocketClose(ctx.req.socket, () => {
+      stream.destroy();
+      reject(new Error('the client left'));
+    });
+  });
   try {
-    await pipeline(stream, res);
+    await Promise.race([pipeline(stream, res), left]);
   } catch (e) {
+    // a client that left while the file was being opened: pipeline refuses the closed response, and leaves the file open
+    stream.destroy();
     if (!res.headersSent) throw e;
     res.destroy();
+  } finally {
+    unwatch();
   }
 }

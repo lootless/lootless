@@ -13,7 +13,7 @@ import { remoteLauncher } from './remote.js';
 
 const RUNTIME = fileURLToPath(new URL('./runtime.js', import.meta.url));
 const SRC_DIR = fileURLToPath(new URL('..', import.meta.url));
-const POOL_KEYS = new Set(['module', 'allowRead', 'size', 'maxRequests', 'idleMs', 'timeoutMs', 'maxMessageBytes', 'env', 'memoryLimitMb', 'logBytes', 'log', 'remote', 'unsafeLocal']);
+const POOL_KEYS = new Set(['module', 'allowRead', 'size', 'maxRequests', 'idleMs', 'timeoutMs', 'startTimeoutMs', 'maxMessageBytes', 'env', 'memoryLimitMb', 'logBytes', 'log', 'remote', 'unsafeLocal']);
 let sandboxSeq = 0;
 
 export class SandboxPool {
@@ -58,6 +58,8 @@ export class SandboxPool {
       maxRequests: int('maxRequests', options.maxRequests ?? 1_000, '1000'),
       idleMs: int('idleMs', options.idleMs ?? 300_000, '300_000'),
       timeoutMs: int('timeoutMs', options.timeoutMs ?? 5_000, '5000'),
+      // how long a sandbox may take to load the handler module
+      startTimeoutMs: int('startTimeoutMs', options.startTimeoutMs ?? 60_000, '60_000'),
       maxMessageBytes: int('maxMessageBytes', options.maxMessageBytes ?? 256 * 1024, '256 * 1024'),
       env: { ...minimalEnv(), ...(options.env ?? {}) },
       // Heap cap so a compromised sandbox cannot allocate unbounded memory and OOM the host.
@@ -136,7 +138,9 @@ export class SandboxPool {
         });
     const sb = { id: ++sandboxSeq, child, session: null, requests: 0, lastUsed: Date.now(), pending: new Map(), dead: false, logLeft: this.#opts.logBytes };
     for (const stream of [child.stdout, child.stderr]) stream.on('data', (chunk) => this.#log(sb, chunk));
+    let startFailed;
     sb.ready = new Promise((resolve, reject) => {
+      startFailed = reject;
       const onMsg = (m) => {
         if (m?.t === 'ready') {
           child.off('message', onMsg);
@@ -146,9 +150,22 @@ export class SandboxPool {
       child.on('message', onMsg);
       child.once('exit', (code) => reject(new Error(`sandbox exited during startup (code ${code})`)));
     });
+    // a handler module whose top-level await never settles: requests assigned to it would wait for ever
+    const startTimer = setTimeout(() => {
+      this.#opts.log(`[sandbox#${sb.id}] did not start within ${this.#opts.startTimeoutMs}ms (pool.startTimeoutMs): stopped`);
+      this.#kill(sb);
+      // not left to its exit event, which a sandbox host that hangs never sends
+      startFailed(new Error('sandbox did not start in time'));
+      this.#onExit(sb);
+    }, this.#opts.startTimeoutMs);
+    startTimer.unref();
     sb.ready.then(() => {
+      clearTimeout(startTimer);
       this.#startFailures = 0;
-    }, () => this.#startFailed());
+    }, () => {
+      clearTimeout(startTimer);
+      this.#startFailed();
+    });
     child.on('message', (m) => this.#onMessage(sb, m));
     child.on('exit', () => this.#onExit(sb));
     child.on('error', () => this.#kill(sb));
@@ -205,7 +222,11 @@ export class SandboxPool {
     if (this.#closed) throw new HttpError(503, 'Service unavailable');
     if (Date.now() < this.#backoffUntil && !this.#bySession.get(session)) throw new HttpError(503, 'Service unavailable');
     const sb = this.#acquire(session);
-    await sb.ready;
+    try {
+      await sb.ready;
+    } catch {
+      throw new HttpError(503, 'Service unavailable'); // it did not start (the log says why)
+    }
     // the token lives as long as the request may (a broker call after a slow step must not find it expired)
     const cap = this.#issue({ sub: user.id, sid: session, ops, aud: 'data-broker', ttlMs: this.#opts.timeoutMs + 1_000 });
     const id = ++this.#reqSeq;
@@ -257,7 +278,17 @@ export class SandboxPool {
         const status = Number.isInteger(e?.status) ? e.status : 500;
         reply = { t: 'ret', id: m.id, ok: false, status, error: status < 500 ? e.reason ?? 'denied' : 'internal error' };
       }
-      if (!sb.dead) sb.child.send(reply);
+      if (sb.dead) return;
+      try {
+        sb.child.send(reply);
+      } catch (e) {
+        // what the op returned does not become JSON (a BigInt from a database driver, a cycle): thrown from this handler
+        // it ended the app's process
+        this.#opts.log(`[lootless] broker op ${sanitizeLogText(String(m.op)).slice(0, 100)}: its result cannot be sent to the sandbox (${sanitizeLogText(String(e?.message)).slice(0, 200)})`);
+        try {
+          sb.child.send({ t: 'ret', id: m.id, ok: false, status: 500, error: 'internal error' });
+        } catch {}
+      }
     }
   }
 

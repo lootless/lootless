@@ -218,6 +218,8 @@ class RemoteChild extends EventEmitter {
   kill() {
     if (this.connected) writeFrame(this.#socket, { t: 'k' });
     this.#socket.end();
+    // a host that hangs never closes its side
+    setTimeout(() => this.#exit(null, 'SIGKILL'), 2_000).unref();
     return true;
   }
 

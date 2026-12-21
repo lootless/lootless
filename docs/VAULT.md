@@ -20,7 +20,7 @@ import { createVault } from 'lootless/vault';
 
 const vault = createVault({
   remote: { socketPath: '/run/lootless/keyd.sock', token: process.env.VAULT_TOKEN },
-  store: userKeyStore,                                    // get / create / replace / delete wrapped user keys (your DB)
+  store: userKeyStore,                                    // get / create / replace / delete(user, wrapped) wrapped user keys (your DB); delete only if the key is still `wrapped`
 });
 const iso = createIsolation({ vault });
 
