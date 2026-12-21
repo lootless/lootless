@@ -269,4 +269,27 @@ describe('[vm guard] under lootless-start', () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  // Node 22's internal/util takes another realm's global with vm.runInNewContext('this') when a web stream closes (a
+  // fetch with a string body): Node's own fixed call passes, and the same source from the app is still the app's
+  test('Node\'s own fixed vm calls pass: fetch sends a body', async () => {
+    const dir = project({ 'lootless.policy.json': { version: 1 }, 'app.mjs': PROBE(`
+      const http = await import('node:http');
+      const server = http.createServer((q, res) => { q.resume(); q.on('end', () => res.end('hello')); }).listen(0, '127.0.0.1');
+      await new Promise((resolve) => server.once('listening', resolve));
+      try {
+        const res = await fetch('http://127.0.0.1:' + server.address().port + '/', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{"a":1}' });
+        out.body = await res.text();
+      } catch (e) {
+        out.body = 'error: ' + (e.cause?.message ?? e.message).split('\\n')[0];
+      }
+      server.close();
+      out.appThis = r(() => require('node:vm').runInNewContext('this'));`) });
+    try {
+      assert.deepEqual(outOf(await start(dir, ['app.mjs'])), { body: 'hello', appThis: 'refused' });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
+

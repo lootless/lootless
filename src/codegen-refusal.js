@@ -274,6 +274,7 @@ function filesFromText(fn) {
  */
 function vmCaller(fn) {
   let repl = false;
+  let node = null; // the Node module that called vm, when the call came from Node itself
   try {
     const sites = rawSitesAbove(fn, 24);
     const files = [];
@@ -285,7 +286,11 @@ function vmCaller(fn) {
     for (let i = 0; i < files.length; i++) {
       const f = files[i];
       if (typeof f === 'string' && (StringPrototypeStartsWith(f, 'node:repl') || StringPrototypeStartsWith(f, 'node:internal/repl'))) repl = true;
-      if (typeof f !== 'string' || StringPrototypeStartsWith(f, 'node:') || !(StringPrototypeIncludes(f, '/') || StringPrototypeIncludes(f, '\\'))) continue;
+      if (typeof f === 'string' && StringPrototypeStartsWith(f, 'node:')) {
+        if (node === null) node = f;
+        continue;
+      }
+      if (typeof f !== 'string' || !(StringPrototypeIncludes(f, '/') || StringPrototypeIncludes(f, '\\'))) continue;
       if (StringPrototypeStartsWith(f, SRC_DIR)) {
         if (isOwn(f, SRC_DIR)) return { own: true, file: f, repl };
         continue;
@@ -295,10 +300,10 @@ function vmCaller(fn) {
         if (isOwn(f, dirOf(f)) && realOwn(f)) return { own: true, file: f, repl };
         continue;
       }
-      return { own: false, file: f, repl };
+      return { own: false, file: f, repl, node };
     }
   } catch {}
-  return { own: false, file: null, repl };
+  return { own: false, file: null, repl, node };
 }
 
 /** A file of another copy of Lootless that is there, under the name the stack gives (src/<name> of the package). */
@@ -320,6 +325,15 @@ function vmMessage(kind, file) {
     SEE.codegen,
   );
 }
+
+// Node's own calls of vm with a fixed source: Node 22's internal/util takes another realm's global with
+// runInNewContext('this') (web streams use it). Only these, from that module, are passed; a REPL is not one of them
+const NODE_FIXED = [['node:internal/util', 'this']];
+const nodeFixed = (node, args) => {
+  if (node === null || args.length !== 1) return false;
+  for (let i = 0; i < NODE_FIXED.length; i++) if (node === NODE_FIXED[i][0] && args[0] === NODE_FIXED[i][1]) return true;
+  return false;
+};
 
 // "//# sourceURL=name" (or //@) in a source names its frames: a source checked against the lock may not take the name of
 // a file whose frames are trusted
@@ -369,7 +383,7 @@ export function guardVm(decide = null, options = {}) {
   /** Check a call; returns the options to pass on (read once), or throws the refusal. */
   const gate = (kind, args, opts, fn) => {
     const caller = vmCaller(fn);
-    if (caller.own) return opts;
+    if (caller.own || (!caller.repl && nodeFixed(caller.node, args))) return opts;
     const trusted = caller.file !== null && trustedName(caller.file) && !(StringPrototypeStartsWith(caller.file, SRC_DIR) || packageOfFile(caller.file) === 'lootless');
     // options vm reads, read once: a getter answers only here
     let pass = opts;
