@@ -248,6 +248,10 @@ test('rate limits group IPv6 clients by /64 (internal audit, 2026-12-18)', async
   assert.equal(rateKey('2001:db8:1:2:aaaa::1'), rateKey('2001:db8:1:2:ffff:ffff:ffff:ffff'));
   assert.notEqual(rateKey('2001:db8:1:2::1'), rateKey('2001:db8:1:3::1'));
   assert.equal(rateKey('::ffff:10.0.0.1'), '10.0.0.1');
+  // independent audit of PR #51: a dotted IPv4 tail is two groups, and a mapped address is its IPv4 client in any spelling
+  assert.equal(rateKey('1::2:3:4:5:6.7.8.9'), rateKey('1:0:2:3:4:5:6.7.8.9'));
+  assert.equal(rateKey('a::b:c:d:e:1.2.3.4'), rateKey('a:0:b:c:d:e:1.2.3.4'));
+  for (const spelling of ['::ffff:a00:1', '::FFFF:0a00:0001', '0:0:0:0:0:ffff:10.0.0.1', '::0:ffff:a00:1', '::ffff:10.0.0.1%1']) assert.equal(rateKey(spelling), '10.0.0.1', spelling);
   const limiter = new RateLimiter({ max: 3 });
   const results = [];
   for (let i = 0; i < 5; i++) results.push(limiter.hit(`2001:db8:1:2::${(i + 1).toString(16)}`).ok);

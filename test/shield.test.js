@@ -281,6 +281,29 @@ describe('shield: upstream failures and config', () => {
     }
   });
 
+  test('rate limiting groups IPv6 clients by /64, however the proxy writes the address', async () => {
+    const up = http.createServer((q, r) => r.end('ok'));
+    await new Promise((r) => up.listen(0, '127.0.0.1', r));
+    const s = await createShield({ upstream: `http://127.0.0.1:${up.address().port}`, env: 'test', trustProxy: true, rateLimit: { max: 3 }, onEvent: () => {} }).listen(0, '127.0.0.1');
+    const from = async (xff) => (await request(s.address().port, 'GET', '/', { headers: { host: 'localhost', 'x-forwarded-for': xff } })).status;
+    try {
+      // four addresses in 2001:db8:1:2::/64, spelled four ways: one client, so the fourth request is limited
+      const one = ['2001:db8:1:2::1', '2001:DB8:1:2:ffff:ffff:ffff:ffff', '[2001:0db8:0001:0002::abcd]:443', '2001:db8:1:2::9%eth0'];
+      const codes = [];
+      for (const ip of one) codes.push(await from(`203.0.113.9, ${ip}`));
+      assert.deepEqual(codes, [200, 200, 200, 429]);
+      // the next /64 is another client
+      assert.equal(await from('2001:db8:1:3::1'), 200);
+      // an IPv4-mapped address is its IPv4 client, in dotted or hex form
+      const mapped = [];
+      for (const ip of ['10.0.0.1', '::ffff:10.0.0.1', '::ffff:a00:1', '::FFFF:0a00:0001']) mapped.push(await from(ip));
+      assert.deepEqual(mapped, [200, 200, 200, 429]);
+    } finally {
+      await new Promise((r) => s.close(r));
+      await new Promise((r) => up.close(r));
+    }
+  });
+
   test('configuration fails closed', () => {
     assert.throws(() => createShield({ upstream: 'http://127.0.0.1:1', env: 'production' }), /allowedHosts/);
     assert.throws(() => createShield({ upstream: 'http://127.0.0.1:1', env: 'test', pollutonGuard: false }), /unknown option/);

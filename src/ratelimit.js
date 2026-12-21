@@ -33,14 +33,21 @@ export function normalizeIp(value) {
 
 export function rateKey(ip) {
   const s = String(ip).split('%')[0];
-  const mapped = s.match(/^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i);
-  if (mapped) return mapped[1];
   if (!s.includes(':')) return s;
+  // Expand to eight 16-bit groups first, so every spelling of one address (compressed or not, with a dotted IPv4 tail
+  // counting as two groups) gives one key.
+  const groups = (part) => part ? part.split(':').flatMap((g) => {
+    if (!g.includes('.')) return [parseInt(g, 16) || 0];
+    const [a, b, c, d] = g.split('.').map(Number);
+    return [(a << 8) | b, (c << 8) | d];
+  }) : [];
   const [head, tail] = s.split('::');
-  const h = head ? head.split(':') : [];
-  const t = tail ? tail.split(':') : [];
-  const groups = tail === undefined ? h : [...h, ...Array(Math.max(0, 8 - h.length - t.length)).fill('0'), ...t];
-  return `${groups.slice(0, 4).map((g) => (parseInt(g, 16) || 0).toString(16)).join(':')}::/64`;
+  const h = groups(head);
+  const t = groups(tail);
+  const g = tail === undefined ? h : [...h, ...Array(Math.max(0, 8 - h.length - t.length)).fill(0), ...t];
+  // an IPv4-mapped address (::ffff:0:0/96) is its IPv4 client, however it is written
+  if (g.slice(0, 5).every((x) => x === 0) && g[5] === 0xffff) return `${g[6] >> 8}.${g[6] & 255}.${g[7] >> 8}.${g[7] & 255}`;
+  return `${g.slice(0, 4).map((x) => x.toString(16)).join(':')}::/64`;
 }
 
 export class RateLimiter {
