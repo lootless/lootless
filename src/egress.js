@@ -2,10 +2,13 @@
 //
 // SSRF turns the app into a client the attacker steers: a URL from input (a webhook, an avatar URL, a PDF renderer) is
 // pointed at the cloud metadata service (169.254.169.254 hands out the machine's credentials) or at internal services.
-// Outbound TCP connections of the main thread, whatever the client (fetch, http.request, axios, got, WebSocket, a database
-// driver), go through net.Socket.prototype.connect: egress checks the destination there. Not covered: worker threads
-// (each has its own net), child processes (a headless browser, curl, ImageMagick), and the target behind an HTTP proxy
-// (the proxy's address is what gets checked).
+// Outbound TCP connections, whatever the client (fetch, http.request, axios, got, WebSocket, a database driver), go
+// through net.Socket.prototype.connect: egress checks the destination there. Worker threads have a net of their own:
+// a worker created after the guard gets it, with the same options, before its first line runs (below). Not covered:
+// workers created before the guard, or from a Worker reference taken before it (under lootless-start with a policy, a
+// worker is guarded from its first line in any case; the main thread's connect is fixed in place, Worker only once
+// lockdown wraps it), child processes (a headless browser, curl, ImageMagick), and the target behind an HTTP proxy (the proxy's
+// address is what gets checked).
 //
 // The address checked is the one the socket connects to: host names are checked after DNS resolution, in the lookup
 // the socket itself uses, so a name that resolves to a forbidden address (including DNS rebinding, and numeric forms
@@ -27,9 +30,13 @@
 import { withHint, SEE, FIX_LINE } from './hints.js';
 import { parseEgressEntry } from './egress-entry.js';
 import { appPolicy } from './policy.js';
+import { carryEgress, workersGuarded } from './worker-guard.js';
 import net from 'node:net';
 import dns from 'node:dns';
 import dgram from 'node:dgram';
+import { isMainThread } from 'node:worker_threads';
+import { fileURLToPath } from 'node:url';
+import nodeModule from 'node:module';
 
 const ALWAYS = new net.BlockList();
 ALWAYS.addSubnet('169.254.0.0', 16, 'ipv4'); // link-local, AWS/GCP/Azure/OCI metadata
@@ -106,6 +113,15 @@ function embeddedIPv4(ip) {
 }
 
 let state = null;
+let carriedHere = false; // this worker's guard came from its creator (guardWorkerEgress)
+// Callbacks run inside DNS callbacks: an exception there would crash the process
+const safely = (f, ...a) => {
+  try {
+    f(...a);
+  } catch {
+    /* a reporting failure must not take the process down */
+  }
+};
 
 const family = (ip) => (net.isIPv6(ip) ? 'ipv6' : 'ipv4');
 /** ::ffff:a.b.c.d (and its hex form) → a.b.c.d */
@@ -183,7 +199,7 @@ function makePolicy(allow, allowMetadata) {
 }
 
 /**
- * Check the outbound TCP connections of this thread from now on (not worker threads or child processes). mode 'enforce' refuses (the socket fails with
+ * Check the outbound TCP and UDP connections of this thread and of worker threads created from now on (not child processes). mode 'enforce' refuses (the socket fails with
  * ERR_LOOTLESS_EGRESS), 'report' logs. onRefused({ host, address, port, reason }) is called either way.
  * Idempotent; a second call with other options throws.
  */
@@ -196,21 +212,23 @@ export function guardEgress({ allow, allowMetadata = false, mode = 'enforce', lo
     allow = declared.egress?.map((e) => e.to);
     allowMetadata = declared.egressMetadata !== null;
   }
+  install({ allow, allowMetadata, mode, log, onRefused, policyFile });
+}
+
+function install({ allow, allowMetadata, mode, log, onRefused, policyFile }) {
   const wanted = JSON.stringify({ allow: allow ?? null, allowMetadata, mode });
   if (state) {
-    if (state !== wanted) throw new Error('[lootless] egress already guarded with other options');
-    return;
+    if (state === wanted) return;
+    // a worker keeps the guard its creator gave it: the app's own call in the worker (createApp().listen()) changes nothing
+    if (carriedHere) {
+      safely(log, withHint('[lootless] egress: this worker keeps the egress guard of the thread that created it; the options given here are not applied', 'set egress options where the main thread sets them (createApp, or lootless.policy.json)', SEE.egress));
+      return;
+    }
+    throw new Error('[lootless] egress already guarded with other options');
   }
+  if (!workersCarriable()) throw new Error('[lootless] egress: worker_threads.Worker is fixed in place by something else, so workers could not be given the guard');
   const policy = makePolicy(allow, allowMetadata);
 
-  // Callbacks run inside DNS callbacks: an exception there would crash the process
-  const safely = (f, ...a) => {
-    try {
-      f(...a);
-    } catch {
-      /* a reporting failure must not take the process down */
-    }
-  };
   const refuse = (socket, info) => {
     safely(onRefused, info);
     const what = `${info.host}${info.address && info.address !== info.host ? ` (${info.address})` : ''}:${info.port}`;
@@ -302,6 +320,89 @@ export function guardEgress({ allow, allowMetadata = false, mode = 'enforce', lo
   });
   guardUdp(policy, refuse);
   state = wanted;
+  carryToWorkers(JSON.stringify({ allow: allow ?? null, allowMetadata, mode, policy: Boolean(policyFile) }), mode, (line) => safely(log, line));
+}
+
+// Worker threads: a worker created from now on starts with this guard, these options, before its first line. Under
+// lootless-start's worker guard (src/worker-guard.js), which keeps workers on the process's flags and preload, the
+// options go in the worker's environment (LOOTLESS_EGRESS) and the preload installs them. Otherwise the worker's env
+// gets them too, with this guard's worker entry as a --require in its NODE_OPTIONS: Node reads a worker's NODE_OPTIONS
+// from an env object and keeps the inherited execArgv as it is, and runs --require (not --import) for eval workers as
+// well. execArgv is left alone: a worker given execArgv no longer inherits, and Node refuses process-wide flags there.
+// A worker with SHARE_ENV cannot be given the entry (Node does not read its NODE_OPTIONS): refused, as lockdown does.
+// Node's worker tests run against this (test/node-conformance).
+const WORKER_ENTRY = fileURLToPath(new URL('./egress-worker.cjs', import.meta.url));
+// NODE_OPTIONS quoting: inside double quotes, a backslash escapes the next character
+const WORKER_REQUIRE = `--require "${WORKER_ENTRY.replace(/[\\"]/g, '\\$&')}"`;
+/** NODE_OPTIONS without the guard's entry (the worker entry removes itself; a worker's own workers add it again). */
+export function withoutEntry(nodeOptions) {
+  return String(nodeOptions).split(WORKER_REQUIRE).join('').trim();
+}
+function carryToWorkers(carried, mode, log) {
+  const workerThreads = process.getBuiltinModule('node:worker_threads');
+  // a worker's options (a plain copy, read once), with the entry and the options added to its env
+  const withEntry = (opts) => {
+    if (opts.env === workerThreads.SHARE_ENV) {
+      const what = 'a worker sharing the environment (SHARE_ENV) cannot be given the egress guard';
+      const fix = 'leave env out, or pass an object (env: { ...process.env })';
+      if (mode === 'enforce') throw Object.assign(new Error(withHint(`[lootless] egress: ${what}`, fix, SEE.egress)), { code: 'ERR_LOOTLESS_EGRESS' });
+      log(withHint(`[lootless] egress (report mode): ${what}; in enforce mode it is refused`, fix, SEE.egress));
+      return opts;
+    }
+    const source = opts.env === undefined || opts.env === null ? process.env : opts.env;
+    if (typeof source !== 'object') return opts; // Node refuses it, with its own error
+    const env = {};
+    for (const [k, v] of Object.entries(source)) env[k] = v;
+    const prior = env.NODE_OPTIONS === undefined ? '' : withoutEntry(env.NODE_OPTIONS);
+    env.NODE_OPTIONS = prior ? `${prior} ${WORKER_REQUIRE}` : WORKER_REQUIRE;
+    env.LOOTLESS_EGRESS = carried;
+    opts.env = env;
+    return opts;
+  };
+  carryEgress(carried, withEntry);
+  if (workersGuarded()) return;
+  const Original = workerThreads.Worker;
+  class Worker extends Original {
+    constructor(filename, options) {
+      let opts = options;
+      if (opts !== null && typeof opts === 'object') {
+        opts = {};
+        for (const k of Reflect.ownKeys(options)) opts[k] = options[k];
+      } else if (opts === undefined || opts === null) opts = {};
+      super(filename, typeof opts === 'object' ? withEntry(opts) : opts);
+    }
+  }
+  // configurable: lockdown's worker guard (at listen(), right after this) wraps it and fixes it in place
+  Object.defineProperty(workerThreads, 'Worker', { value: Worker, writable: false, configurable: true, enumerable: true });
+  nodeModule.syncBuiltinESMExports();
+}
+// whether Worker can be wrapped (or is a worker guard's already): checked before anything is installed
+function workersCarriable() {
+  if (workersGuarded()) return true;
+  const d = Object.getOwnPropertyDescriptor(process.getBuiltinModule('node:worker_threads'), 'Worker');
+  return !d || d.configurable;
+}
+
+/**
+ * In a worker thread: the guard with the options its creator's guard carried (resolved already: the policy is not read
+ * again). Called by the worker entry and by lootless-start's preload; does nothing on the main thread.
+ */
+export function guardWorkerEgress(carried, fallback = null) {
+  if (isMainThread) return false;
+  let options = null;
+  if (carried) {
+    try {
+      options = JSON.parse(carried);
+    } catch {}
+  }
+  options ??= fallback;
+  if (!options) return false;
+  const { allow, allowMetadata, mode, policy } = options;
+  if (allow !== null && allow !== undefined && !Array.isArray(allow)) throw new TypeError('[lootless] egress (worker): allow must be an array');
+  if (typeof allowMetadata !== 'boolean' || (mode !== 'enforce' && mode !== 'report')) throw new TypeError('[lootless] egress (worker): bad options');
+  install({ allow: allow ?? undefined, allowMetadata, mode, log: (line) => process.stderr.write(`${line}\n`), onRefused: () => {}, policyFile: policy === true });
+  carriedHere = true;
+  return true;
 }
 
 /**

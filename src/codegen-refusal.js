@@ -6,6 +6,8 @@
 // refuseCodeGeneration with the packages of allow.codeGeneration. Small on purpose: an app without a policy loads only
 // this, src/primordials.js, and src/hints.js before it starts (and every worker does too).
 import { guardWorkers, LAUNCH, writableDirs, inWritable } from './worker-guard.js';
+import { isMainThread } from 'node:worker_threads';
+import { guardWorkerEgress } from './egress.js';
 import { sealHooks, refuseWritableLoads } from './module-hooks.js';
 import { withHint, SEE, FIX_LINE } from './hints.js';
 import {
@@ -218,7 +220,10 @@ if (preloaded && !LAUNCH.policy) {
   delete process.env.LOOTLESS_PRELOAD;
   if (stringsRefused()) refuseCodeGeneration(null);
   // --allow-worker: workers under the same flags, from the first line (src/worker-guard.js)
-  if (process.execArgv.includes('--allow-worker')) guardWorkers();
+  if (process.execArgv.includes('--allow-worker')) guardWorkers({ preloaded: true });
+  // in a worker created after the main thread's egress guard: the same guard, before the worker's first line
+  if (!isMainThread) guardWorkerEgress(process.env.LOOTLESS_EGRESS || '');
+  delete process.env.LOOTLESS_EGRESS;
   refuseWritableLoads(writableDirs(), inWritable, FileURLToPath);
   sealHooks();
 }

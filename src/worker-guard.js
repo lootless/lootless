@@ -15,6 +15,9 @@
 // before keeps the original.
 import {
   ArrayPrototypeSome,
+  ObjectFreeze,
+  ReflectGetOwnPropertyDescriptor,
+  SymbolFor,
   FileURLToPath,
   FsRealpathSyncNative,
   ObjectDefineProperty,
@@ -63,7 +66,22 @@ export function inWritable(file, dirs = writableDirs()) {
   return ArrayPrototypeSome(dirs, (d) => inside(f, d));
 }
 
-const TAMED = Symbol('lootless.tamed');
+// registered keys: lootless-start may run one copy of Lootless and the app import another
+const TAMED = SymbolFor('lootless.tamed');
+const CARRY = SymbolFor('lootless.egress.carry');
+/** Whether Worker is a worker guard's (lootless-start's or lockdown's). */
+export const workersGuarded = () => workerThreads.Worker[TAMED] === true;
+// the egress guard's options, once it is installed (src/egress.js): a worker starts with them, through the preload
+// (LOOTLESS_EGRESS) under lootless-start, or through the guard's worker entry (withEntry adds it) otherwise. Fixed once
+// set, on globalThis so that every copy of this module sees the same.
+export function carryEgress(options, withEntry) {
+  if (ReflectGetOwnPropertyDescriptor(globalThis, CARRY)) return;
+  ObjectDefineProperty(globalThis, CARRY, { value: ObjectFreeze({ options, withEntry }), writable: false, configurable: false, enumerable: false });
+}
+const carried = () => {
+  const d = ReflectGetOwnPropertyDescriptor(globalThis, CARRY);
+  return d ? d.value : null;
+};
 const refusal = (what, fix, see) => Object.assign(new Error(withHint(`[lootless] lockdown: ${what} is refused`, fix, see)), { code: 'ERR_LOOTLESS_LOCKDOWN' });
 const define = (obj, name, value) => ObjectDefineProperty(obj, name, { value, writable: false, configurable: false, enumerable: false });
 
@@ -71,7 +89,7 @@ const define = (obj, name, value) => ObjectDefineProperty(obj, name, { value, wr
  * Guard new Worker(...). mode 'report' logs what would be refused (log(line)); the flags and the environment are
  * fixed in both modes, since they are not a refusal of the app's code but what keeps the worker under the policy.
  */
-export function guardWorkers({ mode = 'enforce', log = null } = {}) {
+export function guardWorkers({ mode = 'enforce', log = null, preloaded = false } = {}) {
   const Original = workerThreads.Worker;
   if (Original[TAMED]) return;
   const refuse = (what, fix, see = SEE.inProcess) => {
@@ -118,6 +136,8 @@ export function guardWorkers({ mode = 'enforce', log = null } = {}) {
     for (const k of ReflectOwnKeys(source)) if (typeof k === 'string' && !RegExpPrototypeExec(LOOTLESS_ENV, k)) out[k] = source[k];
     if (LAUNCH.policy) out.LOOTLESS_POLICY = LAUNCH.policy;
     if (LAUNCH.writable) out.LOOTLESS_WRITABLE = LAUNCH.writable;
+    const egress = carried();
+    if (egress) out.LOOTLESS_EGRESS = egress.options;
     return out;
   };
   class Worker extends Original {
@@ -127,6 +147,9 @@ export function guardWorkers({ mode = 'enforce', log = null } = {}) {
       if (opts !== null && typeof opts === 'object') {
         check(what, opts);
         opts.env = environment(opts.env);
+        // without lootless-start's preload in the worker, the egress guard comes in with its entry (src/egress.js)
+        const egress = preloaded ? null : carried();
+        if (egress) egress.withEntry(opts);
       }
       super(what, opts);
     }

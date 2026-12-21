@@ -2,5 +2,8 @@
   "egress": {
     "test-dgram-udp6-link-local-address.js": "The test sends to an IPv6 link-local address (fe80::/10). Egress refuses link-local and metadata addresses in every mode, by design.",
     "test-net-connect-call-socket-connect.js": "The test replaces net.Socket.prototype.connect. The guard defines it read-only on purpose: code in the app cannot take the check away."
+  },
+  "egress-workers": {
+    "test-worker-process-env-shared.js": "The test starts workers with env: SHARE_ENV. Node does not read a shared environment's NODE_OPTIONS for the worker, so the egress guard cannot be given to it, and such a worker is refused in enforce mode (lockdown refuses SHARE_ENV too)."
   }
 }
