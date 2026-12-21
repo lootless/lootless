@@ -16,10 +16,13 @@ import { parseTemplate, renderTemplate, TemplateError } from './user-templates.j
 // string into code, and frozen built-ins, so it can neither run code of its own nor change what this thread's code
 // calls (the replies, the messages). Done once the modules are loaded, before any template runs.
 function harden() {
+  const fixed = (o, k, value) => Object.defineProperty(o, k, { value, writable: false, enumerable: false, configurable: false });
+  // first, before anything is replaced: a failure here is reported as any error is (later, with Function replaced, a
+  // worker that throws could not report it, and the render waited)
+  fixed(Error, 'prepareStackTrace', undefined);
   const refuse = function () {
     throw new EvalError('[lootless] templates: no code generation in the template worker');
   };
-  const fixed = (o, k, value) => Object.defineProperty(o, k, { value, writable: false, enumerable: false, configurable: false });
   // Function, AsyncFunction, GeneratorFunction, AsyncGeneratorFunction: each a refusing stand-in that keeps the
   // original prototype (instanceof Function still works)
   const natives = [Function, (async function () {}).constructor, (function* () {}).constructor, (async function* () {}).constructor];
@@ -32,7 +35,6 @@ function harden() {
     if (F === Function) fixed(globalThis, 'Function', W);
   }
   fixed(globalThis, 'eval', refuse);
-  fixed(Error, 'prepareStackTrace', undefined);
   // RegExp's legacy statics hold the last match of this thread (renderString's escaping runs on users' data), and
   // Atomics.waitAsync with a timeout is a timer: nothing that got here would find the last render's data or keep running
   for (const k of Reflect.ownKeys(RegExp)) {
@@ -98,9 +100,11 @@ parentPort.on('message', async ({ id, kind, target, json, options }) => {
   await new Promise((resolve) => setImmediate(resolve));
   parentPort.postMessage(reply);
 });
+// before the handlers below: they would swallow its failure, and a worker that never says ready leaves every render
+// waiting
+harden();
 // template code can queue microtasks (a rejected promise, a throwing callback): they stay in this thread, and the
 // handlers here read nothing from them (their values are the realm's)
 process.on('unhandledRejection', () => {});
 process.on('uncaughtException', () => {});
-harden();
 parentPort.postMessage({ ready: true });
