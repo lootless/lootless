@@ -95,8 +95,12 @@ test('audit (2026-12-20): no way out of the realm through the worker, and one re
   try {
     const r = await json([START, 'sealed-audit.mjs']);
     delete r.pugPoison; // what it renders is the data's business: that the next render is unchanged is what counts
+    // the probe overflows the stack until a host function throws one of the worker's errors; whether one does depends
+    // on how deep the stack is when it overflows (with lootless-start's vm guard in the worker, none has): either no
+    // worker error was had, or the one had compiled nothing and changed nothing
+    assert.ok(['refused,unchanged,true', 'no worker error'].includes(r.escapeEjs), r.escapeEjs);
+    delete r.escapeEjs;
     assert.deepEqual(r, {
-      escapeEjs: 'refused,unchanged,true',
       microtaskLoop: 'ERROR [lootless] template "microtaskLoop.ejs": the worker failed (over 64MB)',
       afterMicrotaskLoop: '2',
       queueMicrotask: 'function',

@@ -18,8 +18,8 @@
 //   --allow-code-generation    eval / new Function (libraries that compile templates or validators)
 //   --allow-proto              the __proto__ accessor (old libraries)
 //
-// With a policy that names packages in allow.codeGeneration, they compile only code recorded in lootless.codegen.lock
-// (src/codegen-lock.js); one more option:
+// With a policy, packages in allow.codeGeneration, and any caller of vm, compile only code recorded in
+// lootless.codegen.lock (src/codegen-lock.js); one more option:
 //   --codegen record           run the app (or its tests) and add what it generates to lootless.codegen.lock
 //   --codegen report           allow code that is not recorded, and say so on stderr (a first deploy)
 //   --codegen enforce          the default: refuse it
@@ -108,8 +108,10 @@ if (policyFile) {
   if (policy.proto) on.add('--allow-proto');
   if (policy.codeGenerationEverywhere) on.add('--allow-code-generation');
 }
-const realm = policy && policy.codeGeneration.length > 0 && !policy.codeGenerationEverywhere;
-if (codegen && !realm) fail('--codegen: the policy names no packages in allow.codeGeneration');
+// the lock holds for the realm of allow.codeGeneration and for vm: with any policy that does not lift V8's refusal
+const realm = policy && !policy.codeGenerationEverywhere;
+const named = realm && policy.codeGeneration.length > 0;
+if (codegen && !realm) fail(policy ? '--codegen: allow.codeGenerationEverywhere lifts the refusal for the whole process: there is nothing to record' : '--codegen: needs a lootless.policy.json (the lock sits next to it); an empty one is { "version": 1 }');
 let lock = null;
 // a lock of version 1, recorded again: its hashes are dropped, since those of paths no longer match
 let relocked = false;
@@ -121,11 +123,11 @@ if (realm) {
     relocked = codegen === 'record';
     process.stderr.write(`[lootless-start] ${LOCK_FILE} is of version 1: ${relocked ? 'recording it again from what this run generates' : 'every source is reported'}\n`);
   }
-  if (!lock && (codegen ?? 'enforce') === 'enforce') process.stderr.write(`[lootless-start] no ${LOCK_FILE}: the packages in allow.codeGeneration will be refused every source; record what the app generates with --codegen record\n`);
+  if (!lock && named && (codegen ?? 'enforce') === 'enforce') process.stderr.write(`[lootless-start] no ${LOCK_FILE}: the packages in allow.codeGeneration will be refused every source; record what the app generates with --codegen record\n`);
   // Node 22.19 to 22.22: while module hooks are registered (the realm's), a CommonJS module that require()s an ES module
   // (Lootless itself) fails to load: "request for './app.js' is not in cache". Fixed in Node 22.23.
   const [major, minor] = process.versions.node.split('.').map(Number);
-  if (major === 22 && minor < 23) process.stderr.write(`[lootless-start] Node ${process.versions.node}: with allow.codeGeneration, a CommonJS module that require()s an ES module (lootless, for one) fails to load (ERR_VM_MODULE_LINK_FAILURE), a bug of Node 22.19 to 22.22; use Node 22.23 or later, or 24\n`);
+  if (named && major === 22 && minor < 23) process.stderr.write(`[lootless-start] Node ${process.versions.node}: with allow.codeGeneration, a CommonJS module that require()s an ES module (lootless, for one) fails to load (ERR_VM_MODULE_LINK_FAILURE), a bug of Node 22.19 to 22.22; use Node 22.23 or later, or 24\n`);
   if (codegen === 'record' || codegen === 'report') {
     // a production log shows only a hash: what runs there must have been recorded and reviewed before
     if (process.env.NODE_ENV === 'production') fail(`--codegen ${codegen} allows code that is not in ${LOCK_FILE}; not with NODE_ENV=production (record in development or staging, review the lock, then deploy it)`);

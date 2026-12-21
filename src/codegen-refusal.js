@@ -11,7 +11,10 @@ import { guardWorkerEgress } from './egress.js';
 import { sealHooks, refuseWritableLoads } from './module-hooks.js';
 import { withHint, SEE, FIX_LINE } from './hints.js';
 import {
+  ArrayIsArray,
+  ReflectOwnKeys,
   ReflectApply,
+  ReflectConstruct,
   ReflectDefineProperty,
   ReflectGetOwnPropertyDescriptor,
   ReflectDeleteProperty,
@@ -27,6 +30,7 @@ import {
   StringPrototypeSlice,
   StringPrototypeSplit,
   StringPrototypeStartsWith,
+  RegExpPrototypeExec,
   SetPrototypeHas,
 } from './primordials-core.js';
 
@@ -35,6 +39,8 @@ const SELF_PATH = FileURLToPath(SELF);
 const SRC_DIR = StringPrototypeSlice(SELF_PATH, 0, SELF_PATH.length - 'codegen-refusal.js'.length); // Lootless's own frames
 const NativeFunction = Function;
 const NativeEvalError = EvalError;
+const NativeTypeError = TypeError;
+const ArrayBufferIsView = ArrayBuffer.isView;
 const SEP = process.platform === 'win32' ? '\\' : '/';
 // where the app runs, as given and canonical (a Windows short name, C:\\Users\\RUNNER~1, is another spelling)
 const CWDS = [];
@@ -65,6 +71,9 @@ const fileOf = (site) => {
 
 /** Raw call sites above fn, at most `limit`, whether or not guardStackTraces ran; [] when they cannot be had. */
 function rawSitesAbove(fn, limit) {
+  // Node asks globalThis.Error.prepareStackTrace first: a stand-in Error of the app's would hand back sites it chose
+  const g = ReflectGetOwnPropertyDescriptor(globalThis, 'Error');
+  if (!g || g.value !== MainError) return [];
   const custom = sitesAbove(fn, limit);
   if (custom) return custom;
   const holder = {};
@@ -202,6 +211,300 @@ export function refuseCodeGeneration(packages, options = {}) {
   ObjectDefineProperty(globalThis, 'eval', loose(evalStub));
 }
 
+// ── vm: V8's flag does not reach it. vm.Script, vm.runInThisContext and the others compile a string in the main context
+// (process and all) whatever the flag says, so a template injection in a library that compiles with vm would pass
+// the lock by. Each one that compiles is guarded: allowed when the source is in lootless.codegen.lock (any caller: the
+// lock, not who calls, decides, as for allow.codeGeneration), when the calling package is in allow.vm, or when the
+// caller is Lootless's own code that compiles fixed sources (the sealed realm's boot script, lootless-build's syntax
+// check). Without a policy there is no lock: every string is refused. Who calls is read from the stack: a frame
+// can be given any file name only by code that could already compile.
+
+// Lootless files whose vm calls compile only their own fixed sources or files from disk; other Lootless frames (the
+// wrappers of src/lockdown.js) pass a caller's string on, so the frame above them decides
+const VM_OWN = ['sealed-realm.js', 'build.js'];
+const isOwn = (f, dir) => {
+  for (let i = 0; i < VM_OWN.length; i++) if (f === `${dir}${VM_OWN[i]}`) return true;
+  return false;
+};
+
+/** The folder of a file, with its separator. */
+function dirOf(f) {
+  let end = f.length;
+  while (end > 0 && f[end - 1] !== '/' && f[end - 1] !== '\\') end--;
+  return StringPrototypeSlice(f, 0, end);
+}
+
+/** An array of the arguments from `from` on, without an iterator (app code may have replaced Array's). */
+function argsFrom(args, from, first) {
+  const out = [first];
+  for (let i = from; i < args.length; i++) out[out.length] = args[i];
+  return out;
+}
+
+// a frame of V8's own stack text: "at name (file:line:column)" or "at file:line:column"
+const FRAME = /^\s+at (?:.*\((.+):\d+:\d+\)|(.+):\d+:\d+)$/;
+
+/**
+ * The files of the frames above fn from V8's stack text, for where call sites cannot be had: a thread that froze
+ * Error (the template worker). Only when Error.prepareStackTrace is a plain undefined, so that the text is V8's own
+ * and no function of the app's wrote it; otherwise [] (and vm is refused).
+ */
+function filesFromText(fn) {
+  const d = ReflectGetOwnPropertyDescriptor(MainError, 'prepareStackTrace');
+  if (d && (!('value' in d) || d.value !== undefined)) return [];
+  const holder = {};
+  ErrorCaptureStackTrace(holder, fn);
+  const text = holder.stack;
+  if (typeof text !== 'string') return [];
+  const lines = StringPrototypeSplit(text, '\n');
+  const files = [];
+  for (let i = 1; i < lines.length; i++) {
+    const m = RegExpPrototypeExec(FRAME, lines[i]);
+    if (!m) continue;
+    const f = m[1] ?? m[2];
+    files[files.length] = StringPrototypeStartsWith(f, 'file:') ? FileURLToPath(f) : f;
+  }
+  return files;
+}
+
+/**
+ * Who called a vm function: { own: true } for Lootless's fixed sources, else { file } (null: no file found), and
+ * whether node:repl is on the way (a REPL evaluates what it reads through Node's internals, past this guard: starting
+ * one is what is checked).
+ */
+function vmCaller(fn) {
+  let repl = false;
+  let node = null; // the Node module that called vm, when the call came from Node itself
+  try {
+    const sites = rawSitesAbove(fn, 24);
+    const files = [];
+    for (let i = 0; i < sites.length; i++) files[i] = fileOf(sites[i]);
+    if (sites.length === 0) {
+      const fromText = filesFromText(fn);
+      for (let i = 0; i < fromText.length; i++) files[i] = fromText[i];
+    }
+    for (let i = 0; i < files.length; i++) {
+      const f = files[i];
+      if (typeof f === 'string' && (StringPrototypeStartsWith(f, 'node:repl') || StringPrototypeStartsWith(f, 'node:internal/repl'))) repl = true;
+      if (typeof f === 'string' && StringPrototypeStartsWith(f, 'node:')) {
+        if (node === null) node = f;
+        continue;
+      }
+      if (typeof f !== 'string' || !(StringPrototypeIncludes(f, '/') || StringPrototypeIncludes(f, '\\'))) continue;
+      if (StringPrototypeStartsWith(f, SRC_DIR)) {
+        if (isOwn(f, SRC_DIR)) return { own: true, file: f, repl };
+        continue;
+      }
+      // another copy of Lootless (the app's, under a global lootless-start): its own files, as they are on disk
+      if (packageOfFile(f) === 'lootless') {
+        if (isOwn(f, dirOf(f)) && realOwn(f)) return { own: true, file: f, repl };
+        continue;
+      }
+      return { own: false, file: f, repl, node };
+    }
+  } catch {}
+  return { own: false, file: null, repl, node };
+}
+
+/** A file of another copy of Lootless that is there, under the name the stack gives (src/<name> of the package). */
+function realOwn(f) {
+  try {
+    return FsRealpathSyncNative(f) === f && StringPrototypeIncludes(StringPrototypeReplaceAll(f, '\\', '/'), '/node_modules/lootless/src/');
+  } catch {
+    return false;
+  }
+}
+
+/** Why vm was refused, without a policy (with one, src/preload.js says it). */
+function vmMessage(kind, file) {
+  const pkg = file ? packageOfFile(file) : null;
+  const who = pkg ?? (file ? relative(file) : 'the app');
+  return withHint(
+    `[lootless] vm: ${who} compiled a string with ${kind}, which runs it as code with all of Node; refused`,
+    `with a lootless.policy.json, code that is recorded in lootless.codegen.lock may be compiled: npx lootless-start --codegen record ${ENTRY}${FIX_LINE}a package that must compile what it cannot record (jsdom runs a page's scripts): "allow": { "vm": [{ "package": "${pkg ?? '<package>'}", "reason": "..." }] }${FIX_LINE}code that is not the app's runs in an isolate: iso.transformer(), not vm${FIX_LINE}if the string came from a request, this refusal is the injection defense working: do not allow it`,
+    SEE.codegen,
+  );
+}
+
+// Node's own calls of vm with a fixed source: Node 22's internal/util takes another realm's global with
+// runInNewContext('this') (web streams use it). Only these, from that module, are passed; a REPL is not one of them
+const NODE_FIXED = [['node:internal/util', 'this']];
+const nodeFixed = (node, args) => {
+  if (node === null || args.length !== 1) return false;
+  for (let i = 0; i < NODE_FIXED.length; i++) if (node === NODE_FIXED[i][0] && args[0] === NODE_FIXED[i][1]) return true;
+  return false;
+};
+
+// "//# sourceURL=name" (or //@) in a source names its frames: a source checked against the lock may not take the name of
+// a file whose frames are trusted
+const SOURCE_URL = /[#@]\s*sourceURL\s*=\s*(\S+)/g;
+
+/**
+ * Guard vm's compiling functions. decide(kind, args, file) returns '' to allow or the refusal's message; without
+ * decide (no policy), every string is refused. options.trusted(file): whether a file's package may compile anything
+ * (allow.vm). args: the strings compiled (compileFunction's parameters, then its body). The string given is coerced
+ * once and that string is what vm compiles, and the options vm reads (cachedData, filename) are read once and passed
+ * as read, so that what was checked runs. A caller that is not trusted may not pass cachedData (V8 checks a code cache
+ * against the source's length only: other code of that length would run), nor name its code after a trusted file.
+ */
+export function guardVm(decide = null, options = {}) {
+  if (options.sitesAbove) sitesAbove = options.sitesAbove;
+  const trustedFile = typeof options.trusted === 'function' ? options.trusted : () => false;
+  if (!CallSiteGetFileName) {
+    const sample = rawSitesAbove(undefined, 1)[0];
+    CallSiteGetFileName = sample ? ObjectGetPrototypeOf(sample).getFileName ?? null : null;
+  }
+  const vm = process.getBuiltinModule('node:vm');
+  const refuse = (why, fn) => {
+    const e = new NativeEvalError(why);
+    ErrorCaptureStackTrace(e, fn);
+    return ObjectDefineProperty(e, 'code', { value: 'ERR_LOOTLESS_CODEGEN', writable: true, enumerable: false, configurable: true });
+  };
+  // a name whose frames would be trusted: Lootless's own files (any copy), or a file of a package in allow.vm
+  const trustedName = (name) => {
+    if (typeof name !== 'string') return false;
+    let f = name;
+    try {
+      if (StringPrototypeStartsWith(f, 'file:')) f = FileURLToPath(f);
+    } catch {}
+    if (StringPrototypeStartsWith(f, SRC_DIR) || packageOfFile(f) === 'lootless') return true;
+    try {
+      return trustedFile(f) === true;
+    } catch {
+      return false;
+    }
+  };
+  const named = (source) => {
+    SOURCE_URL.lastIndex = 0;
+    let m;
+    while ((m = RegExpPrototypeExec(SOURCE_URL, source)) !== null) if (trustedName(m[1])) return true;
+    return false;
+  };
+  /** Check a call; returns the options to pass on (read once), or throws the refusal. */
+  const gate = (kind, args, opts, fn) => {
+    const caller = vmCaller(fn);
+    if (caller.own || (!caller.repl && nodeFixed(caller.node, args))) return opts;
+    const trusted = caller.file !== null && trustedName(caller.file) && !(StringPrototypeStartsWith(caller.file, SRC_DIR) || packageOfFile(caller.file) === 'lootless');
+    // options vm reads, read once: a getter answers only here
+    let pass = opts;
+    let cachedData;
+    let filename;
+    if (typeof opts === 'string') filename = opts;
+    else if (opts !== null && (typeof opts === 'object' || typeof opts === 'function')) {
+      cachedData = opts.cachedData;
+      filename = opts.filename;
+      // a plain object of its own properties, each read once, and the two read above; inherited ones stay inherited
+      // (vm reads some through the prototype, and runInNewContext copies only own ones). An array or a function goes
+      // on as it is, for vm to refuse with its own error
+      if (!ArrayIsArray(opts) && typeof opts === 'object') {
+        pass = {};
+        const keys = ReflectOwnKeys(opts);
+        for (let i = 0; i < keys.length; i++) {
+          const k = keys[i];
+          if (k === 'cachedData' || k === 'filename') continue;
+          const d = ReflectGetOwnPropertyDescriptor(opts, k);
+          if (d && d.enumerable) ObjectDefineProperty(pass, k, { value: opts[k], writable: true, enumerable: true, configurable: true });
+        }
+        ObjectDefineProperty(pass, 'cachedData', { value: cachedData, writable: true, enumerable: true, configurable: true });
+        ObjectDefineProperty(pass, 'filename', { value: filename, writable: true, enumerable: true, configurable: true });
+        ObjectSetPrototypeOf(pass, ObjectGetPrototypeOf(opts));
+      }
+    }
+    if (trusted) return pass;
+    if (caller.repl) throw refuse(withHint(`[lootless] vm: a REPL (node:repl) evaluates what it reads as code with all of Node; refused`, `a package that starts one on purpose goes in allow.vm: "allow": { "vm": [{ "package": "<package>", "reason": "..." }] }`, SEE.codegen), fn);
+    // what vm would take as a cache (a Buffer, a typed array, a DataView); anything else, vm refuses with its own error
+    if (ArrayBufferIsView(cachedData)) throw refuse(withHint(`[lootless] vm: ${kind} with cachedData runs the code that cache was made from, which need not be the source checked; refused`, `compile without cachedData, or name the package in allow.vm`, SEE.codegen), fn);
+    let spoof = trustedName(filename);
+    for (let i = 0; i < args.length && !spoof; i++) spoof = named(args[i]);
+    if (spoof) throw refuse(withHint(`[lootless] vm: ${kind} names its code after a file of Lootless or of a package in allow.vm (filename or sourceURL); refused`, `name it after a file of its own`, SEE.codegen), fn);
+    let why;
+    try {
+      why = decide ? decide(kind, args, caller.file) : vmMessage(kind, caller.file);
+    } catch {
+      why = vmMessage(kind, caller.file);
+    }
+    if (why !== '') throw refuse(why, fn);
+    return pass;
+  };
+  const loose = (value) => ({ value, writable: true, enumerable: true, configurable: true });
+  const text = (code) => (code === undefined ? '' : `${code}`);
+  // the functions that take a string and compile it as a script; where their options are
+  const at = { runInThisContext: 1, runInNewContext: 2, runInContext: 2 };
+  for (const name of ['runInThisContext', 'runInNewContext', 'runInContext']) {
+    const original = vm[name];
+    if (typeof original !== 'function') continue;
+    const wrapped = {
+      [name](code) {
+        const c = text(code);
+        const call = argsFrom(arguments, 1, c);
+        const i = at[name];
+        const pass = gate(`vm.${name}`, [c], call[i], wrapped);
+        if (call.length > i) call[i] = pass;
+        return ReflectApply(original, this, call);
+      },
+    }[name];
+    ObjectDefineProperty(wrapped, 'length', { value: original.length });
+    ObjectDefineProperty(vm, name, loose(wrapped));
+  }
+  // compileFunction validates its arguments (strings only); what is not a string goes to it as given, to be refused
+  // with its own error, in a fresh array (a proxy could answer otherwise the second time)
+  // lootless-ignore vm: the guard's own reference, called only after the check
+  const compileFunction = vm.compileFunction;
+  const compileFunction_ = {
+    compileFunction(code, params) {
+      let copy = params;
+      let strings = typeof code === 'string';
+      if (ArrayIsArray(params)) {
+        copy = [];
+        for (let i = 0; i < params.length; i++) {
+          const p = params[i];
+          if (typeof p !== 'string') strings = false;
+          copy[i] = p;
+        }
+      } else if (params !== undefined) strings = false;
+      const call = argsFrom(arguments, 1, code);
+      call[1] = copy;
+      if (strings) {
+        const checked = [];
+        if (copy !== undefined) for (let i = 0; i < copy.length; i++) checked[i] = copy[i];
+        checked[checked.length] = code;
+        const pass = gate('vm.compileFunction', checked, call[2], compileFunction_);
+        if (call.length > 2) call[2] = pass;
+      }
+      return ReflectApply(compileFunction, this, call);
+    },
+  }.compileFunction;
+  ObjectDefineProperty(compileFunction_, 'length', { value: compileFunction.length });
+  ObjectDefineProperty(vm, 'compileFunction', loose(compileFunction_));
+  // the classes: a class whose instances are the original's, made through it; the original is not reachable from it
+  // (its prototype is Function.prototype, and the original prototype's constructor is the guarded class)
+  for (const name of ['Script', 'SourceTextModule']) {
+    const Original = vm[name];
+    if (typeof Original !== 'function') continue;
+    const coerce = name === 'Script' ? text : (s) => s; // SourceTextModule validates its own: a string only
+    // a function, not a class: a class's prototype property cannot be made the original's
+    const Guarded = {
+      [name]: function (source) {
+        if (new.target === undefined) throw new NativeTypeError(`Class constructor ${name} cannot be invoked without 'new'`);
+        const c = coerce(source);
+        const call = argsFrom(arguments, 1, c);
+        if (typeof c === 'string') {
+          const pass = gate(`vm.${name}`, [c], call[1], Guarded);
+          if (call.length > 1) call[1] = pass;
+        }
+        return ReflectConstruct(Original, call, new.target === Guarded ? Original : new.target);
+      },
+    }[name];
+    ObjectDefineProperty(Guarded, 'length', { value: Original.length });
+    ObjectDefineProperty(Guarded, 'prototype', { value: Original.prototype, writable: false, enumerable: false, configurable: false });
+    const d = ReflectGetOwnPropertyDescriptor(Original.prototype, 'constructor');
+    ObjectDefineProperty(Original.prototype, 'constructor', { value: Guarded, writable: d ? d.writable : true, enumerable: false, configurable: d ? d.configurable : true });
+    ObjectDefineProperty(vm, name, loose(Guarded));
+  }
+  // import { Script } from 'node:vm' reads the module's live bindings: they follow the properties
+  process.getBuiltinModule('node:module').syncBuiltinESMExports();
+}
+
 /** Whether V8 refuses strings as code in this process (lootless-start's flag, unless the policy lifted it). */
 export function stringsRefused() {
   try {
@@ -218,7 +521,10 @@ export function stringsRefused() {
 const preloaded = process.env.LOOTLESS_PRELOAD === '1' || process.execArgv.includes(`--import=${SELF}`);
 if (preloaded && !LAUNCH.policy) {
   delete process.env.LOOTLESS_PRELOAD;
-  if (stringsRefused()) refuseCodeGeneration(null);
+  if (stringsRefused()) {
+    refuseCodeGeneration(null);
+    guardVm(null);
+  }
   // --allow-worker: workers under the same flags, from the first line (src/worker-guard.js)
   if (process.execArgv.includes('--allow-worker')) guardWorkers({ preloaded: true });
   // in a worker created after the main thread's egress guard: the same guard, before the worker's first line

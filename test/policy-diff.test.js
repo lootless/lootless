@@ -48,6 +48,11 @@ describe('[policy-diff] what widened, narrowed, and changed', () => {
     assert.deepEqual(policyChanges(p, structuredClone(p)), { widened: [], narrowed: [], changed: [] });
   });
 
+  test('allow.vm is a widening of its own: the package compiles any string with vm, recorded or not', () => {
+    const c = policyChanges({ version: 1 }, { version: 1, allow: { vm: [{ package: 'jsdom', reason: 'runs a page\'s scripts' }] } });
+    assert.deepEqual(c.widened, [{ section: 'allow.vm', says: 'jsdom may compile any string with vm, recorded or not', reason: 'runs a page\'s scripts' }]);
+  });
+
   test('a section this version does not know is shown as widened, to be reviewed by hand', () => {
     const c = policyChanges({ allow: {} }, { allow: { network: { allow: ['api.example.com'] } } });
     assert.equal(c.widened.length, 1);

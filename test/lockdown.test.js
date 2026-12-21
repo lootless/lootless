@@ -390,7 +390,8 @@ describe('[lockdown] lootless-start audit regressions', () => {
       writeFileSync(path.join(ws, 'package.json'), '{"type":"module"}');
       writeFileSync(path.join(ws, 'main.js'), VM_PROBE('lockdown({ log() {} });'));
       const r = await runStart([path.join(ws, 'main.js')]);
-      assert.deepEqual(JSON.parse(r.out), VM_REFUSED, r.err);
+      // and vm itself compiles no string: lootless-start's vm guard (without a policy, there is no lock to allow one)
+      assert.deepEqual(JSON.parse(r.out), { ...VM_REFUSED, vmItself: 'refused' }, r.err);
     } finally {
       rmSync(ws, { recursive: true, force: true });
     }
