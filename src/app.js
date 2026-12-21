@@ -21,6 +21,13 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { deriveKey, hmac, randomToken, resolveSecret, safeEqual } from './crypto.js';
 
 const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
+// static files are not checked for secrets, by design (the files are the app's own, and may be large)
+const STATIC_HANDLERS = new WeakSet();
+// a body already checked whole (ctx.html, ctx.json, ctx.text): the stream guard lets it through as it is
+const CHECKED = Symbol('lootless.secrets.checked');
+const BLOCKED_BODY = '{"error":"Internal Server Error"}';
+// what a blocked 500 keeps of a stopped response's headers: those Lootless sets on every response
+const OWN_HEADERS = new Set(['x-request-id', 'content-security-policy', 'content-security-policy-report-only', 'x-content-type-options', 'x-frame-options', 'referrer-policy', 'cross-origin-opener-policy', 'cross-origin-resource-policy', 'permissions-policy', 'cache-control', 'strict-transport-security']);
 const SUPPORTED_METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']);
 const APP_OPTIONS = new Set([
   'env', 'secret', 'allowedHosts', 'authenticate', 'limits', 'rateLimit',
@@ -139,11 +146,13 @@ class Context {
     if (status) this.res.statusCode = status;
     // 204 and 304 have no body (RFC 9110): sending one with a Content-Length confuses clients and proxies
     if (this.res.statusCode === 204 || this.res.statusCode === 304) {
+      this.res[CHECKED] = true;
       this.res.end();
       return;
     }
     this.res.setHeader('Content-Type', type);
     this.res.setHeader('Content-Length', Buffer.byteLength(body));
+    this.res[CHECKED] = true;
     this.res.end(body);
   }
 
@@ -185,9 +194,11 @@ class Context {
     if (this.app._leaked('', this.req, this.res)) {
       this.res.statusCode = 500;
       this.res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      this.res[CHECKED] = true;
       this.res.end('{"error":"Internal Server Error"}');
       return;
     }
+    this.res[CHECKED] = true;
     this.res.end();
   }
 
@@ -467,7 +478,9 @@ export class App {
   static(prefix, dir) {
     const root = path.resolve(dir);
     const base = prefix.replace(/\/$/, '');
-    return this.route('GET', `${base}/*`, { public: true }, (ctx) => serveStatic(ctx, root, ctx.params['*']));
+    const handler = (ctx) => serveStatic(ctx, root, ctx.params['*']);
+    STATIC_HANDLERS.add(handler);
+    return this.route('GET', `${base}/*`, { public: true }, handler);
   }
 
   // ── Internal utilities ──
@@ -488,24 +501,202 @@ export class App {
     const { scanner, block } = this._leaks;
     let hit = scanner.find(typeof body === 'string' ? body : String(body ?? ''));
     const badHeaders = [];
+    let badMessage = false;
     if (res) {
+      // names as well as values, and the status line's text
       for (const [name, value] of Object.entries(res.getHeaders())) {
-        const h = scanner.find([].concat(value).join('\n'));
+        const h = scanner.find(`${name}\n${[].concat(value).join('\n')}`);
         if (!h) continue;
         badHeaders.push(name);
         if (!hit || (h.blockable && !hit.blockable)) hit = h;
       }
+      const h = res.statusMessage ? scanner.find(String(res.statusMessage)) : null;
+      if (h) {
+        badMessage = true;
+        if (!hit || (h.blockable && !hit.blockable)) hit = h;
+      }
     }
     if (!hit) return false;
+    this.#reportLeak(hit, req);
+    if (!block || !hit.blockable) return false;
+    for (const name of badHeaders) res.removeHeader(name);
+    if (badMessage) res.statusMessage = undefined;
+    res?.removeHeader('Set-Cookie');
+    return true;
+  }
+
+  #reportLeak(hit, req) {
     try {
-      this._onSecurityEvent({ type: 'secret_leak', method: req?.method, url: req ? scanner.redact(String(req.url)).slice(0, 200) : '', ip: req ? this.#clientIp(req) : undefined, secret: hit.name });
+      this._onSecurityEvent({ type: 'secret_leak', method: req?.method, url: req ? this._leaks.scanner.redact(String(req.url)).slice(0, 200) : '', ip: req ? this.#clientIp(req) : undefined, secret: hit.name });
     } catch {
       /* a logging failure must not break the request */
     }
-    if (!block || !hit.blockable) return false;
-    for (const name of badHeaders) res.removeHeader(name);
-    res?.removeHeader('Set-Cookie');
-    return true;
+  }
+
+  /**
+   * Checks what a handler writes to res itself (res.write, res.end, a stream piped to res) as it is written, with
+   * bounded memory (src/secrets.js streamMatcher): the end of each write waits for the next one or the next turn of
+   * the event loop. The status line and headers are checked where they are written (writeHead, which Node also calls
+   * for the first write), and so are trailers and early hints. Reported once per response. A blockable secret with
+   * blocking on: before the head is written, the response becomes a bare 500; after, the connection is closed before
+   * the chunk that holds it. Writes after that are dropped, with their callbacks called (an error for write), so a
+   * handler waiting on them does not wait forever.
+   */
+  #guardStream(req, res) {
+    const { block, scanner } = this._leaks;
+    const matcher = scanner.stream({ hold: block });
+    const { write, end, writeHead, addTrailers, writeEarlyHints } = res;
+    let reported = false;
+    let stopped = false;
+    let ended = false;
+    let flushing = null;
+    let pushed = 0; // bytes the handler has written
+    let sent = 0; // bytes passed on to Node
+    const waiting = []; // { at, cb }: a write's callback, called once its last byte is passed on
+    const destroyed = () => Object.assign(new Error('[lootless] the response was stopped: it carried a secret'), { code: 'ERR_STREAM_DESTROYED' });
+    const later = (cb, err) => typeof cb === 'function' && process.nextTick(cb, err);
+    const failWaiting = () => {
+      for (const w of waiting.splice(0)) later(w.cb, destroyed());
+    };
+    // a blockable hit when blocking: report it (once) and say whether to stop
+    const blocks = (hit) => {
+      if (!hit) return false;
+      if (!reported) this.#reportLeak(hit, req);
+      reported = true;
+      return block && hit.blockable;
+    };
+    // header names and values (a name can carry a secret as well as a value)
+    const scan = (pairs) => {
+      let hit = null;
+      for (const [name, value] of pairs) {
+        const h = scanner.find(`${name}\n${[].concat(value ?? '').join('\n')}`);
+        if (h && (!hit || (h.blockable && !hit.blockable))) hit = h;
+      }
+      return hit;
+    };
+    const pairsOf = (headers) => (!headers ? [] : Array.isArray(headers) ? headers.flatMap((h, i, a) => (Array.isArray(h) ? [h] : i % 2 === 0 ? [[h, a[i + 1]]] : [])) : Object.entries(headers));
+    // the response stops here: a bare 500 if its head is not written yet, otherwise the connection closes
+    const stop = () => {
+      stopped = true;
+      if (flushing) clearImmediate(flushing);
+      failWaiting();
+      if (res.headersSent) {
+        res.destroy();
+        return;
+      }
+      for (const name of res.getHeaderNames()) if (!OWN_HEADERS.has(name) || scan([[name, res.getHeader(name)]])) res.removeHeader(name);
+      res.statusCode = 500;
+      res.statusMessage = 'Internal Server Error';
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Content-Length', Buffer.byteLength(BLOCKED_BODY));
+      end.call(res, BLOCKED_BODY);
+    };
+    // writes the head through the patched writeHead if it is not written yet; false if that stopped the response
+    const head = () => {
+      if (!res.headersSent) res.writeHead(res.statusCode);
+      return !stopped;
+    };
+    // passes bytes on to Node; the callbacks of writes now wholly passed on run when Node is done with them
+    const pass = (bytes) => {
+      sent += bytes.length;
+      const done = [];
+      while (waiting.length && waiting[0].at <= sent) done.push(waiting.shift().cb);
+      return write.call(res, bytes, done.length ? (err) => { for (const cb of done) cb(err); } : undefined);
+    };
+    const flush = () => {
+      flushing = null;
+      if (stopped || ended || res.destroyed) return;
+      const { send } = matcher.flush();
+      if (send.length || waiting.length) pass(send);
+    };
+    res.writeHead = function (status, ...rest) {
+      // Node's own end() writes the 500's head through here after a stop; a body already checked whole passes
+      if (stopped || this[CHECKED]) return writeHead.call(this, status, ...rest);
+      const message = typeof rest[0] === 'string' ? rest[0] : this.statusMessage;
+      const headers = typeof rest[0] === 'string' ? rest[1] : rest[0];
+      if (blocks(scan([...Object.entries(this.getHeaders()), ...pairsOf(headers), ['', message ?? '']]))) {
+        stop();
+        return this;
+      }
+      return writeHead.call(this, status, ...rest);
+    };
+    res.addTrailers = function (headers) {
+      if (stopped) return;
+      if (blocks(scan(pairsOf(headers)))) return; // dropped: they would go out after the body, past any stop
+      return addTrailers.call(this, headers);
+    };
+    if (typeof writeEarlyHints === 'function') {
+      res.writeEarlyHints = function (hints, cb) {
+        if (stopped || blocks(scan(pairsOf(hints)))) return later(cb);
+        return writeEarlyHints.call(this, hints, cb);
+      };
+    }
+    const bytes = (chunk, encoding) => (typeof chunk === 'string' ? Buffer.from(chunk, typeof encoding === 'string' ? encoding : 'utf8') : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength));
+    const checkable = (chunk) => typeof chunk === 'string' || chunk instanceof Uint8Array;
+    res.write = function (chunk, encoding, callback) {
+      const cb = typeof encoding === 'function' ? encoding : callback;
+      if (stopped) {
+        later(cb, destroyed());
+        return true; // nothing waits for a 'drain' that will not come
+      }
+      // Node reports what it refuses: a write after end, to a closed connection, of a value that is not a chunk
+      if (ended || this.destroyed || !checkable(chunk)) return write.call(this, chunk, encoding, callback);
+      const data = bytes(chunk, encoding);
+      // the first write fixes the head, as in Node (it does not wait for the bytes held back)
+      if (!head()) {
+        later(cb, destroyed());
+        return true;
+      }
+      const { hit, send } = matcher.push(data);
+      if (blocks(hit)) {
+        stop();
+        later(cb, destroyed());
+        return true;
+      }
+      pushed += data.length;
+      if (typeof cb === 'function') waiting.push({ at: pushed, cb });
+      if (sent + send.length < pushed) flushing ??= setImmediate(flush);
+      if (!send.length) return !this.writableNeedDrain;
+      return pass(send);
+    };
+    res.end = function (chunk, encoding, callback) {
+      if (typeof chunk === 'function') [chunk, encoding, callback] = [undefined, undefined, chunk];
+      else if (typeof encoding === 'function') [encoding, callback] = [undefined, encoding];
+      if (stopped) {
+        later(callback);
+        return this;
+      }
+      if (ended || this[CHECKED]) {
+        ended = true;
+        return end.call(this, chunk, encoding, callback);
+      }
+      let last = Buffer.alloc(0);
+      if (chunk !== undefined && chunk !== null) {
+        if (!checkable(chunk)) return end.call(this, chunk, encoding, callback);
+        const data = bytes(chunk, encoding);
+        const { hit, send } = matcher.push(data);
+        if (blocks(hit)) {
+          stop();
+          later(callback);
+          return this;
+        }
+        pushed += data.length;
+        last = send;
+      }
+      const rest = Buffer.concat([last, matcher.flush().send]);
+      // a body ended in one call gets its length, as Node gives it
+      if (!this.headersSent && sent === 0 && !this.hasHeader('content-length') && !this.hasHeader('transfer-encoding')) this.setHeader('Content-Length', rest.length);
+      if (!head()) {
+        later(callback);
+        return this;
+      }
+      ended = true;
+      if (flushing) clearImmediate(flushing);
+      sent += rest.length;
+      const done = waiting.splice(0).map((w) => w.cb);
+      const finish = done.length ? (err) => { for (const cb of done) cb(err); if (typeof callback === 'function') callback(err); } : callback;
+      return rest.length ? end.call(this, rest, finish) : end.call(this, finish);
+    };
   }
 
   /** Secrets and host checks start with listen(), or with the first request when the app runs in a server of its own. */
@@ -713,6 +904,7 @@ export class App {
       }
 
       // 5. Handler
+      if (this._leaks && !STATIC_HANDLERS.has(route.handler)) this.#guardStream(req, res);
       const result = await route.handler(ctx);
       if (ctx.sent) return;
       if (result instanceof SafeHtml) ctx.html(result);
@@ -774,6 +966,7 @@ export class App {
     res.statusCode = status;
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
     res.setHeader('Content-Length', Buffer.byteLength(payload));
+    res[CHECKED] = true;
     res.end(payload);
   }
 
