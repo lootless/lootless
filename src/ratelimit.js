@@ -152,7 +152,8 @@ export class RateLimiter {
   }
 
   /**
-   * Count one request of this client. { ok: true } or { ok: false, retryAfter } (seconds), and storeError when the
+   * Count one request of this client. { ok: true } or { ok: false, retryAfter } (seconds; repeat after the first
+   * refusal of a window), and storeError when the
    * shared store failed and this process counted instead (at most once every 10 s, to report). A promise when the
    * store answers with one.
    */
@@ -205,7 +206,11 @@ export class RateLimiter {
   }
 
   #verdict({ count, resetMs }) {
-    if (count > this.max) return { ok: false, retryAfter: Math.max(1, Math.ceil(Math.min(resetMs, this.windowMs) / 1000)) };
+    if (count > this.max) {
+      const r = { ok: false, retryAfter: Math.max(1, Math.ceil(Math.min(resetMs, this.windowMs) / 1000)) };
+      if (count > this.max + 1) r.repeat = true; // refused in this window already: the first one is the event
+      return r;
+    }
     return { ok: true };
   }
 

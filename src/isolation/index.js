@@ -21,12 +21,21 @@ import { WasmPool } from './wasm.js';
  *   app.get('/notes', { isolate: { pool, handler: 'list', ops: ['notes.list'] } });
  */
 /** A result from a sandbox, without own __proto__ / constructor / prototype keys (Object.assign or a merge would pollute). */
-function withoutPollutionKeys(value, depth = 0) {
-  if (value === null || typeof value !== 'object' || depth > 64) return value;
-  if (Array.isArray(value)) return value.map((v) => withoutPollutionKeys(v, depth + 1));
-  const out = {};
-  for (const [k, v] of Object.entries(value)) if (k !== '__proto__' && k !== 'constructor' && k !== 'prototype') out[k] = withoutPollutionKeys(v, depth + 1);
-  return out;
+function withoutPollutionKeys(value) {
+  // at any depth (a copy that stopped at 64 levels returned what was below as it was), so not by recursion
+  const holder = {}; // the last pushed is copied first: keys go in reversed, to come out in their order
+  const queue = [[holder, 'value', value]];
+  while (queue.length) {
+    const [to, key, v] = queue.pop();
+    if (v === null || typeof v !== 'object') {
+      to[key] = v;
+      continue;
+    }
+    const copy = Array.isArray(v) ? new Array(v.length) : {};
+    to[key] = copy;
+    for (const k of Object.keys(v).reverse()) if (k !== '__proto__' && k !== 'constructor' && k !== 'prototype') queue.push([copy, k, v[k]]);
+  }
+  return holder.value;
 }
 
 export function createIsolation(options = {}) {

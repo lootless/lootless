@@ -57,7 +57,7 @@ Each runner loads the file once, when it starts, and snapshots the engine; every
 
 - Code at the top level of the file runs once per runner, and what it computes is shared by every request: random values drawn there are the same for all requests. Draw per-request values inside handlers (`Math.random` is reseeded for every request).
 - `memoryLimitMb` covers what the file allocates while loading as well as what a request allocates.
-- A request can make up to 63 broker calls (the 64th fails): the program waits for requests on one call slot of the 64.
+- A request can have up to 63 broker calls waiting at once (the 64th throws): the program waits for requests on one call slot of the 64. In every tier, a request can make 50 broker calls in all by default (`capability: { maxUses }` in `createIsolation`).
 
 Cells seal process-wide APIs (V8 flags, kill, nested workers, sqlite, and more). Sealing is a deny list, so an **API surface audit test** compares every API visible inside a cell with a reviewed snapshot. A Node upgrade that adds a new API fails the test until it is reviewed.
 

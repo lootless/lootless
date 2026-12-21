@@ -384,6 +384,31 @@ describe('shield: upstream failures and config', () => {
     }
   });
 
+  test('client addresses in any header, and cookies a browser would not take for __Host-, do not reach the app; refused requests count', async () => {
+    let seenHeaders;
+    const up = http.createServer((q, r) => { seenHeaders = q.headers; r.end('ok'); });
+    await new Promise((r) => up.listen(0, '127.0.0.1', r));
+    const got = [];
+    const s = await createShield({ upstream: `http://127.0.0.1:${up.address().port}`, env: 'test', rateLimit: { max: 4 }, onEvent: (e) => got.push(e.type) }).listen(0, '127.0.0.1');
+    const names = ['client-ip', 'x-original-forwarded-for', 'x-forwarded', 'forwarded-for', 'x-remote-ip', 'x-remote-addr', 'x-originating-ip', 'x-envoy-external-address', 'x-azure-clientip', 'x-appengine-user-ip', 'fly-client-ip', 'cf-connecting-ipv6', 'cf-pseudo-ipv4', 'x-real-ip', 'true-client-ip', 'wl-proxy-client-ip'];
+    const get = async (url, headers = {}) => (await request(s.address().port, 'GET', url, { headers: { host: 'localhost', ...headers } })).status;
+    try {
+      assert.equal(await get('/', { ...Object.fromEntries(names.map((n) => [n, '6.6.6.6'])), 'x-request-id': 'kept', cookie: '\u00a0__Host-sid=attacker; __Host-sid=victim; name=caf\u00e9' }), 200);
+      assert.deepEqual(names.filter((n) => n in seenHeaders), []);
+      assert.equal(seenHeaders['x-request-id'], 'kept');
+      assert.equal(seenHeaders.cookie, '__Host-sid=victim; name=caf\u00e9');
+      await get('/', { cookie: '\u00a0__Host-sid=attacker' });
+      assert.equal('cookie' in seenHeaders, false);
+      const statuses = [];
+      for (let i = 0; i < 6; i++) statuses.push(await get('/..%2f'));
+      assert.deepEqual(statuses, [400, 400, 429, 429, 429, 429]);
+      assert.equal(got.filter((e) => e === 'rate_limited').length, 1);
+    } finally {
+      await new Promise((r) => s.close(r));
+      await new Promise((r) => up.close(r));
+    }
+  });
+
   test('configuration fails closed', () => {
     assert.throws(() => createShield({ upstream: 'http://127.0.0.1:1', env: 'production' }), /allowedHosts/);
     assert.throws(() => createShield({ upstream: 'http://127.0.0.1:1', env: 'test', pollutonGuard: false }), /unknown option/);

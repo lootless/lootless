@@ -282,7 +282,7 @@ export interface Cookies {
 /** Input when the route declares no schema: always an empty object (raw input is in `ctx.unsafe`). */
 export type EmptyInput = { readonly [key: string]: undefined };
 
-/** Route parameters from a path pattern: `:name` segments are strings, a trailing `*` is a string array. */
+/** Route parameters from a path pattern: `:name` segments are strings, a trailing `*` is a string array. Without a schema, letters, digits, and `._~-`. */
 export type PathParams<P extends string> = string extends P
   ? { [key: string]: string | string[] }
   : Simplify<{ [K in ParamNames<P>]: string } & ('*' extends PathSegments<P> ? { '*': string[] } : {})>;
@@ -442,6 +442,7 @@ export type SecurityEvent = {
   | { type: 'egress_refused'; host: string; address: string; port: number; reason: string }
   /** A response contained one of the app's secrets (named, never the value; the URL is redacted). */
   | { type: 'secret_leak'; secret: string }
+  /** A client reached a limit: the first refusal of each window, not every one. */
   | { type: 'rate_limited' }
   /** The shared rate-limit store failed or answered late: this process counted the request (at most every 10 s). */
   | { type: 'rate_limit_store_error'; error: string }

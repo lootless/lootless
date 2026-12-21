@@ -33,7 +33,14 @@ const DEV_HOST = /^(localhost|127\.0\.0\.1|\[::1\])(:\d{1,5})?$/;
 const HOP_BY_HOP = new Set(['connection', 'keep-alive', 'proxy-connection', 'transfer-encoding', 'te', 'trailer', 'upgrade', 'proxy-authorization', 'proxy-authenticate']);
 // Request headers clients must not control. Matching ones are dropped; the first group is also reported as an attack signal.
 const SUSPICIOUS_REQUEST = /^(x-middleware-.*|x-nextjs-.*|x-invoke-.*|x-original-url|x-rewrite-url|x-http-method(-override)?|x-method-override)$/;
-const SPOOFABLE_REQUEST = /^(x-forwarded-.*|forwarded|x-real-ip|x-client-ip|true-client-ip|cf-connecting-ip|fastly-client-ip|x-cluster-client-ip)$/;
+const SPOOFABLE_REQUEST = new RegExp(`^(${[
+  'x-forwarded(-.*)?', 'forwarded(-for(-ip)?)?', 'x-original-forwarded-for', 'x-real-ip', 'x-client-ip', 'client-ip', 'x-client-address',
+  'x-remote-(ip|addr|host)', 'x-originating-ip', 'x-original-host', 'x-host', '(x-)?true-client-ip', 'x-cluster-client-ip', '(wl-)?proxy-client-ip',
+  // as a CDN or cloud load balancer names it: an app that reads one trusts that only that service sets it
+  'cf-connecting-ip(v6)?', 'cf-pseudo-ipv4', 'fastly-client-ip', 'fly-client-ip', 'x-envoy-external-address', 'x-azure-(clientip|socketip)', 'x-appengine-user-ip', 'x-nf-client-connection-ip', 'x-vercel-.*', 'cloudfront-viewer-address',
+].join('|')})$`);
+/** A cookie name as a browser means it is ASCII. Others can read as another name upstream: U+00A0 "__Host-sid" is trimmed to __Host-sid. */
+const plainCookies = (header) => header.split(';').filter((c) => !/[^\x20-\x7e\t]/.test(c.split('=', 1)[0])).join(';').trim();
 const LEAKY_RESPONSE = /^(server|x-powered-by|x-aspnet-version|x-aspnetmvc-version|x-runtime|x-middleware-.*)$/;
 const POLLUTION_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 // Broad on purpose: apps often configure their parsers for extra types (text/json, application/csp-report, ...)
@@ -272,6 +279,11 @@ export class Shield {
         suspicious.push(k);
         continue;
       }
+      if (k === 'cookie') {
+        const kept = plainCookies(v);
+        if (kept) out[k] = kept;
+        continue;
+      }
       out[k] = v;
     }
     if (suspicious.length) this.#event('header_stripped', req, suspicious.join(',').slice(0, 200));
@@ -334,8 +346,9 @@ export class Shield {
 
   #deny(req, res, err) {
     const status = err instanceof Reject ? err.status : 500;
-    if (err instanceof Reject) this.#event(err.event, req, err.detail);
-    else this.#event('shield_error', req, String(err?.message ?? err).slice(0, 200));
+    if (err instanceof Reject) {
+      if (err.event) this.#event(err.event, req, err.detail);
+    } else this.#event('shield_error', req, String(err?.message ?? err).slice(0, 200));
     if (res.headersSent) {
       res.destroy();
       return;
@@ -354,7 +367,7 @@ export class Shield {
   /** Request handler: usable with http.createServer, or mounted in an existing server. */
   handle = async (req, res) => {
     try {
-      this.#checkRequest(req);
+      // first, so that requests refused by the checks count too (each is an event)
       if (this.#limiter) {
         let r = this.#limiter.hit(this.#clientIp(req));
         if (typeof r.then === 'function') {
@@ -364,9 +377,10 @@ export class Shield {
         if (r.storeError) this.#event('rate_limit_store_error', req, r.storeError);
         if (!r.ok) {
           res.setHeader('retry-after', String(r.retryAfter));
-          throw new Reject(429, 'Too many requests', 'rate_limited');
+          throw new Reject(429, 'Too many requests', r.repeat ? null : 'rate_limited'); // an event once per client and window
         }
       }
+      this.#checkRequest(req);
       const type = String(req.headers['content-type'] ?? '');
       const hasBody = req.headers['content-length'] !== undefined ? req.headers['content-length'] !== '0' : req.headers['transfer-encoding'] !== undefined;
       const media = String(type ?? '').split(';')[0].trim();
