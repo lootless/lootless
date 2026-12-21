@@ -5,7 +5,7 @@
 // (with its token), or puts code into that package's files. Under lootless-start, hooks a loader needs are registered
 // before the app (NODE_OPTIONS --import runs first); after the preload, module.registerHooks and module.register
 // refuse. Lootless's own later hooks (lockdown's, at listen) go through the function captured here.
-import { ObjectDefineProperty, ReflectApply } from './primordials-core.js';
+import { ObjectDefineProperty, ReflectApply, StringPrototypeSlice } from './primordials-core.js';
 import { withHint, SEE } from './hints.js';
 
 const nodeModule = process.getBuiltinModule('node:module');
@@ -36,6 +36,31 @@ export function sealHooks() {
     });
   }
   nodeModule.syncBuiltinESMExports();
+}
+
+/**
+ * Refuse code from URLs other than file: and node: (data:, http:, https:, blob:), from the app's first line:
+ * lootless-start's preload calls it (lockdown at listen() refused them only from then on). The URL as resolved, so
+ * that a specifier the URL parser reads otherwise (' data:...') is seen as what it loads.
+ */
+export function refuseCodeUrls() {
+  registerHooks({
+    resolve(specifier, context, next) {
+      const resolved = next(specifier, context);
+      const url = resolved?.url;
+      const ok = typeof url === 'string' && ((url.length > 5 && url[0] === 'f' && url[1] === 'i' && url[2] === 'l' && url[3] === 'e' && url[4] === ':') || (url.length > 5 && url[0] === 'n' && url[1] === 'o' && url[2] === 'd' && url[3] === 'e' && url[4] === ':'));
+      if (!ok) {
+        let scheme = 'a non-file';
+        if (typeof url === 'string') {
+          let end = 0;
+          while (end < url.length && end < 16 && url[end] !== ':') end++;
+          scheme = `a ${StringPrototypeSlice(url, 0, end + 1)}`;
+        }
+        throw Object.assign(new Error(withHint(`[lootless] lootless-start: loading code from ${scheme} URL is refused`, 'load code from files of the project; there is no exception for this', SEE.inProcess)), { code: 'ERR_LOOTLESS_LOCKDOWN' });
+      }
+      return resolved;
+    },
+  });
 }
 
 /**
