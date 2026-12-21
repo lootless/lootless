@@ -110,7 +110,7 @@ app.get(path, {
 }, handler);
 ```
 
-Routes match in registration order, except that wildcard routes (`/files/*`, `app.static()`) are tried after all others.
+Routes match in registration order, except that wildcard routes (`/files/*`, `app.static()`) are tried after all others. Without a `params` schema, a parameter, and each segment of a wildcard, is letters, digits, and `._~-` only; anything else is a 404. For other names, declare them: `params: { '*': s.array(s.string({ max: 100 })) }`.
 
 ### Handler return values
 - `html\`...\`` → HTML response

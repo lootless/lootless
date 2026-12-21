@@ -808,15 +808,16 @@ export class App {
     applySecurityHeaders(res, { secure, csp: buildCsp(nonce, this._csp, secure), reportOnly: this._cspReportOnly });
 
     try {
-      if (!SUPPORTED_METHODS.has(req.method)) throw new HttpError(501, 'Method not supported');
-      this.#checkHost(req);
+      // first, so that requests refused below count too (each is an event: a flood of them filled the log unlimited)
       const ip = this.#clientIp(req);
-      const target = parseTarget(req.url, this._limits.params);
-
       if (this._rateLimiter) {
         const waiting = this.#limit(this._rateLimiter, ip, req, res);
         if (waiting) await waiting;
       }
+      if (!SUPPORTED_METHODS.has(req.method)) throw new HttpError(501, 'Method not supported');
+      this.#checkHost(req);
+      const target = parseTarget(req.url, this._limits.params);
+
       if (applyCors(this._cors, req, res)) return; // preflight answered
 
       const { route, params, allowed } = this.#match(req.method, target.segments);
@@ -888,6 +889,8 @@ export class App {
         for (const name of route.matcher.names) {
           if (!DEFAULT_PARAM.test(params[name])) throw new HttpError(404);
         }
+        // the segments of a wildcard as well (static files check their own names: spaces and accents are fine there)
+        if (params['*'] && !STATIC_HANDLERS.has(route.handler) && !params['*'].every((seg) => DEFAULT_PARAM.test(seg))) throw new HttpError(404);
         ctx.params = params;
       }
       if (route.schemas.query) ctx.query = validate(route.schemas.query, target.query, { coerce: true });
@@ -941,7 +944,7 @@ export class App {
     if (r.storeError) this._event('rate_limit_store_error', { req, ip }, { error: r.storeError });
     if (!r.ok) {
       res.setHeader('Retry-After', String(r.retryAfter));
-      this._event('rate_limited', { req, ip }, {});
+      if (!r.repeat) this._event('rate_limited', { req, ip }, {}); // once per client and window
       throw new HttpError(429, 'Too many requests');
     }
   }

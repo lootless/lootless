@@ -112,7 +112,7 @@ describe('[ratelimit] stores', () => {
       async () => ({ count: 1, resetMs: NaN }),
     ];
     for (const increment of cases) assert.equal((await new RateLimiter({ store: { increment } }).hit('1.2.3.4')).ok, true, String(increment));
-    assert.deepEqual(new RateLimiter({ max: 1, store: { increment: () => ({ count: 9, resetMs: 1e300 }) } }).hit('1.2.3.4'), { ok: false, retryAfter: 60 });
+    assert.deepEqual(new RateLimiter({ max: 1, store: { increment: () => ({ count: 2, resetMs: 1e300 }) } }).hit('1.2.3.4'), { ok: false, retryAfter: 60 });
     assert.throws(() => new RateLimiter({ store: cases[0], storeTimeoutMs: 2 ** 31 }), /storeTimeoutMs must be at most 60000/);
   });
 

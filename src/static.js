@@ -54,7 +54,9 @@ export async function serveStatic(ctx, root, segments) {
   // Open before answering: a file that cannot be read (permissions, deleted after stat) is a 404, not a dropped connection
   let stream = null;
   if (ctx.method !== 'HEAD') {
-    stream = createReadStream(real);
+    // no further than the size announced: a file that grows meanwhile (a log) would send more than its Content-Length,
+    // which the next reader of the connection takes for the start of another response
+    stream = createReadStream(real, { end: Math.max(0, info.size - 1) });
     try {
       await new Promise((resolve, reject) => {
         stream.once('open', resolve);
@@ -74,7 +76,8 @@ export async function serveStatic(ctx, root, segments) {
   res.setHeader('Content-Length', info.size);
   res.setHeader('Cache-Control', 'public, max-age=3600');
 
-  if (!stream) {
+  if (!stream || info.size === 0) {
+    stream?.destroy();
     res.end();
     return;
   }
@@ -87,7 +90,9 @@ export async function serveStatic(ctx, root, segments) {
     });
   });
   try {
-    await Promise.race([pipeline(stream, res), left]);
+    await Promise.race([pipeline(stream, res, { end: false }), left]);
+    if (stream.bytesRead < info.size) res.destroy(); // it shrank: cut the response short, do not leave the client waiting
+    else res.end();
   } catch (e) {
     // a client that left while the file was being opened: pipeline refuses the closed response, and leaves the file open
     stream.destroy();
