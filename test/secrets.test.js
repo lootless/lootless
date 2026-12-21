@@ -259,3 +259,375 @@ test('[secrets] a frozen logger works (listen threw), and strings in plain objec
     await t.close();
   }
 });
+
+// Streamed responses: what a handler writes to ctx.res itself (write, end, a piped stream) is checked as it goes,
+// with bounded memory. Static files are not, by design.
+describe('[secrets] streamed responses', () => {
+  const http = require('node:http');
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const { Readable } = require('node:stream');
+  const B64 = Buffer.from(`{"key":"${KEY}"}`).toString('base64');
+  const pause = () => new Promise((r) => setTimeout(r, 30));
+  /** Every byte the client received, and whether the response ended or the connection was cut. */
+  const fetchRaw = (port, p) => new Promise((resolve, reject) => {
+    const req = http.get({ host: '127.0.0.1', port, path: p, headers: { host: 'app.test' }, agent: false }, (res) => {
+      const chunks = [];
+      let done = false;
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => { done = true; });
+      res.on('close', () => resolve({ status: res.statusCode, headers: res.headers, text: Buffer.concat(chunks).toString('utf8'), complete: done && res.complete }));
+      res.on('error', () => {});
+    });
+    // cut before the head left the server: nothing arrived at all
+    req.on('error', (e) => (e.code === 'ECONNRESET' ? resolve({ status: null, headers: {}, text: '', complete: false }) : reject(e)));
+  });
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lootless-stream-'));
+  fs.writeFileSync(path.join(dir, 'config.txt'), `key=${KEY}`);
+  const routes = (app) => {
+    // the base64 of a JSON blob holding the key, split across writes at awkward places
+    app.get('/split', { public: true }, async (ctx) => {
+      ctx.res.setHeader('Content-Type', 'text/plain');
+      ctx.res.write('start ');
+      await pause();
+      for (let i = 0; i < B64.length; i += 5) {
+        ctx.res.write(B64.slice(i, i + 5));
+        await pause();
+      }
+      ctx.res.end(' done');
+    });
+    // the same, written in one turn of the event loop
+    app.get('/burst', { public: true }, (ctx) => {
+      ctx.res.setHeader('Content-Type', 'text/plain');
+      ctx.res.write('start ');
+      for (let i = 0; i < B64.length; i += 5) ctx.res.write(B64.slice(i, i + 5));
+      ctx.res.end(' done');
+    });
+    app.get('/piped', { public: true }, (ctx) => {
+      ctx.res.writeHead(200, { 'Content-Type': 'text/plain' });
+      Readable.from(['line 1\n', `key: ${KEY.slice(0, 10)}`, `${KEY.slice(10)}\n`, 'line 3\n']).pipe(ctx.res);
+      return new Promise((r) => ctx.res.on('close', r));
+    });
+    app.get('/header', { public: true }, (ctx) => {
+      ctx.res.writeHead(200, { 'X-Debug': `token=${KEY}`, 'Content-Type': 'text/plain' });
+      ctx.res.end('ok');
+    });
+    app.get('/whole', { public: true }, (ctx) => {
+      ctx.res.end(`config: ${KEY}`);
+    });
+    app.get('/events', { public: true }, async (ctx) => {
+      ctx.res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      for (const n of ['one', 'two', 'three']) {
+        ctx.res.write(`data: ${n}\n\n`);
+        await pause();
+      }
+      ctx.res.end();
+    });
+    app.static('/files', dir);
+  };
+  async function app(options) {
+    const events = [];
+    const t = await start(routes, { rateLimit: false, egress: false, lockdown: false, onSecurityEvent: (e) => events.push(e), ...options });
+    return { t, events, leaks: () => events.filter((e) => e.type === 'secret_leak').map((e) => e.secret) };
+  }
+
+  test('reported, not blocked, by default: the body arrives whole, and the leak is reported once', async () => {
+    const { t, leaks } = await app({ secrets: { values: [KEY] } });
+    try {
+      const r = await fetchRaw(t.port, '/split');
+      assert.equal(r.status, 200);
+      assert.ok(r.complete);
+      assert.equal(r.text, `start ${B64} done`, 'bytes held back while they looked like a secret are sent after');
+      assert.deepEqual(leaks(), ['secrets.values[0]']);
+      const p = await fetchRaw(t.port, '/piped');
+      assert.equal(p.text, `line 1\nkey: ${KEY}\nline 3\n`);
+      assert.equal(leaks().length, 2);
+    } finally {
+      await t.close();
+    }
+  });
+
+  test('block: true closes the connection before a secret written after the headers, split however it was written', async () => {
+    const { t, leaks } = await app({ secrets: { values: [KEY], block: true } });
+    const decoded = (r) => Buffer.from(r.text.slice('start '.length), 'base64').toString('latin1');
+    try {
+      for (const p of ['/split', '/burst', '/piped']) {
+        const r = await fetchRaw(t.port, p);
+        assert.ok(r.status === 200 || r.status === null, `${p}: ${r.status}`);
+        assert.equal(r.complete, false, `${p}: the response is cut, not ended as if whole`);
+        assert.ok(!r.text.includes(KEY) && !decoded(r).includes(KEY), `${p}: never the whole form`);
+        // written in one turn: none of it goes out; across turns, what went out before the last piece cannot be recalled
+        if (p !== '/split') assert.ok(!r.text.includes(KEY.slice(0, 3)) && !decoded(r).includes(KEY.slice(0, 3)), `${p}: ${r.text}`);
+      }
+      assert.deepEqual(leaks(), ['secrets.values[0]', 'secrets.values[0]', 'secrets.values[0]']);
+    } finally {
+      await t.close();
+    }
+  });
+
+  test('block: true before the headers are sent: a bare 500, without the header or body that carried it', async () => {
+    const { t, leaks } = await app({ secrets: { values: [KEY], block: true } });
+    try {
+      for (const p of ['/header', '/whole']) {
+        const r = await fetchRaw(t.port, p);
+        assert.equal(r.status, 500, p);
+        assert.equal(r.text, '{"error":"Internal Server Error"}');
+        assert.equal(r.headers['x-debug'], undefined);
+        assert.ok(r.complete);
+      }
+      assert.equal(leaks().length, 2);
+    } finally {
+      await t.close();
+    }
+  });
+
+  test('events reach the client as they are written, and static files are not checked', async () => {
+    const { t, leaks } = await app({ secrets: { values: [KEY], block: true } });
+    try {
+      const got = [];
+      await new Promise((resolve, reject) => {
+        http.get({ host: '127.0.0.1', port: t.port, path: '/events', headers: { host: 'app.test' }, agent: false }, (res) => {
+          res.on('data', (c) => got.push(c.toString()));
+          res.on('end', resolve);
+        }).on('error', reject);
+      });
+      assert.deepEqual(got, ['data: one\n\n', 'data: two\n\n', 'data: three\n\n'], 'each event arrived as its own chunk, one turn later at most');
+      const f = await fetchRaw(t.port, '/files/config.txt');
+      assert.equal(f.status, 200);
+      assert.equal(f.text, `key=${KEY}`);
+      assert.deepEqual(leaks(), []);
+    } finally {
+      await t.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+test('[secrets] the stream matcher: bounded memory, the same bytes out, a split secret found once, holding by length only', () => {
+  const scanner = secretScanner({ secrets: [{ name: 'k', value: KEY }], fromEnv: false });
+  const body = `${'x'.repeat(5000)}${Buffer.from(KEY).toString('base64')}${'y'.repeat(3000)}`;
+  for (const size of [1, 3, 7, 64, 9000]) {
+    for (const flushEvery of [1, 0]) {
+      const m = scanner.stream();
+      let out = '';
+      let hits = 0;
+      for (let i = 0; i < body.length; i += size) {
+        const r = m.push(Buffer.from(body.slice(i, i + size)));
+        out += r.send;
+        if (r.hit) hits++;
+        if (flushEvery) out += m.flush().send;
+      }
+      out += m.flush().send;
+      assert.equal(out, body, `chunks of ${size}`);
+      assert.equal(hits, 1, `chunks of ${size}`);
+    }
+  }
+  // what is held depends on lengths only: the start of a secret and ordinary text of the same length go out alike
+  // (an independent audit read a secret byte by byte from which echoed guesses were held)
+  const sent = (chunks) => {
+    const m = scanner.stream();
+    return chunks.map((c) => m.push(Buffer.from(c)).send.length);
+  };
+  const hex = Buffer.from(KEY).toString('hex');
+  assert.deepEqual(sent(['data: ', hex.slice(0, 20), 'x'.repeat(100)]), sent(['data: ', 'f'.repeat(20), 'x'.repeat(100)]));
+});
+
+// independent audit of the streamed-body check (before its PR)
+describe('[secrets] streamed responses: audit regressions', () => {
+  const http = require('node:http');
+  const { once } = require('node:events');
+  const get = (port, p) => new Promise((resolve) => {
+    const req = http.get({ host: '127.0.0.1', port, path: p, headers: { host: 'app.test' }, agent: false }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('close', () => resolve({ status: res.statusCode, message: res.statusMessage, headers: res.headers, trailers: res.trailers, text: Buffer.concat(chunks).toString() }));
+      res.on('error', () => {});
+    });
+    req.on('error', () => resolve({ status: null, headers: {}, text: '' }));
+  });
+  const settled = [];
+  const routes = (app) => {
+    // the head is checked when the first write fixes it
+    app.get('/late-header', { public: true }, (ctx) => {
+      ctx.res.setHeader('X-Leak', KEY);
+      ctx.res.write('');
+      ctx.res.end('x');
+    });
+    app.get('/cookies', { public: true }, (ctx) => {
+      ctx.res.writeHead(200, ['Set-Cookie', 'a=1', 'Set-Cookie', 'b=2']);
+      ctx.res.end('ok');
+    });
+    app.get('/drain', { public: true }, async (ctx) => {
+      ctx.res.writeHead(200);
+      ctx.res.write('first ');
+      await new Promise((r) => setTimeout(r, 20));
+      if (!ctx.res.write(`x ${KEY}`)) await once(ctx.res, 'drain');
+      await new Promise((r) => ctx.res.end('z', r));
+      settled.push('drain');
+    });
+    app.get('/end-cb', { public: true }, async (ctx) => {
+      await new Promise((r) => ctx.res.end(`x ${KEY}`, r));
+      settled.push('end-cb');
+    });
+    app.get('/status-line', { public: true }, (ctx) => {
+      ctx.res.writeHead(200, `OK ${KEY}`);
+      ctx.res.end('ok');
+    });
+    app.get('/trailers', { public: true }, (ctx) => {
+      ctx.res.writeHead(200, { Trailer: 'X-T' });
+      ctx.res.write('body');
+      ctx.res.addTrailers({ 'X-T': KEY });
+      ctx.res.end();
+    });
+    app.get('/cookie-500', { public: true }, (ctx) => {
+      ctx.res.setHeader('Set-Cookie', 'sid=abc');
+      ctx.res.end(`config ${KEY}`);
+    });
+    app.get('/json-env', { public: true }, (ctx) => {
+      ctx.res.setHeader('X-Env', process.env.LOOTLESS_TEST_DB_TOKEN);
+      return { ok: true };
+    });
+  };
+  async function app(options) {
+    const events = [];
+    const t = await start(routes, { rateLimit: false, egress: false, lockdown: false, onSecurityEvent: (e) => events.push(e), ...options });
+    return { t, leaks: () => events.filter((e) => e.type === 'secret_leak').map((e) => e.secret) };
+  }
+
+  test('blocked: headers set before the head is written, the status line, and trailers; cookies kept, and dropped from a 500', async () => {
+    process.env.LOOTLESS_TEST_DB_TOKEN = 'env-token-0123456789abcdef';
+    const { t, leaks } = await app({ secrets: { values: [KEY], block: true } });
+    try {
+      const late = await get(t.port, '/late-header');
+      assert.equal(late.status, 500);
+      assert.equal(late.headers['x-leak'], undefined);
+      const cookies = await get(t.port, '/cookies');
+      assert.deepEqual(cookies.headers['set-cookie'], ['a=1', 'b=2'], 'the array form of writeHead keeps repeated headers');
+      const line = await get(t.port, '/status-line');
+      assert.equal(line.status, 500);
+      assert.ok(!line.message.includes(KEY));
+      const trailers = await get(t.port, '/trailers');
+      assert.equal(trailers.trailers['x-t'], undefined);
+      const c500 = await get(t.port, '/cookie-500');
+      assert.equal(c500.status, 500);
+      assert.equal(c500.headers['set-cookie'], undefined);
+      assert.equal(leaks().length, 4);
+    } finally {
+      await t.close();
+    }
+  });
+
+  test('a stopped response settles what the handler waits on: drain, and end callbacks', async () => {
+    const { t } = await app({ secrets: { values: [KEY], block: true } });
+    try {
+      settled.length = 0;
+      await get(t.port, '/drain');
+      await get(t.port, '/end-cb');
+      await new Promise((r) => setTimeout(r, 50));
+      assert.deepEqual(settled.sort(), ['drain', 'end-cb']);
+    } finally {
+      await t.close();
+    }
+  });
+
+  test('a response checked whole (ctx.json) is reported once, not again by the stream guard', async () => {
+    const { t, leaks } = await app({ secrets: { values: [KEY] } });
+    try {
+      assert.equal((await get(t.port, '/json-env')).status, 200);
+      assert.deepEqual(leaks(), ['env LOOTLESS_TEST_DB_TOKEN']);
+    } finally {
+      await t.close();
+    }
+  });
+});
+
+// second independent audit of the streamed-body check (before its PR)
+describe('[secrets] streamed responses: second audit regressions', () => {
+  const http = require('node:http');
+  const get = (port, p, method = 'GET') => new Promise((resolve) => {
+    const req = http.request({ host: '127.0.0.1', port, path: p, method, headers: { host: 'app.test' }, agent: false }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('close', () => resolve({ status: res.statusCode, message: res.statusMessage, headers: res.headers, text: Buffer.concat(chunks).toString() }));
+      res.on('error', () => {});
+    });
+    req.on('error', () => resolve({ status: null, headers: {}, text: '' }));
+    req.end();
+  });
+  const seen = {};
+  const routes = (app) => {
+    // write, then return: the first write fixed the head, so the stream goes on (it was a 204)
+    app.get('/short', { public: true }, (ctx) => {
+      ctx.res.setHeader('Content-Type', 'text/event-stream');
+      ctx.res.write(': hi\n\n');
+      setTimeout(() => ctx.res.end('data: done\n\n'), 20);
+    });
+    // a write's callback reports a connection that is gone
+    app.get('/gone', { public: true }, (ctx) => {
+      ctx.res.write('abc');
+      ctx.res.destroy();
+      return new Promise((resolve) => ctx.res.write('def', (err) => { seen.gone = err?.code ?? 'ok'; resolve(); }));
+    });
+    app.get('/status-json', { public: true }, (ctx) => {
+      ctx.res.statusMessage = `X ${KEY}`;
+      return { a: 1 };
+    });
+    app.get('/header-name', { public: true }, (ctx) => {
+      ctx.res.setHeader(`x-${Buffer.from(KEY).toString('hex')}`, 'v');
+      ctx.res.end('ok');
+    });
+    app.get('/length', { public: true }, (ctx) => {
+      ctx.res.end('hello');
+    });
+  };
+  async function app(options) {
+    const events = [];
+    const t = await start(routes, { rateLimit: false, egress: false, lockdown: false, onSecurityEvent: (e) => events.push(e), ...options });
+    return { t, leaks: () => events.filter((e) => e.type === 'secret_leak').length };
+  }
+
+  test('the first write fixes the head, a gone connection fails its writes, and a body ended in one call has its length', async () => {
+    const { t } = await app({ secrets: { values: [KEY], block: true } });
+    try {
+      const r = await get(t.port, '/short');
+      assert.equal(r.status, 200);
+      assert.equal(r.text, ': hi\n\ndata: done\n\n');
+      await get(t.port, '/gone');
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      assert.notEqual(seen.gone, 'ok');
+      const len = await get(t.port, '/length');
+      assert.equal(len.headers['content-length'], '5');
+      assert.equal(len.headers['transfer-encoding'], undefined);
+    } finally {
+      await t.close();
+    }
+  });
+
+  test('the status line and header names are checked, also for bodies checked whole', async () => {
+    const { t, leaks } = await app({ secrets: { values: [KEY], block: true } });
+    try {
+      const status = await get(t.port, '/status-json');
+      assert.equal(status.status, 500);
+      assert.ok(!status.message.includes(KEY));
+      const name = await get(t.port, '/header-name');
+      assert.equal(name.status, 500);
+      assert.ok(!Object.keys(name.headers).some((k) => k.includes(Buffer.from(KEY).toString('hex'))));
+      assert.equal(leaks(), 2);
+    } finally {
+      await t.close();
+    }
+  });
+
+  test('without blocking nothing is held; with it, the length held is rounded, not the secret\'s', () => {
+    const scanner = secretScanner({ secrets: [{ name: 'k', value: KEY }], fromEnv: false });
+    const plain = scanner.stream();
+    assert.equal(plain.push(Buffer.from('data: one\n\n')).send.toString(), 'data: one\n\n');
+    const held = (value) => {
+      const m = secretScanner({ secrets: [{ name: 'k', value }], fromEnv: false }).stream({ hold: true });
+      return 1000 - m.push(Buffer.alloc(1000, 'x')).send.length;
+    };
+    assert.equal(held(KEY), 256);
+    assert.equal(held(`${KEY}${KEY}`), 256, 'another length, the same hold');
+  });
+});

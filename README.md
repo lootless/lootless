@@ -160,7 +160,7 @@ npx lootless-check src                # in CI
 
 ## Secrets: tripwires on responses and logs
 
-A response that contains one of the app's secrets (its key, secret-named environment variables, URL passwords, given values; raw or encoded) is reported, the app's log lines have them replaced with `[redacted]`, and with `block: true` a response carrying an unguessable one becomes a 500. [docs/SECRETS.md](docs/SECRETS.md).
+A response that contains one of the app's secrets (its key, secret-named environment variables, URL passwords, given values; raw or encoded; streamed bodies too) is reported, the app's log lines have them replaced with `[redacted]`, and with `block: true` a response carrying an unguessable one becomes a 500. [docs/SECRETS.md](docs/SECRETS.md).
 
 ## Isolation (experimental): limit what a breach can reach
 

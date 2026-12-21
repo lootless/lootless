@@ -104,6 +104,57 @@ export function secretScanner({ secrets = [], fromEnv = true, env = process.env 
       for (const e of entries) if (out.includes(e.form)) out = out.split(e.form).join('[redacted]');
       return out;
     },
+    /** A matcher for one streamed body (src/app.js): see streamMatcher. */
+    stream: (options) => streamMatcher(entries, options),
+  };
+}
+
+/**
+ * Checks a body written in chunks, with bounded memory. Each chunk is checked together with the end of what came
+ * before (one byte less than the longest form), so a secret split across writes is found, once. The last `hold`
+ * bytes of what was pushed are held back until flush() (the caller flushes on the next turn of the event loop) or the
+ * next push: a secret split across writes made in one turn is found before any of it is sent. What is held never
+ * depends on the content, so the timing and framing of a stream say nothing about the secrets (holding only what
+ * looked like the start of one did: a client could read a secret byte by byte from when its own echoed guesses
+ * arrived). Holding is only for blocking (`hold: true`, and a blockable secret to block): a report needs only the
+ * look back. The length held is rounded up (256 bytes at least, then powers of two), so how a stream is split does
+ * not tell the length of a secret either. push(chunk) returns { hit, send }: the first secret found in the new bytes
+ * (or null), and the bytes that may be sent now. flush() returns { send }.
+ */
+function streamMatcher(entries, { hold: holding = false } = {}) {
+  const forms = entries.map((e) => ({ name: e.name, blockable: e.blockable, bytes: Buffer.from(e.form, 'utf8') }));
+  const keep = Math.max(0, ...forms.map((f) => f.bytes.length - 1));
+  const longestBlockable = Math.max(0, ...forms.filter((f) => f.blockable).map((f) => f.bytes.length - 1));
+  let hold = 0;
+  if (holding && longestBlockable) for (hold = 256; hold < longestBlockable; hold *= 2);
+  const look = Math.max(keep, hold);
+  let before = Buffer.alloc(0); // the last `look` bytes pushed, sent or held
+  let held = 0; // how many bytes at the end of `before` are not sent yet
+  // a form that ends in data[fresh..]: one found earlier is not found again
+  const find = (data, fresh) => {
+    let hit = null;
+    for (const f of forms) {
+      if (data.length < f.bytes.length || data.indexOf(f.bytes, Math.max(0, fresh - f.bytes.length + 1)) === -1) continue;
+      if (f.blockable) return { name: f.name, blockable: true };
+      hit ??= { name: f.name, blockable: false };
+    }
+    return hit;
+  };
+  return {
+    push(chunk) {
+      const data = before.length ? Buffer.concat([before, chunk]) : chunk;
+      const hit = forms.length ? find(data, before.length) : null;
+      const cut = Math.max(before.length - held, data.length - hold);
+      const send = data.subarray(before.length - held, cut);
+      held = data.length - cut;
+      before = Buffer.from(data.subarray(Math.max(0, data.length - look)));
+      return { hit, send };
+    },
+    flush() {
+      const send = before.subarray(before.length - held);
+      held = 0;
+      return { send };
+    },
   };
 }
 
