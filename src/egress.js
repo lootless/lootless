@@ -234,22 +234,28 @@ export function guardEgress({ allow, allowMetadata = false, mode = 'enforce', lo
   Object.defineProperty(net.Socket.prototype, 'connect', {
     value: function (...args) {
       // net.connect() passes [options, callback] already normalized (marked with a symbol); keep that marking
+      // Arguments read as Node's lib/net.js reads them (normalizeArgs, then lookupAndConnect's checks); a call Node
+      // refuses (no port, a bad port, a host with a NUL, a lookup that is not a function) goes to Node as it is, so it
+      // throws what it throws. Node's own net tests run against this guard (test/node-conformance).
       const normalized = Array.isArray(args[0]) ? args[0] : null;
+      if (!normalized && args.length === 0) return connect.apply(this, args);
       let options = normalized ? normalized[0] : args[0];
       let rest = null;
       if (options === null || typeof options !== 'object') {
         // connect(port[, host][, cb]) or connect(path[, cb])
         // a pipe or socket path, by net's own rule (isPipeName): '0x50', ' 80', or '8e1' are TCP ports
         if (typeof options === 'string' && !(Number(options) >= 0)) return connect.apply(this, args);
-        const port = Number(options);
-        const host = typeof args[1] === 'string' ? args[1] : 'localhost';
-        const cb = args.find((a) => typeof a === 'function');
-        options = { port, host };
-        rest = cb ? [cb] : [];
+        const last = args[args.length - 1];
+        options = { port: options, ...(args.length > 1 && typeof args[1] === 'string' ? { host: args[1] } : {}) };
+        rest = typeof last === 'function' ? [last] : [];
       }
       // a pipe or Unix socket, by the same test net uses (http agents pass path: null for TCP)
       if (options.path) return connect.apply(this, args);
-      const host = options.host ?? 'localhost';
+      const validPort = (p) => (typeof p === 'number' || (typeof p === 'string' && p.trim().length > 0)) && +p === +p >>> 0 && +p <= 0xffff;
+      if (options.port === undefined || !validPort(options.port) || (options.host != null && options.host !== '' && (typeof options.host !== 'string' || options.host.includes('\u0000'))) || (options.lookup !== undefined && typeof options.lookup !== 'function')) {
+        return connect.apply(this, args);
+      }
+      const host = options.host || 'localhost';
       const port = Number(options.port);
       const literal = policy.host(host, port);
       if (literal) {
@@ -269,6 +275,8 @@ export function guardEgress({ allow, allowMetadata = false, mode = 'enforce', lo
         inner(hostname, opts, (err, address, fam) => {
           if (err) return cb(err, address, fam);
           const list = Array.isArray(address) ? address : [{ address, family: fam }];
+          // what is not an address (a lookup that answered nothing usable) is Node's to refuse, as it would
+          if (list.some((a) => typeof a?.address !== 'string' || !net.isIP(a.address))) return cb(err, address, fam);
           for (const a of list) {
             const reason = policy.address(a.address, port, named);
             if (!reason) continue;
@@ -327,9 +335,35 @@ function guardUdp(policy, refuse) {
       return false;
     }
   };
-  // what Node would throw at once (a bad port, a closed or connected socket) it still throws at once: a call it refuses
-  // is passed to it as it is, before any lookup
-  const validPort = (p) => Number.isInteger(Number(p)) && Number(p) > 0 && Number(p) < 65536 && !(typeof p === 'string' && p.trim() === '');
+  // What Node would throw at once it still throws at once: a call Node refuses is passed to it as it is, before any
+  // lookup. The checks below are those of Node's lib/dgram.js (send, sliceBuffer, fixBufferList, connect,
+  // validatePort, healthCheck), in its order; Node's own dgram tests run against this guard (test/node-conformance).
+  const validPort = (p) => (typeof p === 'number' || (typeof p === 'string' && p.trim().length > 0)) && +p === +p >>> 0 && +p <= 0xffff && +p !== 0;
+  const isView = (b) => ArrayBuffer.isView(b);
+  const message = (buffer, offset, length, long) => {
+    if (long) {
+      if (typeof buffer !== 'string' && !isView(buffer)) return false;
+      const size = typeof buffer === 'string' ? Buffer.byteLength(buffer) : buffer.byteLength;
+      const o = offset >>> 0;
+      const l = length >>> 0;
+      return o <= size && o + l <= size;
+    }
+    if (Array.isArray(buffer)) return buffer.every((b) => typeof b === 'string' || isView(b));
+    return typeof buffer === 'string' || isView(buffer);
+  };
+  // closed sockets (Node's healthCheck), and connects under way (a second one throws, as Node's state says)
+  const closed = new WeakSet();
+  const connecting = new WeakSet();
+  const originalClose = proto.close;
+  Object.defineProperty(proto, 'close', {
+    value: function close(...args) {
+      closed.add(this);
+      return Reflect.apply(originalClose, this, args);
+    },
+    writable: false,
+    configurable: false,
+    enumerable: false,
+  });
   const deliver = (socket, callback, err) =>
     process.nextTick(() => {
       if (typeof callback === 'function') callback(err);
@@ -372,7 +406,7 @@ function guardUdp(policy, refuse) {
       let addressAt = long ? 4 : 2;
       if (typeof args[addressAt] === 'function') addressAt = -1; // (msg, port, cb): no address, the loopback
       const addr = addressAt === -1 ? undefined : args[addressAt];
-      if (!validPort(args[portAt]) || (addr !== undefined && addr !== null && typeof addr !== 'string')) return Reflect.apply(originalSend, this, args);
+      if (!message(args[0], args[1], args[2], long) || !validPort(args[portAt]) || (addr !== undefined && addr !== null && typeof addr !== 'string') || closed.has(this)) return Reflect.apply(originalSend, this, args);
       const cb = args.find((a, i) => i > portAt && typeof a === 'function');
       return check(this, args[portAt], addr, (err) => deliver(this, cb, err), (checked) => {
         if (addressAt !== -1 && checked !== undefined) args[addressAt] = checked;
@@ -387,9 +421,25 @@ function guardUdp(policy, refuse) {
     value: function connect(port, address, callback) {
       const cb = typeof address === 'function' ? address : callback;
       const addr = typeof address === 'function' ? undefined : address;
-      if (!validPort(port) || connected(this) || (addr !== undefined && addr !== null && typeof addr !== 'string')) return Reflect.apply(originalConnect, this, [port, address, callback].filter((a) => a !== undefined));
+      if (!validPort(port) || connected(this) || (addr !== undefined && addr !== null && typeof addr !== 'string') || closed.has(this)) return Reflect.apply(originalConnect, this, [port, address, callback].filter((a) => a !== undefined));
+      // Node marks the socket as connecting at once: a second connect while a name is looked up throws, as it would
+      if (connecting.has(this)) throw Object.assign(new Error('Already connected'), { code: 'ERR_SOCKET_DGRAM_IS_CONNECTED' });
+      connecting.add(this);
+      const done = () => connecting.delete(this);
       // a refused connect is an 'error' of the socket, as a failed one is: the callback is a 'connect' listener
-      return check(this, port, addr, (err) => process.nextTick(() => this.emit('error', err)), (checked) => Reflect.apply(originalConnect, this, [port, checked ?? addr, cb].filter((a) => a !== undefined)));
+      return check(
+        this,
+        port,
+        addr,
+        (err) => {
+          done();
+          process.nextTick(() => this.emit('error', err));
+        },
+        (checked) => {
+          done();
+          Reflect.apply(originalConnect, this, [port, checked ?? addr, cb].filter((a) => a !== undefined));
+        },
+      );
     },
     writable: false,
     configurable: false,

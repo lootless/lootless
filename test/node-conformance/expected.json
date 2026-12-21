@@ -1,0 +1,5 @@
+{
+  "egress": {
+    "test-net-connect-call-socket-connect.js": "The test replaces net.Socket.prototype.connect. The guard defines it read-only on purpose: code in the app cannot take the check away."
+  }
+}
