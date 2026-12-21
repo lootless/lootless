@@ -32,7 +32,7 @@ const SECRET_FILES = [
   /^service-account.*\.json$/i,
 ];
 const NOT_SECRET = /^\.env\.(example|sample|template)$/i;
-const SECRET_DIRS = new Set(['.git', '.ssh', '.aws', '.gnupg']);
+const SECRET_DIRS = new Set(['.git', '.ssh', '.aws', '.gnupg']); // compared in lower case: .SSH is .ssh on Windows and macOS
 
 /**
  * Refuse to start if a directory the sandbox can read contains a file that looks like a secret.
@@ -40,13 +40,16 @@ const SECRET_DIRS = new Set(['.git', '.ssh', '.aws', '.gnupg']);
  * Links are followed (a link named `config` to ~/.aws is a way in), each real directory once. A scan cut short (too
  * many entries, too deep) is not a pass: `warn` gets what was left unchecked, since the sandbox can read it anyway.
  */
-export function assertNoSecretsReadable(dirs, { maxEntries = 20_000, maxDepth = 6, warn = (line) => process.stderr.write(`${line}\n`) } = {}) {
+export function assertNoSecretsReadable(dirs, { maxEntries = 20_000, maxDepth = 6, warn } = {}) {
+  const tell = typeof warn === 'function' ? warn : (line) => process.stderr.write(`${line}\n`);
   const found = [];
   const cut = new Set();
   const visited = new Set();
   let seen = 0;
   const secretFile = (name) => !NOT_SECRET.test(name) && SECRET_FILES.some((re) => re.test(name));
-  const walk = (dir, depth) => {
+  const secretDir = (name) => SECRET_DIRS.has(name.toLowerCase());
+  // onlyTop: a real node_modules is checked one level down (node_modules/.env), not through every package
+  const walk = (dir, depth, onlyTop = false) => {
     if (found.length >= 5) return;
     let real;
     try {
@@ -78,17 +81,20 @@ export function assertNoSecretsReadable(dirs, { maxEntries = 20_000, maxDepth = 
       const full = path.join(dir, e.name);
       let isDir = e.isDirectory();
       let names = [e.name];
-      if (e.isSymbolicLink()) {
+      const link = e.isSymbolicLink();
+      if (link) {
         try {
           isDir = statSync(full).isDirectory();
           names = [e.name, path.basename(realpathSync(full))];
         } catch {
-          continue; // a dangling link reads nothing
+          // a dangling link reads nothing now, but its target may appear later (a secrets mount): judge it by name
+          if (secretDir(e.name) || secretFile(e.name)) found.push(full);
+          continue;
         }
       }
       if (isDir) {
-        if (names.some((n) => SECRET_DIRS.has(n))) found.push(full);
-        else if (e.name !== 'node_modules') walk(full, depth + 1);
+        if (names.some(secretDir)) found.push(full);
+        else if (!onlyTop) walk(full, depth + 1, e.name === 'node_modules' && !link);
       } else if (names.some(secretFile)) {
         found.push(full);
       }
@@ -103,7 +109,7 @@ export function assertNoSecretsReadable(dirs, { maxEntries = 20_000, maxDepth = 
     );
   }
   if (cut.size) {
-    warn(
+    tell(
       `[lootless] not every file the sandbox can read was checked for secrets; the scan stopped at:\n  ${[...cut].slice(0, 5).join('\n  ')}\n` +
         '  fix: point the handler file (module or source) and allowRead at folders that hold only what the sandbox needs',
     );

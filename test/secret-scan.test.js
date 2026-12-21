@@ -106,3 +106,48 @@ test("a pool's warning goes to its log", async () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// independent audit of PR #52
+test('node_modules: a link by that name is followed; a real one is checked one level down, not through its packages', () => {
+  const dir = scratch();
+  const outside = scratch();
+  try {
+    writeFileSync(path.join(outside, '.env'), 'SECRET=1');
+    mkdirSync(path.join(dir, 'a'));
+    linkDir(outside, path.join(dir, 'a', 'node_modules'));
+    assert.throws(() => assertNoSecretsReadable([dir], { warn: () => {} }), /node_modules[\\/]\.env/);
+    const real = scratch();
+    try {
+      mkdirSync(path.join(real, 'node_modules', 'pkg', 'test'), { recursive: true });
+      writeFileSync(path.join(real, 'node_modules', 'pkg', 'test', 'fixture.pem'), '');
+      assert.deepEqual(assertNoSecretsReadable([real], { warn: () => {} }), { incomplete: [] }, "a package's test key is not the app's");
+      writeFileSync(path.join(real, 'node_modules', '.env'), 'SECRET=1');
+      assert.throws(() => assertNoSecretsReadable([real], { warn: () => {} }), /node_modules[\\/]\.env/);
+    } finally {
+      rmSync(real, { recursive: true, force: true });
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(outside, { recursive: true, force: true });
+  }
+});
+
+test('a dangling link is judged by its name, and secret folders by name in any case', () => {
+  const dir = scratch();
+  try {
+    const gone = path.join(dir, 'gone');
+    mkdirSync(gone);
+    linkDir(gone, path.join(dir, '.ssh'));
+    rmSync(gone, { recursive: true });
+    assert.throws(() => assertNoSecretsReadable([dir], { warn: () => {} }), /\.ssh/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+  const upper = scratch();
+  try {
+    mkdirSync(path.join(upper, '.AWS'));
+    assert.throws(() => assertNoSecretsReadable([upper], { warn: null }), /\.AWS/);
+  } finally {
+    rmSync(upper, { recursive: true, force: true });
+  }
+});

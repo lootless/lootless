@@ -2,7 +2,7 @@
 
 Handlers run in a **per-user sandbox** instead of the main process:
 - The environment is empty (no secrets), and only the allowed code directories are readable.
-  A pool refuses to start if those directories hold a secret-looking file (`.env`, `*.pem`, `id_rsa`, `credentials`, `.ssh`, `.aws`, ...), following links. The scan stops after 20,000 entries or six levels down, and then the pool's `log` says which folders it did not finish: point the handler file at a folder that holds only handler code.
+  A pool refuses to start if those directories hold a secret-looking file (`.env`, `*.pem`, `id_rsa`, `credentials`, `.ssh`, `.aws`, ...), following links (a real `node_modules` is checked one level down, not through every package). The scan stops after 20,000 entries or six levels down, and then the pool's `log` says which folders it did not finish: point the handler file at a folder that holds only handler code.
 - Writing files, spawning processes, and creating workers are blocked.
 - Data is reachable only through **narrow broker functions**, authorized by a signed, short-lived capability token.
 
