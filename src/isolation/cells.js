@@ -68,9 +68,9 @@ export class CellPool {
     for (const k of Object.keys(options)) if (!KEYS.has(k)) throw new Error(`[lootless] unknown cell pool option "${k}"`);
     const modulePath = options.module instanceof URL ? fileURLToPath(options.module) : path.resolve(String(options.module));
     const allowRead = [...new Set([SRC_DIR, path.dirname(modulePath), ...(options.allowRead ?? []).map((p) => path.resolve(p))])];
-    assertNoSecretsReadable(allowRead.filter((d) => d !== SRC_DIR));
     if (options.wasm !== undefined && typeof options.wasm !== 'boolean') throw new TypeError('[lootless] cells.wasm must be a boolean');
     if (options.log !== undefined && typeof options.log !== 'function') throw new TypeError('[lootless] cells.log must be a function');
+    assertNoSecretsReadable(allowRead.filter((d) => d !== SRC_DIR), { warn: options.log });
     this.#o = {
       modulePath,
       allowRead,

@@ -99,7 +99,7 @@ export function startSandboxHost(options) {
   }
   const root = realpathSync(path.resolve(appDir));
   const extra = allowRead.map((p) => realpathSync(path.resolve(p)));
-  assertNoSecretsReadable([root, ...extra]);
+  assertNoSecretsReadable([root, ...extra], { warn: typeof logger.warn === 'function' ? (line) => logger.warn(line) : undefined });
   positiveInt('host.memoryLimitMb', memoryLimitMb);
   positiveInt('host.shardMemoryMb', shardMemoryMb);
   positiveInt('host.maxChildren', maxChildren);

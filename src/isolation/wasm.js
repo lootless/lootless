@@ -56,9 +56,9 @@ export class WasmPool {
     this.#sourcePath = options.source instanceof URL ? fileURLToPath(options.source) : path.resolve(String(options.source ?? ''));
     if (!existsSync(this.#sourcePath)) throw new Error(`[lootless] wasm.source not found: ${this.#sourcePath}`);
     this.#report = sourceReporter(this.#sourcePath, readFileSync(this.#sourcePath, 'utf8'));
-    assertNoSecretsReadable([path.dirname(this.#sourcePath)]); // the runner can read the handler directory
     if (options.remote !== undefined && typeof options.remote !== 'string') throw new TypeError('[lootless] wasm.remote must be a socket path');
     if (options.log !== undefined && typeof options.log !== 'function') throw new TypeError('[lootless] wasm.log must be a function');
+    assertNoSecretsReadable([path.dirname(this.#sourcePath)], { warn: options.log }); // the runner can read the handler directory
     this.#o = {
       runners: positiveInt('wasm.runners', options.runners ?? 2),
       maxMessageBytes: positiveInt('wasm.maxMessageBytes', options.maxMessageBytes ?? 256 * 1024),

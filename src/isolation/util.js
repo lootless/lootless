@@ -1,4 +1,4 @@
-import { readdirSync } from 'node:fs';
+import { readdirSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 
 /** Only the minimal variables node.exe needs to start on Windows. Nothing that could be a secret. */
@@ -32,30 +32,70 @@ const SECRET_FILES = [
   /^service-account.*\.json$/i,
 ];
 const NOT_SECRET = /^\.env\.(example|sample|template)$/i;
-const SECRET_DIRS = new Set(['.git', '.ssh', '.aws', '.gnupg']);
+const SECRET_DIRS = new Set(['.git', '.ssh', '.aws', '.gnupg']); // compared in lower case: .SSH is .ssh on Windows and macOS
 
 /**
  * Refuse to start if a directory the sandbox can read contains a file that looks like a secret.
  * The permission model grants reads "per directory", so a .env in the app root would be readable by the sandbox as-is.
+ * Links are followed (a link named `config` to ~/.aws is a way in), each real directory once. A scan cut short (too
+ * many entries, too deep) is not a pass: `warn` gets what was left unchecked, since the sandbox can read it anyway.
  */
-export function assertNoSecretsReadable(dirs, { maxEntries = 20_000, maxDepth = 6 } = {}) {
+export function assertNoSecretsReadable(dirs, { maxEntries = 20_000, maxDepth = 6, warn } = {}) {
+  const tell = typeof warn === 'function' ? warn : (line) => process.stderr.write(`${line}\n`);
   const found = [];
+  const cut = new Set();
+  const visited = new Set();
   let seen = 0;
-  const walk = (dir, depth) => {
-    if (depth > maxDepth || found.length >= 5 || seen > maxEntries) return;
+  const secretFile = (name) => !NOT_SECRET.test(name) && SECRET_FILES.some((re) => re.test(name));
+  const secretDir = (name) => SECRET_DIRS.has(name.toLowerCase());
+  // onlyTop: a real node_modules is checked one level down (node_modules/.env), not through every package
+  const walk = (dir, depth, onlyTop = false) => {
+    if (found.length >= 5) return;
+    let real;
+    try {
+      real = realpathSync(dir);
+    } catch {
+      return;
+    }
+    if (visited.has(real)) return;
+    if (depth > maxDepth) {
+      cut.add(`${dir} (deeper than ${maxDepth} levels)`);
+      return;
+    }
+    if (seen >= maxEntries) {
+      cut.add(`${dir} (past ${maxEntries} entries)`);
+      return;
+    }
+    visited.add(real);
     let entries;
     try {
       entries = readdirSync(dir, { withFileTypes: true });
     } catch {
-      return;
+      return; // unreadable to this process, which the sandbox runs as
     }
     for (const e of entries) {
-      if (++seen > maxEntries) return;
+      if (++seen > maxEntries) {
+        cut.add(`${dir} (past ${maxEntries} entries)`);
+        return;
+      }
       const full = path.join(dir, e.name);
-      if (e.isDirectory()) {
-        if (SECRET_DIRS.has(e.name)) found.push(full);
-        else if (e.name !== 'node_modules') walk(full, depth + 1);
-      } else if (!NOT_SECRET.test(e.name) && SECRET_FILES.some((re) => re.test(e.name))) {
+      let isDir = e.isDirectory();
+      let names = [e.name];
+      const link = e.isSymbolicLink();
+      if (link) {
+        try {
+          isDir = statSync(full).isDirectory();
+          names = [e.name, path.basename(realpathSync(full))];
+        } catch {
+          // a dangling link reads nothing now, but its target may appear later (a secrets mount): judge it by name
+          if (secretDir(e.name) || secretFile(e.name)) found.push(full);
+          continue;
+        }
+      }
+      if (isDir) {
+        if (names.some(secretDir)) found.push(full);
+        else if (!onlyTop) walk(full, depth + 1, e.name === 'node_modules' && !link);
+      } else if (names.some(secretFile)) {
         found.push(full);
       }
       if (found.length >= 5) return;
@@ -68,4 +108,11 @@ export function assertNoSecretsReadable(dirs, { maxEntries = 20_000, maxDepth = 
         'Move them out of the handler directory, or point `module` at a directory that contains only handler code.',
     );
   }
+  if (cut.size) {
+    tell(
+      `[lootless] not every file the sandbox can read was checked for secrets; the scan stopped at:\n  ${[...cut].slice(0, 5).join('\n  ')}\n` +
+        '  fix: point the handler file (module or source) and allowRead at folders that hold only what the sandbox needs',
+    );
+  }
+  return { incomplete: [...cut] };
 }

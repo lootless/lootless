@@ -49,7 +49,7 @@ export class SandboxPool {
       problems.add('pool.allowRead must be an array of paths', "allowRead: ['./data/templates']");
     }
     const extraRead = Array.isArray(options.allowRead) ? options.allowRead.filter((p) => typeof p === 'string').map((p) => path.resolve(p)) : [];
-    problems.check(() => assertNoSecretsReadable([path.dirname(modulePath), ...extraRead]), 'move the handler file (and allowRead paths) to a folder without secrets, such as ./sandbox');
+    problems.check(() => assertNoSecretsReadable([path.dirname(modulePath), ...extraRead], { warn: typeof options.log === 'function' ? options.log : undefined }), 'move the handler file (and allowRead paths) to a folder without secrets, such as ./sandbox');
     const int = (name, value, example) => problems.check(() => positiveInt(`pool.${name}`, value), `${name}: ${example}`).value;
     this.#opts = {
       modulePath,
