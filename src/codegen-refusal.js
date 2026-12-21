@@ -511,69 +511,54 @@ export function guardVm(decide = null, options = {}) {
  * Module.prototype._compile turns a string into a CommonJS module: Node's loader passes it what it read from the
  * module's file, and anything else (new Module()._compile(input), what require-from-string does) is code from a
  * string, which V8's flag does not stop. From the first line, a call goes on when it is the loader's: the module
- * Module._extensions is loading, once (each extension is wrapped to say which), or a call from Node's ESM
- * translators (from the stack, for the few CommonJS modules import loads). Any other is compared with the file on
- * disk (and the realm's sources for packages in allow.codeGeneration), and refused when it differs. lockdown() at
- * listen() wraps it again.
+ * Module.prototype.load is loading, once (whatever extension loads it, so a require hook that transforms a file, as
+ * pirates or node-hook do, keeps working). Any other call is compared with the file on disk (and, under a policy, the
+ * realm's sources for packages in allow.codeGeneration), and refused when it differs. Node compiles the module's
+ * source inside Module.wrap's text when that was replaced: then every call is refused. lockdown() at listen() wraps
+ * it again.
  */
 export function guardModuleCompile() {
   const Module = process.getBuiltinModule('node:module').Module;
   const compile = Module.prototype._compile;
-  let loading = null; // the module an extension of the loader is loading, until its _compile starts
-  const extensions = Module._extensions;
-  const names = ReflectOwnKeys(extensions);
-  for (let i = 0; i < names.length; i++) {
-    const name = names[i];
-    const original = extensions[name];
-    if (typeof original !== 'function') continue;
-    const wrapped = {
-      [name](module, filename) {
-        const before = loading;
-        loading = module;
-        try {
-          return ReflectApply(original, this, arguments);
-        } finally {
-          loading = before;
-        }
-      },
-    }[name];
-    ObjectDefineProperty(wrapped, 'length', { value: original.length });
-    ObjectDefineProperty(extensions, name, { value: wrapped, writable: true, enumerable: true, configurable: true });
-  }
-  const fromTranslators = (fn) => {
+  const originalLoad = Module.prototype.load;
+  const wrap = Module.wrap;
+  const wrapper = Module.wrapper;
+  // the realm's registry, as the preload defined it (non-configurable) before any other code ran; without a policy
+  // there is none, and a registry app code plants later is not looked up
+  const rewritten = LAUNCH.policy ? ReflectGetOwnPropertyDescriptor(globalThis, SymbolFor('lootless.rewritten'))?.value : undefined;
+  let loading = null; // the module load() is loading, until its _compile starts
+  const load_ = function load(filename) {
+    const before = loading;
+    loading = this;
     try {
-      const sites = rawSitesAbove(fn, 8);
-      for (let i = 0; i < sites.length; i++) {
-        const f = fileOf(sites[i]);
-        if (typeof f !== 'string') continue;
-        if (StringPrototypeStartsWith(f, SRC_DIR)) continue; // lockdown's wrapper passes the loader's call on
-        return f === 'node:internal/modules/esm/translators';
-      }
-    } catch {}
-    return false;
+      return ReflectApply(originalLoad, this, arguments);
+    } finally {
+      loading = before;
+    }
   };
-  const wrapper = function _compile(content, filename) {
+  ObjectDefineProperty(load_, 'length', { value: originalLoad.length });
+  ObjectDefineProperty(Module.prototype, 'load', { value: load_, writable: true, enumerable: false, configurable: true });
+  const refused = (why, fn) => {
+    const e = new NativeEvalError(withHint(`[lootless] lootless-start: compiling a module ${why} is refused (Module.prototype._compile)`, 'load the module from its file (require or import), or bundle it ahead of time; there is no exception for this', SEE.inProcess));
+    ErrorCaptureStackTrace(e, fn);
+    return ObjectDefineProperty(e, 'code', { value: 'ERR_LOOTLESS_LOCKDOWN', writable: true, enumerable: false, configurable: true });
+  };
+  const _compile = function _compile(content, filename) {
+    if (Module.wrap !== wrap || Module.wrapper !== wrapper) throw refused('inside a replaced Module.wrap', _compile);
     if (loading !== null && this === loading) {
       loading = null; // once: the module's own code may not compile another string as itself
       return ReflectApply(compile, this, arguments);
     }
-    if (!fromTranslators(wrapper)) {
-      let same = false;
-      try {
-        const rewritten = globalThis[SymbolFor('lootless.rewritten')];
-        same = typeof filename === 'string' && typeof content === 'string' && (FsReadFileSync(filename, 'utf8') === content || (rewritten !== undefined && rewritten.has(filename, content) === true));
-      } catch {}
-      if (!same) {
-        const e = new NativeEvalError(withHint('[lootless] lootless-start: compiling a module from a string is refused (Module.prototype._compile)', 'load the module from its file (require or import), or bundle it ahead of time; there is no exception for this', SEE.inProcess));
-        ErrorCaptureStackTrace(e, wrapper);
-        throw ObjectDefineProperty(e, 'code', { value: 'ERR_LOOTLESS_LOCKDOWN', writable: true, enumerable: false, configurable: true });
-      }
-    }
+    let same = false;
+    try {
+      same = typeof filename === 'string' && typeof content === 'string' && (FsReadFileSync(filename, 'utf8') === content || (rewritten !== undefined && rewritten.has(filename, content) === true));
+    } catch {}
+    if (!same) throw refused('from a string', _compile);
     return ReflectApply(compile, this, arguments);
   };
-  ObjectDefineProperty(wrapper, 'length', { value: compile.length });
+  ObjectDefineProperty(_compile, 'length', { value: compile.length });
   // as Node defines it: lockdown() replaces it with its own wrapper (which calls this one)
-  ObjectDefineProperty(Module.prototype, '_compile', { value: wrapper, writable: true, enumerable: false, configurable: true });
+  ObjectDefineProperty(Module.prototype, '_compile', { value: _compile, writable: true, enumerable: false, configurable: true });
 }
 
 /** Whether V8 refuses strings as code in this process (lootless-start's flag, unless the policy lifted it). */

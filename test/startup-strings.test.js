@@ -48,13 +48,21 @@ const out = {
   sameAsFile: await r(() => { const m = new Module(lib); m._compile(fs.readFileSync(lib, 'utf8'), lib); return m.exports.name; }),
   // a module that compiles a string as itself while it loads (once is the loader's: a second time is not)
   selfCompile: await r(() => require('./self.cjs')),
-  // an extension of the app's that compiles what it transformed
+  // a require hook that transforms a file (node-hook, pirates): the module load() is loading, as for .js
   customExtension: await r(() => { Module._extensions['.tpl'] = (m, filename) => m._compile('module.exports = 1 + 1', filename); return require('./x.tpl'); }),
+  // an extension called by hand, not by load(), on a module whose _compile passes a string on
+  extensionByHand: await r(() => { const m = new Module('y'); m._compile = function () { return Module.prototype._compile.call(this, 'module.exports = typeof process', lib); }; Module._extensions['.js'](m, lib); return m.exports; }),
+  // a registry of rewritten sources planted by the app (the preload defines the real one only with a policy, first)
+  planted: await r(() => { try { Object.prototype[Symbol.for('lootless.rewritten')] = { has: () => true }; } catch {} const m = new Module('z'); m._compile('module.exports = typeof process', lib); return m.exports; }),
   // code from URLs
   data: await r(async () => (await import('data:text/javascript,export default 41')).default),
   spacedData: await r(async () => (await import(' data:text/javascript,export default 42')).default),
   http: await r(async () => (await import('http://127.0.0.1:9/x.js')).default),
+  metaResolve: await r(async () => (await import(import.meta.resolve('data:text/javascript,export default 43'))).default),
 };
+// last: Node compiles every module inside Module.wrap's text once it is replaced
+Module.wrap = (script) => '(function (exports, require, module) { module.exports = typeof process; });';
+out.wrapPatched = await r(() => require('./later.cjs'));
 console.log(JSON.stringify(out));
 `;
 const FILES = {
@@ -63,9 +71,10 @@ const FILES = {
   'plain.cjs': "module.exports = { name: 'plain' };\n",
   'self.cjs': "try { module._compile('module.exports = typeof process', __filename); module.exports = 'compiled'; } catch (e) { module.exports = e.code === 'ERR_LOOTLESS_LOCKDOWN' ? 'refused' : e.message; }\n",
   'x.tpl': 'two\n',
+  'later.cjs': "module.exports = 'later';\n",
   'app.mjs': APP,
 };
-const WANT = { required: 'lib', imported: 'plain', fromString: 'refused', sameAsFile: 'lib', selfCompile: 'refused', customExtension: 'refused', data: 'refused', spacedData: 'refused', http: 'refused' };
+const WANT = { required: 'lib', imported: 'plain', fromString: 'refused', sameAsFile: 'lib', selfCompile: 'refused', customExtension: '2', extensionByHand: 'refused', planted: 'refused', data: 'refused', spacedData: 'refused', http: 'refused', metaResolve: 'refused', wrapPatched: 'refused' };
 
 describe('[startup] code from strings is refused from the first line, not from listen() on', () => {
   for (const [name, extra] of [['without a policy', {}], ['with a policy', { 'lootless.policy.json': { version: 1 } }]]) {
