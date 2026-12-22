@@ -4,6 +4,10 @@
 *                         @sevesiz
 /src/lockdown.js          @sevesiz
 /src/egress.js            @sevesiz
+/src/egress-guard.js      @sevesiz
+/src/egress-worker-entry.js @sevesiz
+/src/egress-worker.cjs    @sevesiz
+/scripts/                 @sevesiz
 /src/secrets.js           @sevesiz
 /src/vault*.js            @sevesiz
 /src/isolation/           @sevesiz
