@@ -2,6 +2,16 @@
 
 export type TemplateEngine = 'ejs' | 'pug' | 'handlebars' | 'nunjucks';
 
+/**
+ * The tags that the HTML of renderString keeps, and the attributes of each. Other tags are dropped and their text kept;
+ * script, style, svg, and the like are dropped with their content. Elements and attributes that cannot be made safe
+ * (script, svg, form; on*, style, id) are an error here. 'any' keeps the author's markup as it is, scripts included.
+ */
+export type UserHtml = 'any' | { tags: Readonly<Record<string, readonly string[]>> };
+
+/** What renderString keeps by default: text, headings, lists, tables, links, and images. */
+export const USER_HTML: { readonly tags: Readonly<Record<string, readonly string[]>> };
+
 export interface TemplatesOptions {
   /** The engine, installed in the app's node_modules. Leave it out to use renderString only. */
   engine?: TemplateEngine;
@@ -19,6 +29,8 @@ export interface TemplatesOptions {
   options?: Record<string, unknown>;
   /** Bounds of renderString: template size (65536), block nesting (32), steps per render (100000), and the length of any string a render builds (1048576). */
   limits?: { templateBytes?: number; depth?: number; steps?: number; outputBytes?: number };
+  /** The tags and attributes that renderString keeps. Default USER_HTML. */
+  html?: UserHtml;
 }
 
 export interface Templates {
@@ -27,9 +39,10 @@ export interface Templates {
   render(name: string, data?: object): Promise<string>;
   /**
    * Render a template a user wrote, in a subset of Liquid that cannot run code: it reads only the data's own values,
-   * escapes every output, and is bounded by limits. A mistake is an error with code ERR_LOOTLESS_TEMPLATE.
+   * escapes every output, and is bounded by limits. A mistake is an error with code ERR_LOOTLESS_TEMPLATE. The result
+   * keeps only the tags and attributes that html allows (createTemplates' unless given here).
    */
-  renderString(source: string, data?: object): Promise<string>;
+  renderString(source: string, data?: object, options?: { html?: UserHtml }): Promise<string>;
   /** An Express view engine: app.engine('ejs', templates.express). */
   express(file: string, data: object, callback: (err: Error | null, html?: string) => void): void;
   /** Stop the worker; pending renders fail. */

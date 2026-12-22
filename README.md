@@ -142,7 +142,7 @@ html`${jsonScript('state', data)}
 Most remote code execution in Node apps passes through one of a few steps: a string becomes code (`eval`, `new Function`, reached through template injection, an unsafe deserializer, or a `constructor.constructor` chain), a polluted prototype feeds a gadget, code is loaded from a URL, or the app starts a process. Lootless refuses them in layers:
 
 - **`lootless-start`** runs the app under Node's permission model and V8 flags, so Node and V8 refuse these steps, not JavaScript that an attacker could work around. **`lootless.policy.json`** lists what an app needs beyond that, each with a reason, in one file a reviewer reads.
-- **Templates and schemas** compile ahead of time (`lootless-build`), or in a sealed worker (`createTemplates`); packages that must generate code at run time get only recorded code (`lootless.codegen.lock`); templates users write use `renderString`, a language that cannot run code.
+- **Templates and schemas** compile ahead of time (`lootless-build`), or in a sealed worker (`createTemplates`); packages that must generate code at run time get only recorded code (`lootless.codegen.lock`); templates users write use `renderString`, a language that cannot run code, and keep only allowed HTML tags.
 - **`app.listen()`** freezes built-in prototypes and refuses code loaded from URLs or writable directories; `lockdown: { strict: true }` adds JavaScript refusals for processes not started by `lootless-start`.
 - **`lootless-check`** finds these steps in your source, and in a pull request lists what a change to the policy widens.
 

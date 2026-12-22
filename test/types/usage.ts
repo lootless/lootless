@@ -515,12 +515,16 @@ createApp({ secrets: false });
 createApp({ secrets: { values: [1] } });
 
 // lootless/templates
-import { createTemplates } from 'lootless/templates';
+import { createTemplates, USER_HTML } from 'lootless/templates';
 const sealedViews = createTemplates({ engine: 'ejs', views: './views', timeoutMs: 500 });
 const sealedHtml: Promise<string> = sealedViews.render('page', { title: 'x' });
 void sealedHtml;
 const userTemplates = createTemplates({ limits: { steps: 10_000, outputBytes: 65_536 } });
 void userTemplates.renderString('{{ name | upcase }}', { name: 'a' });
+void userTemplates.renderString('<p>x</p>', {}, { html: { tags: { ...USER_HTML.tags, p: ['class'] } } });
+createTemplates({ html: 'any' });
+// @ts-expect-error: not a list of tags
+createTemplates({ html: 'none' });
 // @ts-expect-error: not an engine
 createTemplates({ engine: 'jade' });
 

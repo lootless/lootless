@@ -24,6 +24,9 @@ import { Worker } from 'node:worker_threads';
 import path from 'node:path';
 import { projectRoot } from './project.js';
 import { DATE_TAG } from './sealed-realm.js';
+import { htmlOption, USER_HTML } from './html-filter.js';
+
+export { USER_HTML };
 
 const EXT = { ejs: '.ejs', pug: '.pug', handlebars: '.hbs', nunjucks: '.njk' };
 
@@ -40,7 +43,9 @@ function serialize(data) {
 // that grows as fast as requests come in.
 const LIMIT_KEYS = ['templateBytes', 'depth', 'steps', 'outputBytes'];
 
-export function createTemplates({ engine, views = null, root, timeoutMs = 1000, memoryMb = 64, maxQueue = 256, options = {}, limits = {} } = {}) {
+export function createTemplates(given = {}) {
+  const { engine, views = null, root, timeoutMs = 1000, memoryMb = 64, maxQueue = 256, options = {}, limits = {} } = given;
+  const html = Object.hasOwn(given, 'html') ? given.html : undefined; // own: a polluted prototype does not turn the filter off
   if (engine !== undefined && !Object.hasOwn(EXT, engine)) throw new TypeError(`[lootless] createTemplates: engine must be one of ${Object.keys(EXT).join(', ')} (or none, for renderString only)`);
   if (views && engine === undefined) throw new TypeError('[lootless] createTemplates: a views folder needs an engine');
   if (limits === null || typeof limits !== 'object') throw new TypeError(`[lootless] createTemplates: limits must be an object ({ ${LIMIT_KEYS.join(', ')} })`);
@@ -48,6 +53,7 @@ export function createTemplates({ engine, views = null, root, timeoutMs = 1000, 
     if (!LIMIT_KEYS.includes(k)) throw new TypeError(`[lootless] createTemplates: unknown limit "${k}" (known: ${LIMIT_KEYS.join(', ')})`);
     if (!Number.isSafeInteger(limits[k]) || limits[k] < 1) throw new TypeError(`[lootless] createTemplates: limits.${k} must be a positive integer`);
   }
+  const userHtml = JSON.stringify(htmlOption(html, 'createTemplates'));
   const viewsDir = views ? path.resolve(views) : null;
   const projectDir = root ? path.resolve(root) : projectRoot(path.join(viewsDir ?? process.cwd(), '_'));
   const optionsJson = JSON.stringify(options);
@@ -122,7 +128,7 @@ export function createTemplates({ engine, views = null, root, timeoutMs = 1000, 
     timer = setTimeout(() => stop(w, `stopped after ${timeoutMs}ms`), timeoutMs);
     w.postMessage(current.message);
   };
-  const send = (kind, target, data, label) =>
+  const send = (kind, target, data, label, allowed) =>
     new Promise((resolve, reject) => {
       if (closed) return reject(new Error('[lootless] templates: closed'));
       let json;
@@ -133,7 +139,7 @@ export function createTemplates({ engine, views = null, root, timeoutMs = 1000, 
       }
       if (queue.length >= maxQueue) return reject(new Error(`[lootless] template ${label}: ${maxQueue} renders are already waiting (maxQueue)`));
       const id = nextId++;
-      queue.push({ id, label, resolve, reject, message: { id, kind, target, json, options: optionsJson } });
+      queue.push({ id, label, resolve, reject, message: { id, kind, target, json, options: optionsJson, allowed } });
       pump();
     });
 
@@ -147,9 +153,21 @@ export function createTemplates({ engine, views = null, root, timeoutMs = 1000, 
   /**
    * Render a template a user wrote, in the code-free language of src/user-templates.js (a subset of Liquid): it reads
    * only the data's own values, escapes every output, and is bounded by limits. A mistake in it is an error with
-   * code ERR_LOOTLESS_TEMPLATE, naming the line.
+   * code ERR_LOOTLESS_TEMPLATE, naming the line. The result keeps only the tags and attributes that `html` allows
+   * (createTemplates' by default, which is USER_HTML unless given; src/html-filter.js).
    */
-  const renderString = (source, data) => send('user', String(source), data, '(string)');
+  const renderString = (source, data, renderOptions = {}) => {
+    let allowed = userHtml;
+    try {
+      if (renderOptions === null || typeof renderOptions !== 'object') throw new TypeError('[lootless] renderString: options must be an object ({ html })');
+      for (const k of Object.keys(renderOptions)) if (k !== 'html') throw new TypeError(`[lootless] renderString: unknown option "${k}" (known: html)`);
+      const own = { ...renderOptions }.html; // read once
+      if (Object.hasOwn(renderOptions, 'html') && own !== undefined) allowed = JSON.stringify(htmlOption(own, 'renderString'));
+    } catch (e) {
+      return Promise.reject(e);
+    }
+    return send('user', String(source), data, '(string)', allowed);
+  };
   /** An Express view engine: app.engine('ejs', templates.express). */
   const express = (file, data, callback) => {
     if (!viewsDir) return callback(new Error('[lootless] templates: no views folder'));

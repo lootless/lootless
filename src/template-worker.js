@@ -10,6 +10,7 @@
 import { parentPort, workerData } from 'node:worker_threads';
 import { sealedRealm, DATE_TAG } from './sealed-realm.js';
 import { parseTemplate, renderTemplate, TemplateError } from './user-templates.js';
+import { filterHtml } from './html-filter.js';
 
 // This thread assumes a template can get out of its realm (an audit did, through a stack overflow inside V8's stack
 // formatting, which handed template code an error of this realm). What it would find here: nothing that turns a
@@ -67,7 +68,9 @@ const { projectRoot, engine, views, limits } = workerData;
 const parsed = new Map();
 let parsedChars = 0;
 const PARSED_CHARS = 256 * 1024;
-function renderUser(source, json) {
+let allowedJson = 'null'; // the last list used: most apps have one
+let allowed = null;
+function renderUser(source, json, list) {
   let tree = parsed.get(source);
   if (tree) parsed.delete(source);
   else {
@@ -81,14 +84,26 @@ function renderUser(source, json) {
     parsedChars -= oldest.length;
   }
   const data = JSON.parse(json, (k, v) => (v !== null && typeof v === 'object' && !Array.isArray(v) && typeof v[DATE_TAG] === 'string' ? v[DATE_TAG] : v));
-  return renderTemplate(tree, data, limits);
+  const html = renderTemplate(tree, data, limits);
+  if (list !== allowedJson) {
+    allowed = JSON.parse(list);
+    allowedJson = list;
+  }
+  if (allowed === null) return html; // html: 'any'
+  const maxLength = limits.outputBytes ?? 1024 * 1024;
+  try {
+    return filterHtml(html, allowed, { maxLength });
+  } catch (e) {
+    if (e instanceof RangeError) throw new TemplateError(`the HTML is longer than ${maxLength} characters (limits.outputBytes)`);
+    throw e;
+  }
 }
 let viewsRealm = null;
 
-parentPort.on('message', async ({ id, kind, target, json, options }) => {
+parentPort.on('message', async ({ id, kind, target, json, options, allowed }) => {
   let reply;
   try {
-    if (kind === 'user') reply = { id, html: renderUser(target, json) };
+    if (kind === 'user') reply = { id, html: renderUser(target, json, allowed) };
     else {
       viewsRealm ??= sealedRealm({ projectRoot, engine, views });
       const out = viewsRealm('file', target, json, options);
