@@ -192,7 +192,7 @@ app.post('/plugins/run', { body: { plugin: s.string({ max: 64 }), input: s.strin
 `eval` inside the sandbox is QuickJS's: the script it compiles finds what the handler file has, and no more. [`test/user-code.test.js`](../test/user-code.test.js) runs these examples.
 
 - **The output is the user's.** Whatever comes back was decided by whoever wrote the template or script. A template's HTML can hold any markup its author wants. Show it on a page of its own origin, or sanitize it with an allow-list sanitizer, and keep the default nonce CSP, which refuses inline scripts the page did not mark. Check a script's result against a schema before using it.
-- **Cost.** A transformer call that compiles and renders a small template costs about 0.7ms with ejs, 1.5ms with nunjucks, and 2.3ms with Handlebars (a 20-item loop; `renderString` takes 0.1ms). The same template rendered on every page view costs that each time, so render on write and store the result, or cache by the template's hash. A template that exhausts the CPU budget (`cpuMs`) fails with 503, alone.
+- **Cost.** A transformer call that compiles and renders a small template costs about 0.7ms with ejs, 1.5ms with nunjucks, and 2.3ms with Handlebars (a 20-item loop; `renderString` takes 0.2ms). The same template rendered on every page view costs that each time, so render on write and store the result, or cache by the template's hash. A template that exhausts the CPU budget (`cpuMs`) fails with 503, alone.
 - **Capability.** A plugin can do whatever its ops allow, for the user whose request it runs in. Grant read ops where you can, use `fresh: true` so it cannot wait for the user's later requests, and give it `owner` ops so that it cannot reach other users' rows.
 
 ## What isolation does not cover
