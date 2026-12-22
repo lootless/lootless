@@ -607,15 +607,17 @@ function occurrences(s, needle) {
   return n;
 }
 
-function replaceChecked(s, find, by, first, fits) {
+function replaceChecked(s, find, by, first, fits, charge) {
   if (find === '') {
     // Liquid inserts at the start only for replace_first; for replace, between every character
     const n = first ? 1 : s.length + 1;
     fits(s.length + n * by.length);
+    if (!first) charge(n); // a step per character, as split does
     return first ? by + s : by + [...s].join(by) + (s.length ? by : '');
   }
   const n = first ? (s.includes(find) ? 1 : 0) : occurrences(s, find);
   fits(s.length + n * (by.length - find.length));
+  if (!first) charge(Math.floor(n / 8));
   if (first) {
     const i = s.indexOf(find);
     return i === -1 ? s : s.slice(0, i) + by + s.slice(i + find.length);
@@ -668,9 +670,9 @@ const FILTERS = Object.freeze({
   strip_newlines: { arity: [0, 0], fn: (v) => str(v).replace(/\r?\n/g, '') },
   append: { arity: [1, 1], fn: (v, [a], { fits }) => (fits(str(v).length + str(a).length), str(v) + str(a)) },
   prepend: { arity: [1, 1], fn: (v, [a], { fits }) => (fits(str(v).length + str(a).length), str(a) + str(v)) },
-  replace: { arity: [2, 2], fn: (v, [a, b], { fits }) => replaceChecked(str(v), str(a), str(b), false, fits) },
+  replace: { arity: [2, 2], fn: (v, [a, b], { fits, charge }) => replaceChecked(str(v), str(a), str(b), false, fits, charge) },
   replace_first: { arity: [2, 2], fn: (v, [a, b], { fits }) => replaceChecked(str(v), str(a), str(b), true, fits) },
-  remove: { arity: [1, 1], fn: (v, [a], { fits }) => replaceChecked(str(v), str(a), '', false, fits) },
+  remove: { arity: [1, 1], fn: (v, [a], { fits, charge }) => replaceChecked(str(v), str(a), '', false, fits, charge) },
   remove_first: { arity: [1, 1], fn: (v, [a], { fits }) => replaceChecked(str(v), str(a), '', true, fits) },
   truncate: {
     arity: [0, 2],

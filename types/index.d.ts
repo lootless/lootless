@@ -593,7 +593,7 @@ interface RouteOptionsBase<Pa, Q, B> {
   csrf?: false;
   /** Per-route rate limit, in addition to the app-wide one. */
   rateLimit?: RateLimitOptions;
-  /** Body size limit in bytes for this route. */
+  /** Body size limit in bytes for this route. Above the app's own (limits.body), or above 1 MiB, authenticate() runs before the body is read. */
   bodyLimit?: number;
   /** Accept multipart/form-data file uploads (POST/PUT/PATCH/DELETE only). */
   upload?: UploadOptions;

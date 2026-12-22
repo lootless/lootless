@@ -12,7 +12,6 @@
 // dies unexpectedly, every session it held is moved to a randomly chosen quarantine shard. Each further crash clears the
 // suspects that were elsewhere and splits the rest again, so the attacker keeps fewer neighbours; a quarantine shard that dies holding a single suspect points at
 // that session, which is then refused for quarantineMs. Suspects leave quarantine after quarantineMs without another crash.
-import { fork } from 'node:child_process';
 import { randomInt } from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import path from 'node:path';
@@ -21,6 +20,7 @@ import { positiveInt } from '../ratelimit.js';
 import { minimalEnv, sanitizeLogText, assertNoSecretsReadable, sandboxStatus } from './util.js';
 import { SecureChannel } from './channel.js';
 import { remoteLauncher } from './remote.js';
+import { startSandbox } from './child.js';
 
 const SHARD_RUNTIME = fileURLToPath(new URL('./shard-runtime.js', import.meta.url));
 const ISOLATION_DIR = fileURLToPath(new URL('.', import.meta.url));
@@ -30,6 +30,17 @@ const KEYS = new Set([
   'idleMs', 'maxRequests', 'timeoutMs', 'maxMessageBytes', 'logBytes', 'log', 'wasm', 'watchdogMs', 'warmCells', 'remote', 'unsafeLocal',
   'quarantineShards', 'quarantineMs',
 ]);
+/** How long a shard may take to start. */
+const START_MS = 60_000;
+/**
+ * A cell can read the shard's pipe too, and what it takes the shard never gets: the app's messages, the one that ends
+ * that cell among them. So a shard that is sent work is asked now and then whether it still hears the app. Its main
+ * thread runs no one's code and answers at once; ANSWER_MS is for a busy machine, and LONGEST_MS for one whose answer is
+ * behind long results.
+ */
+const ASK_MS = 1_000;
+const ANSWER_MS = 5_000;
+const LONGEST_MS = 20_000;
 /** Upper bound on remembered suspects and refused sessions (oldest forgotten first). */
 const MAX_TRACKED = 100_000;
 /** Shard deaths this close together are treated as one infrastructure failure when deciding whom to refuse. */
@@ -145,7 +156,7 @@ export class CellPool {
       idleMs: o.idleMs, maxRequests: o.maxRequests, logBytes: o.logBytes, watchdogMs: o.watchdogMs, wasm: o.wasm, warmCells: o.warmCells,
     };
     // remote mode: execution flags are built by the sandbox host from its own config
-    const child = this.#launch ? this.#launch('shard', o.modulePath, shardConfig) : fork(SHARD_RUNTIME, [pathToFileURL(o.modulePath).href, JSON.stringify(shardConfig)], {
+    const child = this.#launch ? this.#launch('shard', o.modulePath, shardConfig) : startSandbox('shard', SHARD_RUNTIME, [pathToFileURL(o.modulePath).href, JSON.stringify(shardConfig)], {
       env: minimalEnv(),
       execArgv: [
         '--permission',
@@ -156,10 +167,8 @@ export class CellPool {
         '--disable-warning=SecurityWarning',
         '--disable-warning=ExperimentalWarning', // suppress the warning (which includes the PID) when sealing node:wasi
       ],
-      serialization: 'json',
-      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
     });
-    const shard = { index, quarantined, child, sessions: new Set(), seen: new Map(), pending: new Map(), dead: false, retired: false, tampered: false, logWindow: 0, logLeft: 0, logNotice: false, channel: new SecureChannel('app') };
+    const shard = { index, quarantined, child, sessions: new Set(), seen: new Map(), pending: new Map(), dead: false, retired: false, tampered: false, logWindow: 0, logLeft: 0, logNotice: false, asking: null, askedAt: 0, heardAt: 0, channel: new SecureChannel('app') };
     for (const s of [child.stdout, child.stderr]) {
       s.on('data', (c) => {
         if (!this.#allowLog(shard, c.length)) return;
@@ -297,10 +306,14 @@ export class CellPool {
   async run({ user, session, handler, ops, request }) {
     if (this.#closed) throw new HttpError(503, 'Service unavailable');
     const shard = this.#shardFor(session);
+    // a shard that never reports ready (a sandbox host that hangs) must not hold requests forever
+    let startTimer;
     try {
-      await shard.ready;
+      await Promise.race([shard.ready, new Promise((_, reject) => { startTimer = setTimeout(reject, START_MS); })]);
     } catch {
       throw new HttpError(503, 'Service unavailable');
+    } finally {
+      clearTimeout(startTimer);
     }
     const cap = this.#issue({ sub: user.id, sid: session, ops, aud: 'data-broker', ttlMs: this.#o.timeoutMs + 1_000 });
     const id = ++this.#seq;
@@ -324,8 +337,38 @@ export class CellPool {
         clearTimeout(timer);
         shard.pending.delete(id);
         reject(new HttpError(503, 'Service unavailable'));
-      }
+      } else this.#ask(shard);
     });
+  }
+
+  /** Ask the shard for an answer soon, unless that is under way. */
+  #ask(shard) {
+    if (shard.asking) return;
+    const later = (fn, ms) => { shard.asking = setTimeout(fn, ms).unref(); };
+    const missing = () => {
+      const now = performance.now();
+      if (now - shard.askedAt >= LONGEST_MS) return true;
+      return now - Math.max(shard.askedAt, shard.heardAt) >= ANSWER_MS && !shard.child.receiving;
+    };
+    const look = () => {
+      if (shard.dead) return;
+      // this thread may have been busy: what has come meanwhile is read first
+      if (missing()) later(() => (missing() ? this.#stalled(shard) : later(look, 500)), 250);
+      else later(look, 500);
+    };
+    later(() => {
+      shard.askedAt = performance.now();
+      if (this.#send(shard, { t: 'ping' })) later(look, ANSWER_MS);
+      else shard.asking = null;
+    }, ASK_MS);
+  }
+
+  #stalled(shard) {
+    if (shard.dead) return;
+    this.#onEvent({ type: 'shard_stalled', shard: shard.index });
+    shard.tampered = true;
+    shard.dead = true;
+    shard.child.kill('SIGKILL');
   }
 
   #send(shard, msg) {
@@ -349,7 +392,14 @@ export class CellPool {
       }
       const m = shard.channel.open(frame);
       if (m?.t === 'ready') return shard.onReady();
-      this.#onMessage(shard, m);
+      shard.heardAt = performance.now();
+      if (m?.t === 'pong') {
+        clearTimeout(shard.asking);
+        shard.asking = null;
+        if (shard.pending.size > 0) this.#ask(shard);
+        return;
+      }
+      this.#onMessage(shard, m).catch(() => shard.child.kill('SIGKILL'));
     } catch {
       // A forged, replayed, or garbled frame: a cell is writing to the shard's IPC descriptor. Kill the shard.
       this.#onEvent({ type: 'shard_channel_tampered', shard: shard.index });
@@ -402,6 +452,7 @@ export class CellPool {
 
   #onExit(shard, code, signal) {
     shard.dead = true;
+    clearTimeout(shard.asking);
     if (!this.#closed && !shard.retired) {
       // Who could have caused it: sessions the app sent work to recently (their cells may still be alive) and those
       // with requests in flight. The shard's own reports are not used: a compromised shard could lie.

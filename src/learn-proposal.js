@@ -116,6 +116,7 @@ export function propose(uses, { root, policy = null }) {
       case 'childProcess':
       case 'worker':
       case 'proto':
+      case 'sqlite':
         if (policy?.[use.kind]) continue;
         add(use.kind, '', use);
         break;

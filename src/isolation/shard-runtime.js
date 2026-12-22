@@ -4,13 +4,13 @@
 //
 // Trust boundary: cells are untrusted. The shard is one level further in than cells, but the host does not fully trust the shard either
 // (the host checks that a session the shard claims is actually assigned to that shard).
+import './link.js';
 import { Worker } from 'node:worker_threads';
 import { sanitizeLogText } from './util.js';
 import { SecureChannel } from './channel.js';
 
 const KEEP_ENV = new Set(['SystemRoot', 'SYSTEMROOT', 'windir']);
 for (const k of Object.keys(process.env)) if (!KEEP_ENV.has(k)) delete process.env[k];
-process.on('disconnect', () => process.exit(0));
 
 const handlerUrl = process.argv[2];
 const cfg = JSON.parse(process.argv[3]);
@@ -23,13 +23,16 @@ const cells = new Map();
 const warm = [];
 let cellSeq = 0;
 
-// Cells can read and write this process's IPC descriptor directly (shared fd table), so everything on it is encrypted
+// Cells can read and write the descriptor of the pipe to the app directly (shared fd table), so everything on it is encrypted
 // and authenticated. The handshake completes before any cell exists. See channel.js.
 const channel = new SecureChannel('shard');
 
 function send(m) {
-  if (process.connected && channel.established) process.send(channel.seal(m));
+  if (channel.established) process.send(channel.seal(m));
 }
+
+/** What a cell threw, as text: its message may be an object that does not become a string, which would throw here. */
+const text = (v) => (typeof v === 'string' ? v : typeof v === 'number' ? String(v) : v === undefined || v === null ? '' : `(${typeof v})`);
 
 function log(cell, chunk) {
   if (cell.logLeft <= 0) return;
@@ -52,7 +55,7 @@ function createCell() {
   worker.stderr.on('data', (c) => log(cell, c));
   worker.on('message', (m) => onCellMessage(cell, m));
   // uncaught exception/OOM -> 'exit' follows. Keep the reason for diagnostics (attacker-controlled string, so sanitize and limit length)
-  worker.on('error', (e) => send({ t: 'log', line: `[cell#${cell.id}] crashed: ${sanitizeLogText(String(e?.code ?? '') + ' ' + String(e?.message ?? e)).slice(0, 300)}` }));
+  worker.on('error', (e) => send({ t: 'log', line: `[cell#${cell.id}] crashed: ${sanitizeLogText(`${text(e?.code)} ${text(e?.message ?? e)}`).slice(0, 300)}` }));
   worker.on('exit', () => destroy(cell, 'exited'));
   return cell;
 }
@@ -86,6 +89,9 @@ function destroy(cell, reason) {
 
 function onCellMessage(cell, m) {
   if (!m || typeof m !== 'object') return;
+  // sent back to the cell below: anything but a number (a port that came with the message) could not be, and thrown
+  // here it ends the shard
+  if (m.t === 'call' && !Number.isSafeInteger(m.id)) return;
   if (m.t === 'res' && cell.pending.has(m.id)) {
     cell.pending.delete(m.id);
     // postMessage carries what JSON does not (a BigInt): thrown here, it ended the shard and every user's requests on it
@@ -148,7 +154,7 @@ process.on('message', (frame) => {
   } else if (m.t === 'kill') {
     const cell = cells.get(m.session);
     if (cell) destroy(cell, m.reason ?? 'killed');
-  }
+  } else if (m.t === 'ping') send({ t: 'pong' });
 });
 
 // Watchdog: measures per-cell off-heap memory (Buffer/ArrayBuffer) that the heap cap (resourceLimits) misses, and terminates only cells over the limit.

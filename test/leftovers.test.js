@@ -60,7 +60,17 @@ test('a static file that changes size while it is served never sends more than i
     c.on('data', (d) => { out += d; }).on('error', () => {});
     let closed = false;
     c.on('close', () => { closed = true; });
-    setTimeout(() => { c.destroy(); const [head, ...body] = out.split('\r\n\r\n'); resolve({ announced: Number(/content-length: (\d+)/i.exec(head)?.[1]), sent: body.join('').length, closed }); }, 250);
+    const read = () => {
+      const [head, ...body] = out.split('\r\n\r\n');
+      return { announced: Number(/content-length: (\d+)/i.exec(head)?.[1]), sent: body.join('').length, closed };
+    };
+    // until the response is there, or its connection closed; then a little longer, for what should not come
+    const from = Date.now();
+    const poll = setInterval(() => {
+      if (!closed && !(read().sent >= read().announced) && Date.now() - from < 10_000) return;
+      clearInterval(poll);
+      setTimeout(() => { c.destroy(); resolve(read()); }, 200);
+    }, 20);
   });
   try {
     assert.deepEqual(await get(1000, () => fs.appendFileSync(file, 'HTTP/1.1 200 OK')), { announced: 1000, sent: 1000, closed: false });

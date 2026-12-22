@@ -46,7 +46,7 @@ This table assumes sandboxes run on the [sandbox host](ISOLATION.md#production-a
 | With a bug in the sandbox itself, the attacker reaches | wasm | cell | process |
 |---|---|---|---|
 | a memory-safety bug in the engine inside | QuickJS: the request itself and the loaded file (memory is put back to the snapshot after every request) | — | — |
-| an escape into the process that runs it | needs a QuickJS bug and a V8 bug: requests in flight on that runner | needs a V8 bug: requests in flight on that shard | needs an OS or Node bug: that user's process |
+| an escape into the process that runs it | needs a QuickJS bug and a V8 bug: requests in flight on that runner | needs a V8 bug: requests in flight on that shard | needs a bug in Node (or in what Lootless seals): that user's process; the container and the seccomp launcher still hold |
 
 ## Moving a handler to the wasm tier
 

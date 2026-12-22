@@ -2,7 +2,6 @@
 // - Assigns pre-warmed processes to users; a sandbox once assigned is never reused for another user.
 // - A compromised sandbox can see only that user's requests ("if breached, only its own data").
 // - Discarded after a request-count cap or idle timeout (prevents persistence).
-import { fork } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import path from 'node:path';
 import { HttpError } from '../errors.js';
@@ -10,11 +9,15 @@ import { positiveInt } from '../ratelimit.js';
 import { problems as collectProblems, didYouMean } from '../errors.js';
 import { assertNoSecretsReadable, sandboxStatus, sanitizeLogText, minimalEnv } from './util.js';
 import { remoteLauncher } from './remote.js';
+import { startSandbox } from './child.js';
 
 const RUNTIME = fileURLToPath(new URL('./runtime.js', import.meta.url));
 const SRC_DIR = fileURLToPath(new URL('..', import.meta.url));
 const POOL_KEYS = new Set(['module', 'allowRead', 'size', 'maxRequests', 'idleMs', 'timeoutMs', 'startTimeoutMs', 'maxMessageBytes', 'env', 'memoryLimitMb', 'logBytes', 'log', 'remote', 'unsafeLocal']);
 let sandboxSeq = 0;
+/** Messages nobody asked for that a sandbox may send (a call that ends late, an answer after its timeout). */
+const MAX_STRAYS = 100;
+const STRAY_BYTES = 64 * 1024; // a long one counts once more for each of these
 
 export class SandboxPool {
   #opts;
@@ -130,13 +133,8 @@ export class SandboxPool {
     // remote mode: execution flags are built by the sandbox host from its own config (execArgv computed here is not used)
     const child = this.#launch
       ? this.#launch('sandbox', this.#opts.modulePath)
-      : fork(RUNTIME, [pathToFileURL(this.#opts.modulePath).href], {
-          env: this.#opts.env,
-          execArgv,
-          serialization: 'json',
-          stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
-        });
-    const sb = { id: ++sandboxSeq, child, session: null, requests: 0, lastUsed: Date.now(), pending: new Map(), dead: false, logLeft: this.#opts.logBytes };
+      : startSandbox('sandbox', RUNTIME, [pathToFileURL(this.#opts.modulePath).href], { env: this.#opts.env, execArgv });
+    const sb = { id: ++sandboxSeq, child, session: null, requests: 0, lastUsed: Date.now(), pending: new Map(), dead: false, logLeft: this.#opts.logBytes, strays: 0 };
     for (const stream of [child.stdout, child.stderr]) stream.on('data', (chunk) => this.#log(sb, chunk));
     let startFailed;
     sb.ready = new Promise((resolve, reject) => {
@@ -166,7 +164,9 @@ export class SandboxPool {
       clearTimeout(startTimer);
       this.#startFailed();
     });
-    child.on('message', (m) => this.#onMessage(sb, m));
+    child.on('message', (m, length) => {
+      this.#onMessage(sb, m, length).catch(() => this.#kill(sb));
+    });
     child.on('exit', () => this.#onExit(sb));
     child.on('error', () => this.#kill(sb));
     this.#all.add(sb);
@@ -241,7 +241,13 @@ export class SandboxPool {
         reject(new HttpError(503, 'Service unavailable'));
       }, this.#opts.timeoutMs);
       sb.pending.set(id, { resolve, reject, timer });
-      sb.child.send({ t: 'req', id, cap, payload: { handler, user: { id: user.id }, ...request } });
+      try {
+        sb.child.send({ t: 'req', id, cap, payload: { handler, user: { id: user.id }, ...request } });
+      } catch (e) {
+        clearTimeout(timer);
+        sb.pending.delete(id);
+        reject(new HttpError(e?.code === 'ERR_LOOTLESS_FRAME' ? 413 : 503));
+      }
     });
 
     try {
@@ -251,7 +257,9 @@ export class SandboxPool {
     }
   }
 
-  async #onMessage(sb, m) {
+  async #onMessage(sb, m, length = 0) {
+    // nothing asked for it: a sandbox that keeps sending such messages does it to keep this process busy
+    if ((m?.t !== 'call' || sb.pending.size === 0) && !sb.pending.has(m?.id) && (sb.strays += 1 + length / STRAY_BYTES) > MAX_STRAYS) return this.#kill(sb);
     if (!m || typeof m !== 'object') return;
     if (m.t === 'res') {
       const p = sb.pending.get(m.id);

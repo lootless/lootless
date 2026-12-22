@@ -10,7 +10,7 @@ import path from 'node:path';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
-import { onFrames, writeFrame } from '../src/isolation/remote.js';
+import { onFrames, writeFrame } from '../src/isolation/frames.js';
 import { createIsolation } from '../src/isolation/index.js';
 import { start } from './helpers.js';
 

@@ -31,10 +31,24 @@ function forms(bytes) {
   const text = bytes.toString('utf8');
   if (Buffer.from(text, 'utf8').equals(bytes) && !/[\x00-\x08\x0e-\x1f]/.test(text)) {
     out.add(text);
-    out.add(encodeURIComponent(text));
-    out.add(JSON.stringify(text).slice(1, -1));
+    // URL-escaped as encodeURIComponent does it, with !'()* too (RFC 3986), in lower-case hex, and as a form is
+    const uri = encodeURIComponent(text.toWellFormed());
+    const strict = uri.replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+    const url = new URL('http://localhost');
+    url.password = text; // as a connection string built with URL holds it
+    for (const u of [uri, strict, new URLSearchParams({ a: text }).toString().slice(2), url.password]) {
+      out.add(u);
+      out.add(u.replace(/%[0-9A-F]{2}/g, (h) => h.toLowerCase()));
+    }
+    const json = JSON.stringify(text).slice(1, -1);
+    out.add(json);
+    out.add(JSON.stringify(json).slice(1, -1)); // JSON inside JSON, as in a logged body
     out.add(safeJsonStringify(text).slice(1, -1));
     out.add(escapeHtml(text));
+    // as other escapers write it: a backtick left alone, and &#34; for the quote (ejs)
+    const other = escapeHtml(text).replaceAll('&#96;', '`');
+    out.add(other);
+    out.add(other.replaceAll('&quot;', '&#34;'));
   }
   out.add(bytes.toString('hex'));
   out.add(bytes.toString('hex').toUpperCase());
@@ -50,15 +64,30 @@ function forms(bytes) {
   return [...out].filter((f) => f.length >= MIN_VALUE_LENGTH);
 }
 
-/** The password in a URL-shaped value (postgres://user:pass@host/db, redis://:pass@host). */
-function urlPassword(value) {
-  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(value)) return null;
+/** The password in a URL-shaped value (postgres://user:pass@host/db, redis://:pass@host): as written there, and decoded. */
+function urlPasswords(value) {
+  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(value)) return [];
+  const found = new Set();
   try {
-    const u = new URL(value);
-    return u.password ? decodeURIComponent(u.password) : null;
+    const { password } = new URL(value);
+    if (!password) return [];
+    found.add(password);
+    found.add(/^[^/?#]*\/\/[^/?#]*?:([^/?#]*)@/.exec(value)?.[1]);
   } catch {
-    return null;
+    // what drivers take and URL does not: several hosts, none, or a password with "/" or "#" as it is. It ends at an
+    // "@": the first, or the last when it holds one.
+    const rest = /^[^/]*\/\/[^:@/?#]*:(.*)$/s.exec(value)?.[1] ?? '';
+    for (const end of [rest.indexOf('@'), rest.lastIndexOf('@')]) if (end > 0) found.add(rest.slice(0, end));
   }
+  found.delete(undefined);
+  for (const password of [...found]) {
+    try {
+      found.add(decodeURIComponent(password));
+    } catch {
+      /* a "%" that encodes nothing: as written, then */
+    }
+  }
+  return [...found];
 }
 
 /**
@@ -79,8 +108,7 @@ export function secretScanner({ secrets = [], fromEnv = true, env = process.env 
     for (const [name, value] of Object.entries(env)) {
       if (typeof value !== 'string') continue;
       if (SECRET_NAME.test(name) && !PUBLIC_NAME.test(name)) add(`env ${name}`, value, MIN_ENV_LENGTH, false);
-      const password = urlPassword(value);
-      if (password) add(`env ${name} (password)`, password, MIN_URL_PASSWORD, false);
+      for (const password of urlPasswords(value)) add(`env ${name} (password)`, password, MIN_URL_PASSWORD, false);
     }
   }
   // longest first: a form that contains a shorter one is reported and redacted as itself
@@ -171,7 +199,7 @@ const define = (o, k, value) => Object.defineProperty(o, k, { value, writable: t
 
 /**
  * A value as it may be logged: strings redacted; errors, plain objects, and arrays copied with theirs; the classes
- * that commonly carry a secret (URL, URLSearchParams, Map, Set, a boxed string) turned into what they show.
+ * that commonly carry a secret (URL, URLSearchParams, Headers, Map, Set, a boxed string) turned into what they show.
  */
 function redactValue(v, scanner, depth, ctx) {
   if (typeof v === 'string') return scanner.redact(v);
@@ -183,6 +211,7 @@ function redactValue(v, scanner, depth, ctx) {
     const clean = scanner.redact(text);
     return clean === text ? v : clean; // a URL with a password in it becomes its redacted text
   }
+  if (typeof Headers !== 'undefined' && v instanceof Headers) return redactPlain(Object.fromEntries(v), scanner, depth, ctx);
   if (v instanceof String) return scanner.redact(String(v));
   if (v instanceof Map || v instanceof Set) {
     if (depth > MAX_DEPTH || ctx.left <= 0) return NOT_INSPECTED;
@@ -222,7 +251,7 @@ function redactPlain(obj, scanner, depth, ctx = context()) {
     }
     ctx.left--;
     // defined, not assigned: a "__proto__" key from JSON.parse stays a key, not the copy's prototype
-    define(out, k, redactValue(obj[k], scanner, depth + 1, ctx));
+    define(out, scanner.redact(k), redactValue(obj[k], scanner, depth + 1, ctx));
   }
   if (more) define(out, NOT_INSPECTED, `${more} more`);
   return out;
@@ -240,7 +269,7 @@ function redactError(err, scanner, depth = 0, ctx = context()) {
     if (!('value' in d)) d = { value: err[key], writable: true, configurable: true, enumerable: d.enumerable };
     ctx.left--;
     d.value = redactValue(d.value, scanner, depth + 1, ctx); // e.g. axios: err.config.headers.Authorization
-    Object.defineProperty(copy, key, d);
+    Object.defineProperty(copy, typeof key === 'string' ? scanner.redact(key) : key, d);
   }
   return copy;
 }

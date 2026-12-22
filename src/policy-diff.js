@@ -19,6 +19,7 @@ const SWITCHES = [
   { at: ['allow', 'codeGenerationEverywhere'], says: 'every package may turn any string into code (V8\'s refusal is off for the whole process)' },
   { at: ['allow', 'childProcess'], says: 'the app may start processes' },
   { at: ['allow', 'worker'], says: 'the app may start worker threads' },
+  { at: ['allow', 'sqlite'], says: 'the app may use node:sqlite, which reads and writes any file the user may (the permission model does not reach it)' },
   { at: ['allow', 'proto'], says: '__proto__ is no longer refused' },
   { at: ['allow', 'egressMetadata'], says: 'the app may connect to cloud metadata addresses (they hand out the instance\'s credentials)' },
 ];
@@ -120,11 +121,17 @@ export function lockChanges(before, after, sourceOf = null) {
 const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
 
 /** The changes as lines of text; markdown for a pull request's summary when asked. */
+/**
+ * Text from the change under review, as a terminal or a page can show it: a control character could erase the line that
+ * says what the change allows, and an invisible or direction-changing one could make it read as something else.
+ */
+export const visible = (text) => String(text).replace(/[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g, (c) => `\\u{${c.charCodeAt(0).toString(16)}}`);
+
 export function describeChanges({ policy, lock }, { markdown = false, ref = 'the base' } = {}) {
   const out = [];
   // names, paths, and reasons come from the files under review: in markdown each item is a code span, which renders
   // no link (not even a bare URL), image, or HTML; a backtick in it becomes ', and line breaks become spaces
-  const flat = (t) => t.replace(/[\r\n]+/g, ' ');
+  const flat = (t) => visible(t.replace(/[\r\n]+/g, ' '));
   const item = (t) => out.push(markdown ? `- \`${flat(t).replaceAll('`', "'")}\`` : `  ${flat(t)}`);
   const reason = (r) => (r ? ` (reason: ${r})` : '');
   const head = (s) => out.push(markdown ? `\n**${s}**` : s);

@@ -17,6 +17,8 @@
 //                              read to tell glibc from musl (PLATFORM_FILES: no secrets in them)
 //   --allow-code-generation    eval / new Function (libraries that compile templates or validators)
 //   --allow-proto              the __proto__ accessor (old libraries)
+//   --allow-sqlite             node:sqlite, which the permission model does not reach: it reads and writes any file the
+//                              user may, whatever --allow-write says
 //
 // With a policy, packages in allow.codeGeneration, and any caller of vm, compile only code recorded in
 // lootless.codegen.lock (src/codegen-lock.js); one more option:
@@ -44,12 +46,12 @@ import { propose } from '../src/learn-proposal.js';
 // node-gyp-build and detect-libc read these to choose a prebuilt binary, and fail when they cannot (permission errors
 // are not 'missing')
 const PLATFORM_FILES = ['/etc/alpine-release', '/etc/os-release', '/usr/lib/os-release', '/usr/bin/ldd'];
-const FLAGS = new Set(['--allow-child-process', '--allow-worker', '--allow-addons', '--allow-code-generation', '--allow-proto']);
+const FLAGS = new Set(['--allow-child-process', '--allow-worker', '--allow-addons', '--allow-code-generation', '--allow-proto', '--allow-sqlite']);
 const fail = (message) => {
   process.stderr.write(`[lootless-start] ${message}\n`);
   process.exit(2);
 };
-const usage = () => fail('usage: lootless-start [--learn] [--codegen record|report|enforce] [--root dir] [--allow-write dir] [--allow-read path] [--allow-child-process] [--allow-worker] [--allow-addons] [--allow-code-generation] [--allow-proto] app.js [args...]');
+const usage = () => fail('usage: lootless-start [--learn] [--codegen record|report|enforce] [--root dir] [--allow-write dir] [--allow-read path] [--allow-child-process] [--allow-worker] [--allow-addons] [--allow-code-generation] [--allow-proto] [--allow-sqlite] app.js [args...]');
 
 const argv = process.argv.slice(2);
 const writes = [];
@@ -107,6 +109,7 @@ if (policyFile) {
   if (policy.childProcess) on.add('--allow-child-process');
   if (policy.worker) on.add('--allow-worker');
   if (policy.proto) on.add('--allow-proto');
+  if (policy.sqlite) on.add('--allow-sqlite');
   if (policy.codeGenerationEverywhere) on.add('--allow-code-generation');
 }
 // the lock holds for the realm of allow.codeGeneration and for vm: with any policy that does not lift V8's refusal
@@ -165,6 +168,10 @@ if (on.has('--allow-worker')) flags.push('--allow-worker');
 if (on.has('--allow-addons')) flags.push('--allow-addons');
 if (!on.has('--allow-code-generation')) flags.push('--disallow-code-generation-from-strings');
 if (!on.has('--allow-proto')) flags.push('--disable-proto=throw');
+if (!on.has('--allow-sqlite')) {
+  if (process.allowedNodeEnvironmentFlags.has('--experimental-sqlite')) flags.push('--no-experimental-sqlite');
+  else process.stderr.write(`[lootless-start] Node ${process.versions.node} cannot switch node:sqlite off: the app can open any file its user may with it\n`);
+}
 // Before the app: with a policy, src/preload.js (native addons only from allow.addons from the first line, and the
 // packages named in allow.codeGeneration get a realm where strings may become code; the rest keeps V8's refusal).
 // Either way, V8's refusal of strings as code gets a message that names the package and the fix
@@ -177,6 +184,11 @@ const env = { ...process.env, LOOTLESS_WRITABLE: forms(writes).join(path.delimit
 if (policy) env.LOOTLESS_POLICY = policy.file;
 else delete env.LOOTLESS_POLICY;
 env.LOOTLESS_PRELOAD = '1';
+// V8's compiled code, cached in files that Node checks against a module's source by length and checksum only: whoever
+// can write one runs code in place of that module. Off, whatever folder it would be in (module.enableCompileCache()
+// then does nothing, and says so)
+for (const k of Object.keys(env)) if (/^NODE_COMPILE_CACHE$/i.test(k)) delete env[k];
+env.NODE_DISABLE_COMPILE_CACHE = '1';
 delete env.LOOTLESS_CODEGEN;
 delete env.LOOTLESS_CODEGEN_FD;
 delete env.LOOTLESS_CODEGEN_KEY;

@@ -18,15 +18,22 @@
 import { pipeline } from 'node:stream';
 import { lockdown } from './lockdown.js';
 import http from 'node:http';
-import { onSocketClose } from './socket-close.js';
+import { onSocketClose, endStalled } from './socket-close.js';
+import { eventSink } from './events.js';
 import { ShieldRoutes } from './shield-routes.js';
 import { ValidationError } from './validate.js';
-import { RateLimiter, positiveInt, checkKeys, normalizeIp } from './ratelimit.js';
+import { RateLimiter, positiveInt, checkKeys, normalizeIp, rateKey } from './ratelimit.js';
 export { MemoryStore } from './ratelimit.js';
 export { s } from './validate.js';
 
 const KEYS = new Set(['upstream', 'allowedHosts', 'env', 'trustProxy', 'rateLimit', 'limits', 'csrf', 'allowedOrigins', 'paths', 'pollutionGuard', 'hideErrors', 'headers', 'cookies', 'timeouts', 'onEvent', 'lockdown', 'routes', 'routesMode', 'onlyDeclared']);
-const LIMIT_KEYS = new Set(['body', 'url', 'jsonDepth', 'queryParams']);
+const LIMIT_KEYS = new Set(['body', 'url', 'jsonDepth', 'queryParams', 'concurrent']);
+const MAX_UPSTREAM = 256; // connections to the upstream
+const QUEUE_MS = 10_000; // how long a request waits for one of them
+/** Bodies up to this size are read before a connection to the upstream is taken, so a slow client holds none. */
+const READ_FIRST = 64 * 1024;
+const MAX_WAITING = 64 * 1024 * 1024; // bytes of bodies read and waiting for their turn
+const MAX_CLIENT_WAITING = MAX_WAITING / 4; // of them, one client's
 const PATH_KEYS = new Set(['allowSemicolon']);
 const HEADER_KEYS = new Set(['frameOptions', 'hsts', 'referrerPolicy', 'csp', 'cspReportOnly']);
 const COOKIE_KEYS = new Set(['secure', 'sameSite']);
@@ -36,13 +43,15 @@ const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 const DEV_HOST = /^(localhost|127\.0\.0\.1|\[::1\])(:\d{1,5})?$/;
 const HOP_BY_HOP = new Set(['connection', 'keep-alive', 'proxy-connection', 'transfer-encoding', 'te', 'trailer', 'upgrade', 'proxy-authorization', 'proxy-authenticate']);
 // Request headers clients must not control. Matching ones are dropped; the first group is also reported as an attack signal.
-const SUSPICIOUS_REQUEST = /^(x-middleware-.*|x-nextjs-.*|x-invoke-.*|x-original-url|x-rewrite-url|x-http-method(-override)?|x-method-override)$/;
+const SUSPICIOUS_REQUEST = /^(x-middleware-.*|x-nextjs-.*|x-invoke-.*|x-matched-path|x-now-.*|x-original-url|x-rewrite-url|x-http-method(-override)?|x-method-override)$/;
 const SPOOFABLE_REQUEST = new RegExp(`^(${[
   'x-forwarded(-.*)?', 'forwarded(-for(-ip)?)?', 'x-original-forwarded-for', 'x-real-ip', 'x-client-ip', 'client-ip', 'x-client-address',
   'x-remote-(ip|addr|host)', 'x-originating-ip', 'x-original-host', 'x-host', '(x-)?true-client-ip', 'x-cluster-client-ip', '(wl-)?proxy-client-ip',
   // as a CDN or cloud load balancer names it: an app that reads one trusts that only that service sets it
   'cf-connecting-ip(v6)?', 'cf-pseudo-ipv4', 'fastly-client-ip', 'fly-client-ip', 'x-envoy-external-address', 'x-azure-(clientip|socketip)', 'x-appengine-user-ip', 'x-nf-client-connection-ip', 'x-vercel-.*', 'cloudfront-viewer-address',
 ].join('|')})$`);
+/** Who a login proxy says the user is: only a proxy in front of Shield may (trustProxy). */
+const PROXY_USER = /^(x-)?(remote|webauth|auth-request)-(user|name|email|groups?)$/;
 /** A cookie name as a browser means it is ASCII. Others can read as another name upstream: U+00A0 "__Host-sid" is trimmed to __Host-sid. */
 const plainCookies = (header) => header.split(';').filter((c) => !/[^\x20-\x7e\t]/.test(c.split('=', 1)[0])).join(';').trim();
 const LEAKY_RESPONSE = /^(server|x-powered-by|x-aspnet-version|x-aspnetmvc-version|x-runtime|x-middleware-.*)$/;
@@ -117,23 +126,52 @@ function checkCharset(type) {
   if (plain !== mentioned) throw new Reject(415, 'Unsupported charset', 'charset_rejected', type.slice(0, 80));
 }
 
-/** qs-style keys: a[__proto__][x], a.constructor.prototype, __proto__ */
+const hasBody = (req) => (req.headers['content-length'] !== undefined ? req.headers['content-length'] !== '0' : req.headers['transfer-encoding'] !== undefined);
+
+/** qs-style keys: a[__proto__][x], a.constructor.prototype, __proto__; after ";" too, which some read as "&" */
 function checkParams(search, maxParams, where) {
   let n = 0;
   for (const key of new URLSearchParams(search).keys()) {
     if (++n > maxParams) throw new Reject(400, 'Too many parameters', 'too_many_params', where);
-    for (const token of key.split(/[[\].]+/)) {
+    for (const token of key.split(/[[\].;]+/)) {
       if (POLLUTION_KEYS.has(token)) throw new Reject(400, 'Bad request', 'pollution_rejected', `${where} key`);
     }
   }
+  if (search.includes(';')) checkLoosePairs(search.replaceAll(';', '&'), where);
 }
+
+const MANY_PAIRS = 4096;
+/**
+ * Pairs that may not be meant as parameters (split at ";" too, or text that some app may read as a form): not limited in
+ * number, so they are read one by one only when one of the names is somewhere in them.
+ */
+function checkLoosePairs(pairs, where) {
+  const text = new URLSearchParams(`x=${pairs.replaceAll('&', '%0A')}`).get('x');
+  for (const name of POLLUTION_KEYS) if (text.includes(name)) return checkParams(pairs.replaceAll(';', '&'), MANY_PAIRS, where);
+}
+
+/**
+ * A body whose type does not say JSON, but which starts as JSON does: apps that parse without looking at the type
+ * (await req.json(), a parser set to every type) read it. What does not parse as JSON is not JSON to them either:
+ * false then.
+ */
+function checkUntypedJson(buf, maxDepth) {
+  try {
+    checkJson(buf, maxDepth);
+    return true;
+  } catch (e) {
+    if (e.message !== MALFORMED) throw e;
+    return false;
+  }
+}
+const MALFORMED = 'Malformed JSON';
 
 function checkJson(buf, maxDepth) {
   let value;
   try {
     value = JSON.parse(buf.toString('utf8').replace(/^\uFEFF/, '')); // a BOM is accepted, as by the app and body-parser
   } catch {
-    throw new Reject(400, 'Malformed JSON', 'bad_json');
+    throw new Reject(400, MALFORMED, 'bad_json');
   }
   const stack = [[value, 0]];
   while (stack.length) {
@@ -153,6 +191,9 @@ export class Shield {
   #upstream;
   #agent;
   #limiter;
+  #concurrent;
+  #waitingBytes = 0;
+  #clients = new Map(); // rate key → { active: its requests at the upstream, waiting: those that wait for one to end }
   #routes = null;
   #hosts;
   #origins;
@@ -223,16 +264,16 @@ export class Shield {
     this.#o.routesReport = options.routesMode === 'report';
     this.#o.onlyDeclared = options.onlyDeclared === true;
     if (options.onEvent !== undefined && typeof options.onEvent !== 'function') throw new TypeError('[lootless] shield.onEvent must be a function');
-    this.#onEvent = options.onEvent ?? ((e) => process.stderr.write(`[lootless:shield] ${JSON.stringify(e)}\n`));
-    this.#agent = new http.Agent({ keepAlive: true, maxSockets: 256 });
+    this.#onEvent = eventSink(options.onEvent ?? ((e) => process.stderr.write(`[lootless:shield] ${JSON.stringify(e)}\n`)));
+    // Requests one client may have at the upstream at once: without it, one client held every connection to it. Without
+    // a rate limit there is no per-client accounting (all clients may share an address), so this is off too unless set.
+    this.#concurrent = limits.concurrent === undefined ? (this.#limiter ? MAX_UPSTREAM / 4 : Infinity) : positiveInt('shield.limits.concurrent', limits.concurrent);
+    this.#agent = new http.Agent({ keepAlive: true, maxSockets: MAX_UPSTREAM });
   }
 
   #event(type, req, detail) {
-    try {
-      this.#onEvent({ type, ip: this.#clientIp(req), method: req.method, path: String(req.url ?? '').slice(0, 200), ...(detail === undefined ? {} : { detail }) });
-    } catch {
-      /* a failing logger must not break request handling */
-    }
+    // the path only: queries carry tokens, and events go to logs
+    this.#onEvent({ type, ip: this.#clientIp(req), method: req.method, path: String(req.url ?? '').split(/[?#]/, 1)[0].slice(0, 200), ...(detail === undefined ? {} : { detail }) });
   }
 
   #clientIp(req) {
@@ -282,13 +323,14 @@ export class Shield {
     for (const [k, v] of Object.entries(req.headers)) {
       // Upstreams with CGI-style header names (PHP, WSGI, Rack) read X_Real_IP and X-Real-IP as the same HTTP_X_REAL_IP:
       // underscored names would slip past the checks below. Dropped, as nginx does by default.
-      if (k.includes('_')) {
-        const dashed = k.replace(/_/g, '-');
+      // So are the other characters HTTP allows in a name: x.real.ip is one of those names to some of them too.
+      if (!/^[a-z0-9-]+$/.test(k)) {
+        const dashed = k.replace(/[^a-z0-9]/g, '-');
         if (SUSPICIOUS_REQUEST.test(dashed) || SPOOFABLE_REQUEST.test(dashed)) suspicious.push(k);
         continue;
       }
       if (HOP_BY_HOP.has(k) || listed.has(k) || SPOOFABLE_REQUEST.test(k)) continue;
-      if (SUSPICIOUS_REQUEST.test(k)) {
+      if (SUSPICIOUS_REQUEST.test(k) || (!this.#o.trustProxy && PROXY_USER.test(k))) {
         suspicious.push(k);
         continue;
       }
@@ -333,6 +375,38 @@ export class Shield {
     });
   }
 
+  /**
+   * The first character of a body that is not white space, as { first }, the body left to be read again. When the body
+   * ends without one: { body }.
+   */
+  #firstChar(req) {
+    return new Promise((resolve, reject) => {
+      const read = [];
+      let size = 0;
+      const done = (settle, value) => {
+        for (const [name, fn] of listeners) req.off(name, fn);
+        settle(value);
+      };
+      const look = () => {
+        for (let chunk; (chunk = req.read()) !== null; ) {
+          read.push(chunk);
+          size += chunk.length;
+          const at = chunk.findIndex((c) => c !== 32 && c !== 9 && c !== 10 && c !== 13 && c !== 0xef && c !== 0xbb && c !== 0xbf);
+          if (at === -1 && size <= this.#o.maxBody) continue;
+          req.unshift(Buffer.concat(read));
+          return done(resolve, { first: at === -1 ? undefined : String.fromCharCode(chunk[at]) });
+        }
+      };
+      const listeners = [
+        ['readable', look],
+        ['end', () => done(resolve, { body: Buffer.concat(read) })],
+        ['error', () => done(reject, new Reject(400, 'Bad request', 'client_aborted'))],
+        ['close', () => done(reject, new Reject(400, 'Bad request', 'client_aborted'))],
+      ];
+      for (const [name, fn] of listeners) req.on(name, fn);
+    });
+  }
+
   #securityHeaders(req, headers) {
     const has = (k) => headers[k] !== undefined;
     if (!has('x-content-type-options')) headers['x-content-type-options'] = 'nosniff';
@@ -372,7 +446,8 @@ export class Shield {
       'content-length': String(Buffer.byteLength(body)),
       'cache-control': 'no-store',
       ...(status === 405 ? { allow: [...METHODS].join(', ') } : {}),
-      ...(status === 413 || status === 400 ? { connection: 'close' } : {}),
+      // a body not read to its end is not read further, and nothing after it on the connection would be
+      ...(status === 413 || status === 400 || (hasBody(req) && !req.complete) ? { connection: 'close' } : {}),
     }));
     res.end(req.method === 'HEAD' ? undefined : body);
   }
@@ -412,35 +487,98 @@ export class Shield {
     }
   }
 
+  /**
+   * Wait until this client has fewer than its share of requests at the upstream. Its others wait behind each other, not
+   * in front of other clients. Returns what gives the place to the next one.
+   */
+  #turn(req, size) {
+    const key = rateKey(this.#clientIp(req));
+    let client = this.#clients.get(key);
+    if (!client) this.#clients.set(key, (client = { active: 0, waiting: new Set(), bytes: 0 }));
+    const release = () => {
+      const [next] = client.waiting;
+      if (next) next();
+      else if (--client.active === 0) this.#clients.delete(key);
+    };
+    if (client.active < this.#concurrent) {
+      client.active++;
+      return release;
+    }
+    // bodies already read wait in memory: together, up to MAX_WAITING bytes
+    if (client.bytes + size > MAX_CLIENT_WAITING || this.#waitingBytes + size > MAX_WAITING) return Promise.reject(new Reject(429, 'Too many requests at once', 'too_many_concurrent'));
+    this.#waitingBytes += size;
+    client.bytes += size;
+    return new Promise((resolve, reject) => {
+      const stop = () => {
+        if (client.waiting.delete(go)) {
+          this.#waitingBytes -= size;
+          client.bytes -= size;
+        }
+        clearTimeout(timer);
+        unwatch();
+      };
+      const go = () => {
+        stop();
+        resolve(release);
+      };
+      const timer = setTimeout(() => {
+        stop();
+        reject(new Reject(429, 'Too many requests at once', 'too_many_concurrent'));
+      }, QUEUE_MS);
+      let unwatch = () => {};
+      client.waiting.add(go);
+      unwatch = onSocketClose(req.socket, () => {
+        stop();
+        reject(new Reject(400, 'Bad request', 'client_aborted'));
+      });
+    });
+  }
+
+  /** Counts a request; the limiter's answer when it is over the limit, else null. */
+  async #limited(req) {
+    if (!this.#limiter) return null;
+    const r = await this.#limiter.hit(this.#clientIp(req));
+    if (r.storeError) this.#event('rate_limit_store_error', req, r.storeError);
+    return r.ok ? null : r;
+  }
+
   /** Request handler: usable with http.createServer, or mounted in an existing server. */
   handle = async (req, res) => {
     try {
       // first, so that requests refused by the checks count too (each is an event)
-      if (this.#limiter) {
-        let r = this.#limiter.hit(this.#clientIp(req));
-        if (typeof r.then === 'function') {
-          r = await r;
-          if (req.socket.destroyed) return; // the client left meanwhile
-        }
-        if (r.storeError) this.#event('rate_limit_store_error', req, r.storeError);
-        if (!r.ok) {
-          res.setHeader('retry-after', String(r.retryAfter));
-          throw new Reject(429, 'Too many requests', r.repeat ? null : 'rate_limited'); // an event once per client and window
-        }
+      const over = await this.#limited(req);
+      if (req.socket.destroyed) return; // the client left meanwhile
+      if (over) {
+        res.setHeader('retry-after', String(over.retryAfter));
+        throw new Reject(429, 'Too many requests', over.repeat ? null : 'rate_limited'); // an event once per client and window
       }
       this.#checkRequest(req);
       const type = String(req.headers['content-type'] ?? '');
-      const hasBody = req.headers['content-length'] !== undefined ? req.headers['content-length'] !== '0' : req.headers['transfer-encoding'] !== undefined;
+      const withBody = hasBody(req);
       const media = String(type ?? '').split(';')[0].trim();
-      const inspect = this.#o.pollutionGuard && hasBody && (JSON_TYPE.test(media) || FORM_TYPE.test(media));
+      const inspect = this.#o.pollutionGuard && withBody && (JSON_TYPE.test(media) || FORM_TYPE.test(media));
       // A compressed body cannot be inspected, and apps that inflate request bodies would parse what Shield never saw
       const encoding = String(req.headers['content-encoding'] ?? 'identity').trim().toLowerCase();
-      if (this.#o.pollutionGuard && hasBody && encoding !== 'identity') throw new Reject(415, 'Encoded request bodies are not accepted', 'encoded_body_rejected', encoding.slice(0, 40));
-      const declared = this.#routes ? this.#declared(req, hasBody) : null;
-      const wanted = declared !== null && this.#schema(req, declared, () => this.#routes.needsBody(declared, { hasBody, type, encoding })) === true;
+      if (this.#o.pollutionGuard && withBody && encoding !== 'identity') throw new Reject(415, 'Encoded request bodies are not accepted', 'encoded_body_rejected', encoding.slice(0, 40));
+      const declared = this.#routes ? this.#declared(req, withBody) : null;
+      const wanted = declared !== null && this.#schema(req, declared, () => this.#routes.needsBody(declared, { hasBody: withBody, type, encoding })) === true;
       let body;
       if (inspect) checkCharset(type);
-      if (inspect || (wanted && hasBody)) body = await this.#readBody(req);
+      const small = Number(req.headers['content-length'] ?? Infinity) <= READ_FIRST;
+      // nothing says what it is, or only "text": to some apps a form
+      const untyped = this.#o.pollutionGuard && withBody && !inspect;
+      const formLike = untyped && (media === '' || /^text\/plain$/i.test(media));
+      if (inspect || formLike || (withBody && (wanted || small))) body = await this.#readBody(req);
+      if (untyped) {
+        let first;
+        if (body) first = /[^\s\xef\xbb\xbf]/.exec(body.toString('latin1'))?.[0];
+        else ({ first, body } = await this.#firstChar(req));
+        const json = (first === '{' || first === '[') && checkUntypedJson((body ??= await this.#readBody(req)), this.#o.maxDepth);
+        if (!json && formLike) {
+          const pairs = body.toString('utf8').split(/[&;]/).filter((p) => p.includes('=')); // text without "=" is text
+          checkLoosePairs(pairs.join('&'), 'form');
+        }
+      }
       if (inspect) {
         if (body.length) {
           if (JSON_TYPE.test(media)) checkJson(body, this.#o.maxDepth);
@@ -448,7 +586,12 @@ export class Shield {
         }
       }
       if (wanted) this.#schema(req, declared, () => this.#routes.checkBody(declared, body ?? null, type));
-      await this.#proxy(req, res, body);
+      const release = await this.#turn(req, body?.length ?? 0);
+      try {
+        await this.#proxy(req, res, body);
+      } finally {
+        release();
+      }
     } catch (err) {
       this.#deny(req, res, err);
     }
@@ -472,6 +615,10 @@ export class Shield {
         up.destroy();
         reject(err);
       };
+      // the timeout above starts with a connection: a request that waits for one has its own
+      const queued = setTimeout(() => fail(new Reject(503, 'Service unavailable', 'upstream_busy')), QUEUE_MS);
+      up.once('socket', () => clearTimeout(queued));
+      up.once('close', () => clearTimeout(queued));
       up.on('timeout', () => fail(new Reject(504, 'Upstream timeout', 'upstream_timeout')));
       up.on('error', () => fail(new Reject(502, 'Bad gateway', 'upstream_unavailable')));
       // The client left before the upstream answered: give the upstream connection back now. Answering a closed response
@@ -516,12 +663,18 @@ export class Shield {
         answered = true;
         const status = ur.statusCode ?? 502;
         if (this.#o.hideErrors && status >= 500) {
+          // the place at the upstream is given back when the upstream is done, or after a second
+          const late = setTimeout(() => ur.destroy(), 1_000);
+          ur.on('error', () => {});
+          ur.once('close', () => {
+            clearTimeout(late);
+            resolve();
+          });
           ur.resume();
           this.#event('upstream_error', req, status);
           const text = `${http.STATUS_CODES[status] ?? 'Error'}\n`;
           res.writeHead(status, this.#securityHeaders(req, { 'content-type': 'text/plain; charset=utf-8', 'content-length': String(Buffer.byteLength(text)), 'cache-control': 'no-store' }));
           res.end(req.method === 'HEAD' ? undefined : text);
-          resolve();
           return;
         }
         const headers = {};
@@ -566,9 +719,22 @@ export class Shield {
   /** Create an http.Server running this shield, with slow-client timeouts set. */
   createServer() {
     const server = http.createServer({ requestTimeout: this.#o.requestTimeout, headersTimeout: this.#o.headersTimeout }, this.handle);
-    server.on('upgrade', (req, socket) => {
-      this.#event('upgrade_rejected', req);
-      socket.end('HTTP/1.1 501 Not Implemented\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+    endStalled(server);
+    server.on('upgrade', async (req, socket) => {
+      // Node has taken its own listeners off this socket: without one, a client that resets the connection ends the process
+      socket.on('error', () => {});
+      socket.resume();
+      setTimeout(() => socket.destroy(), 2000).unref(); // it may never close its side
+      let over = null;
+      try {
+        over = await this.#limited(req);
+      } catch {
+        /* refused below all the same */
+      }
+      if (!over) this.#event('upgrade_rejected', req);
+      else if (!over.repeat) this.#event('rate_limited', req);
+      if (over) socket.destroy();
+      else socket.end('HTTP/1.1 501 Not Implemented\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
     });
     server.on('close', () => this.#agent.destroy());
     return server;

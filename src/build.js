@@ -16,6 +16,7 @@ import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
+import { leaves } from './paths.js';
 
 export const ENGINES = {
   ejs: ['.ejs'],
@@ -212,7 +213,12 @@ export function buildViews({ dir, out, engine = detectEngine(dir), options = {} 
   const names = templatesIn(views, ENGINES[engine]);
   if (!names.length) throw new Error(`[lootless-build] no ${engine} templates in ${views}`);
   // the engine the app has installed, as the app would load it
-  const require = createRequire(path.join(views, 'noop.js'));
+  const inViews = (p) => !leaves(path.relative(views, p));
+  // (from outside the views folder, unless that is the project itself: a change to templates only must not bring the
+  // engine that is run on them)
+  const project = inViews(process.cwd());
+  const require = createRequire(path.join(project ? views : path.dirname(views), 'noop.js'));
+  if (!project && inViews(require.resolve(engine))) throw new Error(`[lootless-build] ${engine} is installed inside ${views}: install it in the project`);
   // lootless-ignore dynamic-load: one of the ENGINES names, checked above
   const lib = require(engine);
   const read = (name) => readFileSync(path.join(views, name), 'utf8');

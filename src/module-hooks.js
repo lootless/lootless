@@ -6,7 +6,7 @@
 // before the app (NODE_OPTIONS --import runs first); after the preload, module.registerHooks and module.register
 // refuse. Lootless's own later hooks (lockdown's, at listen) go through the function captured here.
 import { ObjectDefineProperty, ReflectApply, StringPrototypeSlice } from './primordials-core.js';
-import { withHint, SEE } from './hints.js';
+import { withHint, SEE, FIX_LINE } from './hints.js';
 
 const nodeModule = process.getBuiltinModule('node:module');
 const original = { registerHooks: nodeModule.registerHooks, register: nodeModule.register };
@@ -46,6 +46,10 @@ export function sealHooks() {
 export function refuseCodeUrls() {
   registerHooks({
     resolve(specifier, context, next) {
+      // import resolves the name and fails later, require() fails here: said in both, with the reason
+      if (specifier === 'node:sqlite' && !process.getBuiltinModule('node:sqlite')) {
+        throw Object.assign(new Error(withHint('[lootless] lootless-start: node:sqlite is switched off', `it opens any file the app's user may, whatever allow.read and allow.write say (Node's permission model does not reach it)${FIX_LINE}if the app needs it: "allow": { "sqlite": { "reason": "..." } } in lootless.policy.json (--allow-sqlite without a policy)`, SEE.policy)), { code: 'ERR_UNKNOWN_BUILTIN_MODULE' });
+      }
       const resolved = next(specifier, context);
       const url = resolved?.url;
       const ok = typeof url === 'string' && ((url.length > 5 && url[0] === 'f' && url[1] === 'i' && url[2] === 'l' && url[3] === 'e' && url[4] === ':') || (url.length > 5 && url[0] === 'n' && url[1] === 'o' && url[2] === 'd' && url[3] === 'e' && url[4] === ':'));

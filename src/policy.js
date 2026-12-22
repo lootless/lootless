@@ -16,6 +16,7 @@
 //       "childProcess": { "reason": "image conversion with an external tool" },
 //       "worker":       { "reason": "CPU-heavy reports off the event loop" },
 //       "proto":        { "reason": "an old library reads __proto__" },
+//       "sqlite":       { "reason": "the app's database (node:sqlite opens any file the user may, whatever read and write say)" },
 //       "egress":       [{ "to": "api.stripe.com:443", "reason": "payments" }, { "to": "10.0.0.0/8:5432", "reason": "the database" }],
 //       "egressMetadata": { "reason": "the AWS SDK takes credentials from the instance role" }
 //     },
@@ -295,7 +296,7 @@ export function loadPolicy(file, { entry } = {}) {
   only(raw, '', ['$schema', 'version', 'allow', 'check']);
   if (raw.version !== 1) note('version', 'must be 1', '"version": 1');
   const allow = section(() => object(raw.allow ?? {}, 'allow')) ?? {};
-  only(allow, 'allow', ['write', 'read', 'addons', 'codeGeneration', 'codeGenerationEverywhere', 'vm', 'childProcess', 'worker', 'proto', 'egress', 'egressMetadata']);
+  only(allow, 'allow', ['write', 'read', 'addons', 'codeGeneration', 'codeGenerationEverywhere', 'vm', 'childProcess', 'worker', 'proto', 'sqlite', 'egress', 'egressMetadata']);
   const check = section(() => object(raw.check ?? {}, 'check')) ?? {};
   only(check, 'check', ['ignore']);
 
@@ -314,6 +315,8 @@ export function loadPolicy(file, { entry } = {}) {
     childProcess: section(() => switchEntry(allow.childProcess, 'allow.childProcess')),
     worker: section(() => switchEntry(allow.worker, 'allow.worker')),
     proto: section(() => switchEntry(allow.proto, 'allow.proto')),
+    // node:sqlite: Node's permission model does not reach it
+    sqlite: section(() => switchEntry(allow.sqlite, 'allow.sqlite')),
     // null: no list (anywhere but metadata); [] refuses every destination
     egress: allow.egress === undefined ? null : (section(() => list(allow.egress, 'allow.egress', (e, w) => {
       only(e, w, ['to', 'reason']);

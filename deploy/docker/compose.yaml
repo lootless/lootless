@@ -1,5 +1,5 @@
-# A hardened production layout for a Lootless app. Copy it (with deploy/docker/Dockerfile, deploy/sandbox/, and
-# .dockerignore) into your project and adjust the commands and paths marked "yours". `docker compose config` checks it
+# A hardened production layout for a Lootless app. Copy it (with deploy/docker/Dockerfile, its Dockerfile.dockerignore,
+# and deploy/sandbox/) into your project and adjust the commands and paths marked "yours". `docker compose config` checks it
 # once app.env and keyd.env exist.
 #
 # Three services, one image (deploy/docker/Dockerfile: code owned by root, runtime user node):
@@ -10,7 +10,7 @@
 # Every service: read-only filesystem, no Linux capabilities, no privilege escalation, process and file limits, the
 # default seccomp profile (never set seccomp:unconfined), capped logs.
 #
-# Secrets: app.env and keyd.env are read at run time and never copied into the image (.dockerignore excludes *.env).
+# Secrets: app.env and keyd.env are read at run time and never copied into the image (Dockerfile.dockerignore excludes *.env).
 # Keep them outside the repository, readable only by the deploying user.
 name: lootless-app
 
@@ -32,7 +32,8 @@ services:
   app:
     <<: *hardened
     build: { context: ., dockerfile: deploy/docker/Dockerfile }   # built once, used by every service
-    # yours: the entry file, and the directories the app must write (uploads, SQLite).
+    # yours: the entry file, and the directories the app must write (uploads). An app that
+    # uses node:sqlite adds "--allow-sqlite" (allow.sqlite in a policy): see docs/LOCKDOWN.md for what that opens.
     # The app listens on 0.0.0.0 inside the container: app.listen(8080, '0.0.0.0').
     command: ["node", "node_modules/lootless/bin/lootless-start.js", "--allow-write", "/data", "server.js"]
     env_file: [app.env]                 # yours: SESSION_SECRET, LOOTLESS_VAULT_TOKEN, ...
@@ -66,7 +67,7 @@ services:
     command: ["node", "node_modules/lootless/bin/lootless-keyd.js", "keyd.json"]
     env_file: [keyd.env]                # LOOTLESS_VAULT_KEYS, LOOTLESS_VAULT_INDEX_KEY, LOOTLESS_VAULT_TOKEN
     network_mode: none
-    mem_limit: 128m
+    mem_limit: 256m                     # a million forgotten keys take about 120 MB; a restart would clear them
     volumes: [keyd:/run/keyd]
     healthcheck:
       test: ["CMD", "node", "-e", "require('fs').statSync('/run/keyd/keyd.sock')"]

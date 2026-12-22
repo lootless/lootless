@@ -86,8 +86,8 @@ Refusals at run time (lockdown, egress, code generation) end the same way: a `fi
 | **Clickjacking and friends** | `X-Frame-Options: DENY`, `frame-ancestors 'none'`, COOP/CORP, `nosniff`, `Referrer-Policy: no-referrer`, Permissions-Policy, HSTS over HTTPS |
 | **Session theft and tampering** | Cookies default to HttpOnly, Secure, SameSite=Lax, `__Host-` prefix. Signed cookies use HMAC with per-purpose keys derived by HKDF |
 | **DoS** | 100KB body limit, parameter count limit, 1000-character default string limit, global and per-route rate limits (an IPv6 client counted by its /64), header and request timeouts. Invalid limit values fail at startup instead of disabling the limit |
-| **Information disclosure** | In production, 500 responses contain only a generic message and a requestId. Validation errors never echo input. No `X-Powered-By` |
-| **File uploads** | Opt-in per route (`upload: { types, maxFiles, maxFileBytes, maxFields }`). Strict linear parser with hard caps; malformed input is a 4xx, never a crash. The client Content-Type is ignored and the type comes from magic bytes against an allow-list. Files get a server-generated id; the client file name is sanitized metadata only. Interpret file contents only in a transformer |
+| **Information disclosure** | In production, 500 responses contain only a generic message and a requestId. Validation errors never echo a value (an unknown field is named). No `X-Powered-By` |
+| **File uploads** | Opt-in per route (`upload: { types, maxFiles, maxFileBytes, maxFields }`). Strict linear parser with hard caps; malformed input is a 4xx, never a crash. The client Content-Type is ignored and the type comes from magic bytes against an allow-list (`text/plain` is any text, HTML included: serve it back as a download or as `text/plain`, never as HTML). Files get a server-generated id; the client file name is sanitized metadata only. Interpret file contents only in a transformer |
 | **CORS** | Off by default (same-origin). `cors: { origins: [...] }` takes exact https origins only: no reflection, no patterns, and `*` cannot be combined with credentials. Allowed origins still need the CSRF token |
 | **Method abuse** | TRACE and similar → 501, other wrong methods → 405 with `Allow` |
 
@@ -190,7 +190,7 @@ A hardening reverse proxy for apps you cannot rewrite, in any language: it strip
 ## Running
 
 ```bash
-npm test          # 607 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
+npm test          # 809 tests: security regressions, both isolation tiers × local/remote attack scenarios, API surface audit
 npm run test:os   # Docker: attack suite against a network-less sandbox host (network and memory isolation)
 npm run bench     # isolation performance
 npm run bench:per-request   # per-request isolation: wasm vs cell vs process

@@ -19,14 +19,14 @@
 // Findings under a path and rule listed in the project's lootless.policy.json (check.ignore) are not reported; the
 // JSON output counts them.
 import { leaves } from '../src/paths.js';
-import { execFileSync } from 'node:child_process';
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { checkSource } from '../src/check.js';
 import { findPolicy, loadPolicy, globMatcher, POLICY_FILE } from '../src/policy.js';
 import { LOCK_FILE, SOURCES_DIR, parseLock, sourceMatches } from '../src/codegen-lock.js';
 import { projectRoot } from '../src/project.js';
-import { policyChanges, lockChanges, describeChanges } from '../src/policy-diff.js';
+import { policyChanges, lockChanges, describeChanges, visible } from '../src/policy-diff.js';
+import { gitIn } from '../src/find-git.js';
 import { changedSince } from '../src/changed-lines.js';
 
 const EXT = /\.(c|m)?(j|t)sx?$/;
@@ -60,6 +60,7 @@ if (!roots.length) roots.push('.');
 
 const results = [];
 const errors = [];
+const links = [];
 const warnings = [];
 
 // the policy of each file's project, loaded once per policy file
@@ -80,13 +81,14 @@ function ignoresFor(file) {
   return policies.get(policyFile);
 }
 
+const ignoredInline = []; // findings a lootless-ignore comment covers
 const scanned = new Set();
 function scanFile(file) {
   try {
     scanned.add(realpathSync.native(file));
     const ignores = ignoresFor(file);
     const rel = ignores ? path.relative(ignores.dir, realpathSync(file)).split(path.sep).join('/') : null;
-    for (const f of checkSource(readFileSync(file, 'utf8'))) {
+    for (const f of checkSource(readFileSync(file, 'utf8'), { ignored: (i) => ignoredInline.push({ file, ...i }) })) {
       if (ignores?.rules.some((i) => i.rule === f.rule && i.covers(rel))) {
         ignoredByPolicy++;
         continue;
@@ -116,7 +118,10 @@ function walk(dir) {
       errors.push(`${p}: ${e.code ?? e.message}`);
       continue;
     }
-    if (st.isSymbolicLink()) continue; // never followed: no loops, no scanning outside the tree
+    if (st.isSymbolicLink()) {
+      links.push(p); // never followed: no loops, no scanning outside the tree
+      continue;
+    }
     if (st.isDirectory()) walk(p);
     else if (st.isFile() && EXT.test(name)) {
       if (st.size > MAX_BYTES) warnings.push(`${p}: skipped (over 2MB, likely a bundle; pass it explicitly to scan it)`);
@@ -139,6 +144,20 @@ for (const root of roots) {
   else if (EXT.test(root)) scanFile(root);
   else warnings.push(`${root}: not a JavaScript or TypeScript file, not scanned`);
 }
+
+/** Does a link lead to what this run scanned (a file, or a folder under one of the paths), or to no code? */
+function leadsToScanned(link) {
+  let target;
+  try {
+    target = realpathSync.native(link);
+  } catch {
+    return false; // nowhere, now
+  }
+  if (scanned.has(target)) return true;
+  if (statSync(target).isDirectory()) return roots.some((r) => existsSync(r) && !leaves(path.relative(realpathSync.native(r), target)));
+  return !EXT.test(target) && !EXT.test(link) && path.extname(link) !== ''; // without an extension, require() reads it as JavaScript
+}
+if (!since) for (const l of links) if (!leadsToScanned(l)) warnings.push(`${l}: a symbolic link, not followed (pass what it points to)`);
 
 // --since: findings the change brings in, and the policy and lock of each path's project, now and at the merge base
 let changes = null;
@@ -170,6 +189,14 @@ if (since) {
       if (!lstatSync(f).isFile()) continue;
       scanFile(f);
     }
+    // a link is not followed, so one the change adds could bring in code nobody has scanned
+    for (const rel of diff.links) {
+      const link = path.join(diff.top, rel);
+      if (!lstatSync(link, { throwIfNoEntry: false })?.isSymbolicLink()) continue;
+      const parent = realpathSync.native(path.dirname(link));
+      if (!rootPaths.some((r) => under(path.join(parent, path.basename(link)), r))) continue;
+      if (!leadsToScanned(link)) errors.push(`${rel}: a symbolic link this change added or changed, to what was not scanned (pass what it points to)`);
+    }
     const kept = results.filter((r) => diff.isNew(r.file, r));
     unchanged = results.length - kept.length;
     results.splice(0, results.length, ...kept);
@@ -182,6 +209,12 @@ if (since) {
       for (const k of ['widened', 'narrowed', 'changed']) for (const x of one.policy[k]) merged.policy[k].push({ ...x, section: tag + x.section });
       for (const k of ['added', 'removed']) for (const x of one.lock[k]) merged.lock[k].push({ ...x, package: tag + x.package });
     }
+    // a comment that keeps a finding out of this report is for the reviewer to read
+    for (const i of ignoredInline) {
+      if (!diff.isNew(i.file, i)) continue;
+      const rel = path.relative(diff.top, realpathSync.native(i.file)).split(path.sep).join('/');
+      merged.policy.widened.push({ section: 'lootless-ignore', says: `${rel}:${i.line} is not reported for ${i.rule}`, reason: i.reason });
+    }
     changes = { ...merged, dir: dirs[0], ref: since, base: diff.base };
   } catch (e) {
     errors.push(`--since ${since}: ${e.message}`);
@@ -189,7 +222,8 @@ if (since) {
 }
 
 function policySince(dir, base, diff) {
-  const git = (...a) => execFileSync('git', ['-C', dir, ...a], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 64 * 2 ** 20 });
+  const run = gitIn(dir);
+  const git = (...a) => run(['-C', dir, ...a]);
   // a file the base does not have is no policy (or no lock) then: everything in it now is new
   const atRef = (name) => {
     try {
@@ -256,7 +290,7 @@ const unchangedNote = unchanged ? `${unchanged} finding(s) in code this change d
 if (json) process.stdout.write(`${JSON.stringify({ findings: results, errors, warnings, ignoredByPolicy, ...(changes ? { since: { ref: changes.ref, base: changes.base, unchanged, policy: changes.policy, lock: changes.lock } } : {}) }, null, 2)}\n`);
 else if (markdown) {
   // the report for a pull request's summary; findings as code spans (a file name or message renders no markup)
-  const span = (t) => `\`${String(t).replace(/[\r\n]+/g, ' ').replaceAll('`', "'")}\``;
+  const span = (t) => `\`${visible(String(t).replace(/[\r\n]+/g, ' ')).replaceAll('`', "'")}\``;
   if (changes) process.stdout.write(`${describeChanges(changes, { markdown: true, ref: sinceRef })}\n\n`);
   process.stdout.write(`### lootless-check${changes ? ': findings this change brings in' : ''}\n\n${results.length ? results.map((r) => `- ${span(`${r.file}:${r.line}:${r.col}  ${r.rule}  ${r.message}`)}`).join('\n') : 'No findings.'}\n`);
   if (unchangedNote) process.stdout.write(`\n${unchangedNote}.\n`);
@@ -264,9 +298,10 @@ else if (markdown) {
   for (const e of errors) process.stdout.write(`- could not read ${span(e)}\n`);
 } else {
   if (changes) process.stdout.write(`${describeChanges(changes, { ref: sinceRef })}\n`);
-  for (const r of results) process.stdout.write(`${r.file}:${r.line}:${r.col}  ${r.rule}  ${r.message}\n`);
-  for (const w of warnings) process.stderr.write(`[lootless-check] warning: ${w}\n`);
-  for (const e of errors) process.stderr.write(`[lootless-check] could not read ${e}\n`);
+  // a line that starts with "::" is a command to GitHub Actions, and a file can be named so
+  for (const r of results) process.stdout.write(`${visible(r.file).replace(/^::/, './::')}:${r.line}:${r.col}  ${r.rule}  ${r.message}\n`);
+  for (const w of warnings) process.stderr.write(`[lootless-check] warning: ${visible(w)}\n`);
+  for (const e of errors) process.stderr.write(`[lootless-check] could not read ${visible(e)}\n`);
   const ignoredNote = [ignoredByPolicy ? `${ignoredByPolicy} ignored by policy` : '', unchangedNote].filter(Boolean).join('; ');
   const notes = ignoredNote ? ` (${ignoredNote})` : '';
   const what = changes ? ' in this change' : '';

@@ -25,7 +25,7 @@
 // and the vault limit what such a bug can take. For a layer enforced by Node itself, start the process with
 // bin/lootless-start (the permission model and flags).
 import module from 'node:module';
-import { readFileSync, realpathSync } from 'node:fs';
+import { realpathSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { constants as osConstants } from 'node:os';
@@ -41,7 +41,7 @@ import { loadPolicy, installedPackageOf, canonical, inside } from './policy.js';
 import { withHint, SEE, FIX_LINE, packageFromPath } from './hints.js';
 import { guardWorkers, writableDirs, inWritable, LAUNCH } from './worker-guard.js';
 import { registerHooks } from './module-hooks.js';
-import { StringPrototypeEndsWith, StringPrototypeSplit, StringPrototypeSlice, StringPrototypeStartsWith, ArrayPrototypeIncludes, SetPrototypeHas, FsRealpathSync } from './primordials-core.js';
+import { StringPrototypeEndsWith, StringPrototypeSplit, StringPrototypeSlice, StringPrototypeStartsWith, ArrayPrototypeIncludes, SetPrototypeHas, FsRealpathSync, FsReadFileSync, ReflectApply } from './primordials-core.js';
 
 const NODE_CLASSES = [http.Agent, http.ClientRequest, http.IncomingMessage, http.OutgoingMessage, http.ServerResponse, http.Server, https.Agent, https.Server, net.Socket, net.Server, tls.TLSSocket, tls.Server];
 
@@ -110,7 +110,7 @@ function tameCompile(mode, log) {
   define(Module.prototype, '_compile', function _compile(content, filename, ...rest) {
     let fromDisk = false;
     try {
-      fromDisk = typeof filename === 'string' && (readFileSync(filename, 'utf8') === content || rewritten?.has(filename, content) === true);
+      fromDisk = typeof filename === 'string' && (FsReadFileSync(filename, 'utf8') === content || rewritten?.has(filename, content) === true);
     } catch {
       fromDisk = false;
     }
@@ -119,7 +119,7 @@ function tameCompile(mode, log) {
       if (mode === 'enforce') throw evalRefusal('[lootless] lockdown: compiling a module from a string is disabled (Module.prototype._compile)', fix, SEE.inProcess);
       report(log, 'Module.prototype._compile called with content that is not the file', fix, SEE.inProcess);
     }
-    return compile.call(this, content, filename, ...rest);
+    return ReflectApply(compile, this, [content, filename, ...rest]);
   });
 }
 

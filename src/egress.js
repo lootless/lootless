@@ -16,7 +16,7 @@
 //
 // Policy:
 //   - always refused: cloud metadata and link-local addresses (169.254.0.0/16, fe80::/10, 100.100.100.200,
-//     fd00:ec2::254, fd00:ec2::23, 168.63.129.16, and their IPv4-mapped, NAT64, IPv4-compatible, and 6to4 forms),
+//     fd00:ec2::254, fd00:ec2::23, fd20:ce::254, fd00:42::42, fd00:c1::a9fe:a9fe, 168.63.129.16, and their IPv4-mapped, NAT64, IPv4-compatible, and 6to4 forms),
 //     unless allowMetadata is set (cloud SDKs that take credentials from the instance) or an allow entry names the
 //     exact address;
 //   - with allow: everything not listed is refused (host names, *.domains, IPs, CIDR ranges, each with an optional port);
@@ -30,13 +30,14 @@
 import { withHint, SEE, FIX_LINE } from './hints.js';
 import { parseEgressEntry } from './egress-entry.js';
 import { appPolicy } from './policy.js';
-import { carryEgress, workersGuarded } from './worker-guard.js';
+import { carryEgress, replaceWorker, workersGuarded } from './worker-guard.js';
 import net from 'node:net';
 import dns from 'node:dns';
 import dgram from 'node:dgram';
 import { isMainThread } from 'node:worker_threads';
 import { fileURLToPath } from 'node:url';
 import nodeModule from 'node:module';
+import { getSystemErrorMap } from 'node:util';
 
 const ALWAYS = new net.BlockList();
 ALWAYS.addSubnet('169.254.0.0', 16, 'ipv4'); // link-local, AWS/GCP/Azure/OCI metadata
@@ -44,6 +45,9 @@ ALWAYS.addAddress('100.100.100.200', 'ipv4'); // Alibaba Cloud metadata
 ALWAYS.addSubnet('fe80::', 10, 'ipv6');
 ALWAYS.addAddress('fd00:ec2::254', 'ipv6'); // AWS IMDS over IPv6
 ALWAYS.addAddress('fd00:ec2::23', 'ipv6'); // EKS Pod Identity over IPv6
+ALWAYS.addAddress('fd20:ce::254', 'ipv6'); // Google Cloud, IPv6-only instances
+ALWAYS.addAddress('fd00:42::42', 'ipv6'); // Scaleway (from cloud-init's documentation)
+ALWAYS.addAddress('fd00:c1::a9fe:a9fe', 'ipv6'); // Oracle Cloud (not confirmed in its documentation; a private address)
 ALWAYS.addAddress('168.63.129.16', 'ipv4'); // Azure WireServer
 // 169.254.0.0/16 and 100.100.100.200 embedded in IPv6: NAT64 (64:ff9b::/96, and the local-use 64:ff9b:1::/48 whose
 // embedding varies), IPv4-compatible (::a.b.c.d), and 6to4 (2002:a9fe::/32)
@@ -255,7 +259,27 @@ function install({ allow, allowMetadata, mode, log, onRefused, policyFile }) {
     return Object.assign(new Error(withHint(`[lootless] egress: connection to ${what} refused (${info.reason})`, fix, SEE.egress)), { code: 'ERR_LOOTLESS_EGRESS' });
   };
 
+  // What was checked by name (or reported), as "address port": the handle below sees addresses only. An address reached
+  // through a listed name is that destination, whoever connects to it.
+  const passed = new Set();
+  const pass = (address, port) => {
+    const key = `${address} ${port}`;
+    passed.delete(key);
+    passed.add(key);
+    if (passed.size > 10_000) passed.delete(passed.values().next().value);
+  };
   const connect = net.Socket.prototype.connect;
+  guardHandle(connect, (address, port, startedAs) => {
+    if (passed.has(`${address} ${port}`)) return true;
+    // a connection that was looking up its name when the guard came in: checked as that name
+    const named = startedAs !== null && policy.host(startedAs, port) === null && policy.named(startedAs, port);
+    const reason = policy.address(address, port, named);
+    if (reason === null) return true;
+    const err = refuse(null, { host: startedAs ?? address, address, port, reason });
+    // the socket only gets the system's EACCES: what it means goes to the log
+    if (err) safely(log, err.message);
+    return err === null;
+  });
   Object.defineProperty(net.Socket.prototype, 'connect', {
     value: function (...args) {
       // net.connect() passes [options, callback] already normalized (marked with a symbol); keep that marking
@@ -274,6 +298,8 @@ function install({ allow, allowMetadata, mode, log, onRefused, policyFile }) {
         options = { port: options, ...(args.length > 1 && typeof args[1] === 'string' ? { host: args[1] } : {}) };
         rest = typeof last === 'function' ? [last] : [];
       }
+      // read once: a getter could name one host to the check and another to Node
+      options = { ...options };
       // a pipe or Unix socket, by the same test net uses (http agents pass path: null for TCP)
       if (options.path) return connect.apply(this, args);
       const validPort = (p) => (typeof p === 'number' || (typeof p === 'string' && p.trim().length > 0)) && +p === +p >>> 0 && +p <= 0xffff;
@@ -290,6 +316,7 @@ function install({ allow, allowMetadata, mode, log, onRefused, policyFile }) {
           return this;
         }
       }
+      if (net.isIP(host)) pass(host, port);
       const named = policy.named(host, port);
       const inner = options.lookup ?? dns.lookup;
       const lookup = (hostname, opts, cb) => {
@@ -304,9 +331,9 @@ function install({ allow, allowMetadata, mode, log, onRefused, policyFile }) {
           if (list.some((a) => typeof a?.address !== 'string' || !net.isIP(a.address))) return cb(err, address, fam);
           for (const a of list) {
             const reason = policy.address(a.address, port, named);
-            if (!reason) continue;
-            const refused = refuse(this, { host: hostname, address: a.address, port, reason });
+            const refused = reason ? refuse(this, { host: hostname, address: a.address, port, reason }) : null;
             if (refused) return cb(refused);
+            pass(a.address, port);
           }
           cb(null, address, fam);
         });
@@ -328,6 +355,36 @@ function install({ allow, allowMetadata, mode, log, onRefused, policyFile }) {
   guardUdp(policy, refuse);
   state = wanted;
   carryToWorkers(JSON.stringify({ allow: allow ?? null, allowMetadata, mode, policy: Boolean(policyFile) }), mode, (line) => safely(log, line));
+}
+
+/**
+ * The TCP handle's own connect, where every connection ends with the address it goes to: what comes past the checks above
+ * (a host given as an array, which Node reads as its text; a getter; a handle used directly) is checked here. The
+ * handle's class is not public: it is taken from a socket that begins to connect and is closed before it does.
+ */
+function guardHandle(connect, allowed) {
+  const socket = new net.Socket();
+  socket.on('error', () => {});
+  Reflect.apply(connect, socket, [{ host: '127.0.0.1', port: 9 }]);
+  const proto = socket._handle && Object.getPrototypeOf(socket._handle);
+  socket.destroy();
+  const refused = [...getSystemErrorMap()].find(([, [name]]) => name === 'EACCES')?.[0] ?? -13;
+  for (const name of ['connect', 'connect6']) {
+    const original = proto?.[name];
+    if (typeof original !== 'function') throw new Error('[lootless] egress: this Node version has no TCP handle to guard');
+    Object.defineProperty(proto, name, {
+      value: function (req, address, port, ...rest) {
+        const to = String(address);
+        const at = Number(port);
+        const owner = Object.getOwnPropertySymbols(this).find((s) => s.description === 'owner_symbol');
+        const host = owner && this[owner]?._host;
+        return allowed(to, at, typeof host === 'string' ? host : null) ? Reflect.apply(original, this, [req, to, at, ...rest]) : refused;
+      },
+      writable: false,
+      configurable: false,
+      enumerable: true,
+    });
+  }
 }
 
 // Worker threads: a worker created from now on starts with this guard, these options, before its first line. Under
@@ -368,19 +425,15 @@ function carryToWorkers(carried, mode, log) {
   };
   carryEgress(carried, withEntry);
   if (workersGuarded()) return;
-  const Original = workerThreads.Worker;
-  class Worker extends Original {
-    constructor(filename, options) {
-      let opts = options;
-      if (opts !== null && typeof opts === 'object') {
-        opts = {};
-        for (const k of Reflect.ownKeys(options)) opts[k] = options[k];
-      } else if (opts === undefined || opts === null) opts = {};
-      super(filename, typeof opts === 'object' ? withEntry(opts) : opts);
-    }
-  }
-  // configurable: lockdown's worker guard (at listen(), right after this) wraps it and fixes it in place
-  Object.defineProperty(workerThreads, 'Worker', { value: Worker, writable: false, configurable: true, enumerable: true });
+  // not fixed: lockdown's worker guard (at listen(), right after this) wraps it and fixes it in place
+  replaceWorker((filename, options) => {
+    let opts = options;
+    if (opts !== null && typeof opts === 'object') {
+      opts = {};
+      for (const k of Reflect.ownKeys(options)) opts[k] = options[k];
+    } else if (opts === undefined || opts === null) opts = {};
+    return [filename, typeof opts === 'object' ? withEntry(opts) : opts];
+  }, { fixed: false });
   nodeModule.syncBuiltinESMExports();
 }
 // whether Worker can be wrapped (or is a worker guard's already): checked before anything is installed

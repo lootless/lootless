@@ -14,7 +14,6 @@
 // - Cost: starting a request from the snapshot costs well under a millisecond, so per-request isolation is the default.
 // Trade-offs: QuickJS is an interpreter (much slower than V8 for heavy compute), and handlers are one JavaScript file
 // with no imports or Node APIs (pure-JS npm packages work once bundled into it). Only broker calls reach the outside.
-import { fork } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
@@ -22,6 +21,7 @@ import { HttpError } from '../errors.js';
 import { positiveInt } from '../ratelimit.js';
 import { engineModule } from './wasm-engine.js';
 import { remoteLauncher } from './remote.js';
+import { startSandbox } from './child.js';
 import { sourceReporter, logBudget, consoleLines, handlerNames, summarize } from './wasm-report.js';
 import { minimalEnv, sanitizeLogText, assertNoSecretsReadable } from './util.js';
 
@@ -29,6 +29,16 @@ export { ENGINE_SHA256 } from './wasm-engine.js';
 
 const RUNTIME = fileURLToPath(new URL('./wasm-runtime.js', import.meta.url));
 const SRC_DIR = fileURLToPath(new URL('..', import.meta.url));
+// How long the engine may run without a word: past its CPU budget it stops itself (at worst after this long, on a busy
+// machine), except inside one native call. Then the runner is asked, and stopped if it does not answer.
+const ANSWER_MS = 1_000;
+const START_MS = 60_000;
+// The session whose request held a runner is refused for a while: it would hold the next one
+const REFUSE_MS = 60_000;
+const MAX_REFUSED = 10_000;
+const MAX_EXPIRED = 1_000;
+const OVERRUN_DECAY = 50; // ms forgotten a second
+
 const KEYS = new Set(['source', 'runners', 'instances', 'memoryLimitMb', 'cpuMs', 'timeoutMs', 'recycleAfter', 'maxMessageBytes', 'remote', 'log', 'unsafeLocal']);
 
 export class WasmPool {
@@ -48,6 +58,8 @@ export class WasmPool {
   #emitOwn;
   #handlers = null; // Set of handler names, from the first runner that loaded the file
   #failure = null; // log lines of the last load failure reported by a runner
+  #refused = new Map(); // session → until when
+  #overruns = new Map(); // session → { sum: ms past its budgets, at }
   #expected = new Map(); // handler name → routes that use it
 
   // production defaults to true, as for the other pools
@@ -90,13 +102,13 @@ export class WasmPool {
   #spawn(index) {
     const child = this.#launch
       ? this.#launch('wasm', this.#sourcePath, this.#cfg)
-      : fork(RUNTIME, [pathToFileURL(this.#sourcePath).href, JSON.stringify(this.#cfg)], {
+      : startSandbox('wasm', RUNTIME, [pathToFileURL(this.#sourcePath).href, JSON.stringify(this.#cfg)], {
           env: minimalEnv(),
           execArgv: ['--permission', `--allow-fs-read=${SRC_DIR}`, `--allow-fs-read=${path.dirname(this.#sourcePath)}`, '--max-old-space-size=256', '--expose-gc'],
-          serialization: 'json',
-          stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
         });
-    const runner = { index, child, pending: new Map(), dead: false };
+    const runner = { index, child, pending: new Map(), expired: new Map(), dead: false, running: null, watch: null };
+    const startTimer = setTimeout(() => child.kill('SIGKILL'), START_MS);
+    startTimer.unref();
     for (const s of [child.stdout, child.stderr]) {
       s.on('data', (c) => {
         // runner output shares the sandbox log budget: a compromised runner could otherwise flood the log
@@ -107,6 +119,7 @@ export class WasmPool {
       const onMsg = (m) => {
         if (m?.t === 'ready') {
           child.off('message', onMsg);
+          clearTimeout(startTimer);
           this.#onLoaded(runner, m);
           resolve();
         }
@@ -115,9 +128,13 @@ export class WasmPool {
       child.once('exit', (code) => reject(new Error(`wasm runner exited during startup (code ${code})`)));
     });
     runner.ready.catch(() => {});
-    child.on('message', (m) => this.#onMessage(runner, m));
+    child.on('message', (m) => {
+      this.#onMessage(runner, m).catch(() => child.kill('SIGKILL'));
+    });
     child.on('exit', () => {
       runner.dead = true;
+      clearTimeout(startTimer);
+      clearTimeout(runner.watch);
       for (const p of runner.pending.values()) {
         clearTimeout(p.timer);
         p.reject(new HttpError(503, 'Service unavailable'));
@@ -210,6 +227,58 @@ export class WasmPool {
     return this.#runners[i];
   }
 
+  /** The engine starts to run for a request: if nothing more is heard from the runner, it is stopped. */
+  #watch(runner, id) {
+    clearTimeout(runner.watch);
+    runner.running = id;
+    runner.watch = setTimeout(() => this.#ask(runner, id), Math.max(this.#cfg.cpuMs * 20, 2_000));
+    runner.watch.unref();
+  }
+
+  /** No word may also mean that the request waits for a broker call: asked, a runner that is not held answers. */
+  #ask(runner, id) {
+    const session = runner.pending.get(id)?.session ?? runner.expired.get(id);
+    this.#send(runner, { t: 'ping' });
+    runner.watch = setTimeout(() => {
+      this.#emitOwn([`[lootless] wasm runner #${runner.index} does not answer (one long native call in a handler): stopped`]);
+      this.#onEvent({ type: 'wasm_runner_stalled', session });
+      if (session !== undefined) this.#refuse(session);
+      runner.dead = true; // the next request starts another
+      runner.child.kill('SIGKILL');
+    }, ANSWER_MS);
+    runner.watch.unref();
+  }
+
+  /**
+   * A request came back that long after its CPU budget was spent: long native calls, during which the runner serves no
+   * one else. A session's overruns add up (and are forgotten at OVERRUN_DECAY ms a second); past the limit it is refused.
+   */
+  #overran(session, ms) {
+    if (session === undefined || !Number.isFinite(ms) || ms <= this.#cfg.cpuMs) return;
+    const now = Date.now();
+    const last = this.#overruns.get(session);
+    const sum = (last ? Math.max(0, last.sum - ((now - last.at) / 1000) * OVERRUN_DECAY) : 0) + ms;
+    this.#overruns.delete(session);
+    if (sum <= Math.max(this.#cfg.cpuMs * 10, 1_000)) {
+      this.#overruns.set(session, { sum, at: now });
+      if (this.#overruns.size > MAX_REFUSED) this.#overruns.delete(this.#overruns.keys().next().value);
+      return;
+    }
+    if (!(this.#refused.get(session) > now)) this.#onEvent({ type: 'wasm_limit', session, reason: 'held the runner past its cpu budget' });
+    this.#refuse(session);
+    // what it has waiting is not run either
+    for (const runner of this.#runners) {
+      const ids = [...runner.pending].filter(([, p]) => p.session === session).map(([id]) => id);
+      if (ids.length) this.#send(runner, { t: 'drop', ids });
+    }
+  }
+
+  #refuse(session) {
+    this.#refused.delete(session);
+    this.#refused.set(session, Date.now() + REFUSE_MS);
+    if (this.#refused.size > MAX_REFUSED) this.#refused.delete(this.#refused.keys().next().value);
+  }
+
   #send(runner, msg) {
     if (runner.dead || !runner.child.connected) return false;
     try {
@@ -222,6 +291,11 @@ export class WasmPool {
 
   async run({ user, session, handler, ops, request, label }) {
     if (this.#closed) throw new HttpError(503, 'Service unavailable');
+    const until = this.#refused.get(session);
+    if (until !== undefined) {
+      if (until > Date.now()) throw new HttpError(503, 'Service unavailable');
+      this.#refused.delete(session);
+    }
     const runner = this.#pick();
     // A runner that never reports ready (hung, or a compromised sandbox host) must not hold requests forever
     let startTimer;
@@ -239,7 +313,10 @@ export class WasmPool {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         runner.pending.delete(id);
+        runner.expired.set(id, session); // whose it was, should it have held the runner
+        if (runner.expired.size > MAX_EXPIRED) runner.expired.delete(runner.expired.keys().next().value);
         reject(new HttpError(503, 'Service unavailable'));
+        if (!runner.dead && !runner.watch) this.#ask(runner, null); // it said nothing of this request: is it there?
       }, this.#cfg.timeoutMs + 1_000);
       runner.pending.set(id, { resolve, reject, timer, cap, session, handler, label: label === undefined ? null : sanitizeLogText(String(label)).slice(0, 100) });
       // ttl: the runner drops a request that waited past it in its queue instead of running it for nobody
@@ -253,7 +330,14 @@ export class WasmPool {
 
   async #onMessage(runner, m) {
     if (!m || typeof m !== 'object') return;
+    if (m.t === 'run') return this.#watch(runner, m.id);
+    clearTimeout(runner.watch); // it answers
+    runner.watch = null;
     const p = runner.pending.get(m.id);
+    if (m.t === 'res') {
+      this.#overran(p?.session ?? runner.expired.get(m.id), m.over);
+      runner.expired.delete(m.id);
+    }
     if (!p) return;
     if (m.t === 'call') {
       let reply;
@@ -276,14 +360,14 @@ export class WasmPool {
       if (m.ok !== true && typeof m.error === 'string') {
         const [message, ...frames] = this.#report.format(m.error);
         own.push(`${tag} failed: ${message}`, ...frames);
-      } else if (m.ok !== true && m.limit) {
-        own.push(`${tag} stopped at a limit (cpuMs, memoryLimitMb): ${sanitizeLogText(String(m.limit).slice(0, 80))}`);
+      } else if (m.ok !== true && typeof m.limit === 'string') {
+        own.push(`${tag} stopped at a limit (cpuMs, memoryLimitMb): ${sanitizeLogText(m.limit.slice(0, 80))}`);
       }
       if (out.length) this.#emit(out);
       if (own.length) this.#emitOwn(own);
       if (m.ok === true) p.resolve(m.value ?? null);
       else {
-        if (m.limit) this.#onEvent({ type: 'wasm_limit', session: p.session, reason: String(m.limit).slice(0, 80) });
+        if (typeof m.limit === 'string') this.#onEvent({ type: 'wasm_limit', session: p.session, reason: sanitizeLogText(m.limit.slice(0, 80)) });
         p.reject(new HttpError(m.status === 503 ? 503 : 500));
       }
     }

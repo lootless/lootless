@@ -200,6 +200,8 @@ export interface KeyServerLimits {
   usersPerMinute?: number;
   /** Default 1000. */
   opsPerUserPerMinute?: number;
+  /** Forgotten keys the server refuses while it runs; past it, forget() fails (forgotten_full). Default 1000000. */
+  forgottenKeys?: number;
   /** Default 6000. */
   indexPerMinute?: number;
 }
@@ -208,6 +210,8 @@ export type KeyServerEvent =
   | { type: 'vault_rate_limited'; kind: 'users' | 'user' | 'index'; sub?: string }
   | { type: 'vault_keyd_auth_failed' }
   | { type: 'vault_keyd_frame_rejected' }
+  /** The connections together held more memory than the key server allows them; one was ended */
+  | { type: 'vault_keyd_overloaded' }
   | { type: 'vault_open_failed'; reason: string; sub: unknown; field: unknown };
 
 export interface KeyServerOptions {
