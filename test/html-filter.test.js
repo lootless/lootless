@@ -119,19 +119,26 @@ describe('[html-filter]', () => {
       const output = filterHtml(input, allowed);
       const said = `seed ${seed}: ${JSON.stringify(input)} gave ${JSON.stringify(output)}`;
       const open = [];
-      // text, a tag with quoted attributes, or an end tag, from the first character to the last
-      const token = /[^<>]+|<([a-z][a-z0-9]*)((?: [a-z]+="[^"<>]*")*)>|<\/([a-z][a-z0-9]*)>/y;
-      while (token.lastIndex < output.length) {
-        const m = token.exec(output);
+      // text, then for each "<": a tag with quoted attributes or an end tag, one ">", and text
+      const [first, ...rest] = output.split('<');
+      assert.ok(!first.includes('>'), said);
+      for (const part of rest) {
+        const [inside, ...after] = part.split('>');
+        assert.equal(after.length, 1, said);
+        const m = /^(\/?)([a-z][a-z0-9]*)((?: [a-z]+="[^"]*")*)$/.exec(inside);
         assert.ok(m, said);
-        if (m[1]) {
-          assert.ok(Object.hasOwn(tags, m[1]), said);
-          for (const [, name, value] of m[2].matchAll(/ ([a-z]+)="([^"]*)"/g)) {
-            assert.ok(tags[m[1]].includes(name), said);
-            if (['href', 'src', 'cite'].includes(name)) assert.match(value, /^(?:(?:https?|mailto|tel):|(?![^/?#]*:))(?:[^&]|&(?:amp|lt|gt|quot);)*$/i, said);
-          }
-          if (!empty.has(m[1])) open.push(m[1]);
-        } else if (m[3]) assert.equal(open.pop(), m[3], said);
+        const [, slash, tag, attributes] = m;
+        assert.ok(Object.hasOwn(tags, tag), said);
+        if (slash) {
+          assert.equal(attributes, '', said);
+          assert.equal(open.pop(), tag, said);
+          continue;
+        }
+        for (const [, name, value] of attributes.matchAll(/ ([a-z]+)="([^"]*)"/g)) {
+          assert.ok(tags[tag].includes(name), said);
+          if (['href', 'src', 'cite'].includes(name)) assert.match(value, /^(?:(?:https?|mailto|tel):|(?![^/?#]*:))(?:[^&]|&(?:amp|lt|gt|quot);)*$/i, said);
+        }
+        if (!empty.has(tag)) open.push(tag);
       }
       assert.deepEqual(open, [], said);
       assert.equal(filterHtml(output, allowed), output, `the same again; ${said}`);
