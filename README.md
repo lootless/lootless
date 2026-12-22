@@ -146,12 +146,14 @@ Most remote code execution in Node apps passes through one of a few steps: a str
 - **Templates and schemas** compile ahead of time (`lootless-build`), or in a sealed worker (`createTemplates`); packages that must generate code at run time get only recorded code (`lootless.codegen.lock`); templates users write use `renderString`, a language that cannot run code, and keep only allowed HTML tags.
 - **`app.listen()`** freezes built-in prototypes and refuses code loaded from URLs or writable directories; `lockdown: { strict: true }` adds JavaScript refusals for processes not started by `lootless-start`.
 - **`lootless-check`** finds these steps in your source, and in a pull request lists what a change to the policy widens.
+- **`lootless-doctor`** says before the start whether Node, the machine, the policy, and the lock are fit to start with, and what each finding means.
 
 ```sh
 npx lootless-start --learn app.js     # writes lootless.policy.proposed.json, to review
 npx lootless-start app.js             # enforced
 npx lootless-start --gate enforce app.js  # without a policy: requests with two readings get a 400 before any framework sees them
 npx lootless-check src                # in CI
+npx lootless-doctor app.js            # is it set up: Node's known vulnerabilities, the policy, the lock
 ```
 
 [docs/LOCKDOWN.md](docs/LOCKDOWN.md) has every layer, the policy file, the compatibility table for 26 libraries, and what is not covered.

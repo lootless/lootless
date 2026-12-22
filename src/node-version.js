@@ -8,6 +8,8 @@
 import { readFileSync } from 'node:fs';
 import { withHint, SEE, FIX_LINE } from './hints.js';
 
+/** The lines whose APIs were reviewed for strict lockdown and the cell tier (test/fixtures/cell-surface, a file per line). */
+export const REVIEWED_NODE = [22, 24, 26];
 export const ADVISORY_MODES = ['report', 'enforce', 'off'];
 const SEVERITIES = ['critical', 'high', 'medium', 'low'];
 const SHOWN = 3;

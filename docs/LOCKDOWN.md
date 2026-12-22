@@ -225,6 +225,26 @@ Code generation is what conflicts with libraries. Measured with 26 common librar
 
 The default lockdown conflicts with none of them. Whatever the layer, this makes it much harder to turn a bug into code execution; it is not a sandbox. Memory corruption (in V8, Node, or a native addon) is out of reach of anything inside the process, and neither layer covers the network ([egress](EGRESS.md) does). [Isolation](ISOLATION.md) and [Vault](VAULT.md) limit what such a bug can take.
 
+## Is it set up: `lootless-doctor`
+
+```bash
+npx lootless-doctor app.js                                  # or a folder; exit 1 when something fails
+npx lootless-doctor --connect --strict app.js               # where the app will run: also try its destinations, and fail on warnings
+npx lootless-doctor --sandbox-host /run/lootless/host.sock  # and the sandbox host
+```
+
+It says before the start what `lootless-start` would say at it, and what neither says: whether this Node has known vulnerabilities and is of a line Lootless was reviewed for; whether `lootless.policy.json` is valid, is where it is looked for, and names only packages that are installed; whether `lootless.codegen.lock` is there and covers the packages of `allow.codeGeneration`, and each recorded source is the one its hash stands for; whether the process is root, and what `NODE_OPTIONS` turns on. Each finding says what it means and what to change.
+
+| Level | Means |
+|---|---|
+| `fail` | `lootless-start` refuses, or a part of the app will not work |
+| `warn` | it runs, with a hole or a stale entry (`--strict` fails on these too) |
+| `info` | a choice worth knowing, such as a gate that only reports |
+
+It runs none of the app's code and writes nothing. It opens a connection only when asked: `--connect` goes through the policy's own egress guard to each entry of `allow.egress` that names one host and a port, and closes it at once; `--sandbox-host` asks the socket whether a sandbox host is there, which starts no sandbox. Run it where the app runs (the same image and user): a finding about the machine is about the one it runs on. `--json` is for tooling.
+
+What it cannot tell: whether the app generates code by now that is not recorded (`lootless-start --codegen report` does), and anything about your source, which `lootless-check` reads.
+
 ## Before deploying: `lootless-check`
 
 The runtime layers refuse these steps when they happen; `lootless-check` finds them in your source, where the fix belongs, and fails CI until each is fixed or marked as reviewed:

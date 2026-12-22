@@ -128,6 +128,8 @@ The lock is the same on every operating system: a source can contain the templat
 
 (On Windows, set `NODE_ENV` in the environment rather than in the script.)
 
+Before the first start there, run `npx lootless-doctor --connect app.js` in the same image, as the same user: it checks the Node version, the policy, the lock, and that the destinations in `allow.egress` answer, and says what each finding means ([more](LOCKDOWN.md#is-it-set-up-lootless-doctor)).
+
 From here, in production:
 
 - V8 refuses eval and `Function` everywhere but the packages the policy names, and those packages compile only what the lock holds.

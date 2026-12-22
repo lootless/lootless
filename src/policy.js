@@ -71,7 +71,7 @@ const exists = (p) => {
 };
 
 /** Every problem in a policy file, thrown once (as ConfigError, from createApp), each naming its field. */
-class PolicyError extends ConfigError {
+export class PolicyError extends ConfigError {
   constructor(file, problems) {
     super(file, problems, { named: true });
     this.name = 'PolicyError';
