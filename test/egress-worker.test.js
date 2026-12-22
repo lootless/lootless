@@ -3,7 +3,7 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { cpSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -113,6 +113,30 @@ describe('[egress] worker threads', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  // require() of an ES module links it in one native call; on Node 22 a thread ended during that call takes the process
+  // with it, and an app may end a worker at any moment
+  test("the worker's entry loads no ES module", { skip: !process.allowedNodeEnvironmentFlags.has('--experimental-require-module') && 'this Node has no switch for require() of ES modules' }, () => {
+    const dir = project({
+      'app.mjs': APP(`
+        const { guardEgress } = await import(${JSON.stringify(EGRESS)});
+        guardEgress({ log() {} });
+        const out = { file: await spawn({ workerData: { nest: true } }), eval: await spawn({ eval: true }, EVAL_SRC) };
+      `),
+    });
+    try {
+      const out = lastJson(spawnSync(process.execPath, ['--no-experimental-require-module', 'app.mjs'], { cwd: dir, encoding: 'utf8', env, timeout: 60_000 }));
+      assert.deepEqual(out, { file: { ...REFUSED, nested: REFUSED }, eval: 'ERR_LOOTLESS_EGRESS' });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('src/egress-worker.cjs is what its sources generate (npm run build:egress-worker)', async () => {
+    const { build } = await import('../scripts/build-egress-worker.js');
+    const file = readFileSync(new URL('../src/egress-worker.cjs', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+    assert.ok(file === build(), 'src/egress-worker.cjs is out of step with its sources: npm run build:egress-worker');
   });
 
   test('the worker gets the same options: an allowed address stays allowed', () => {

@@ -88,6 +88,7 @@
     "test:os": "docker compose -f test/os/compose.yaml up --build --abort-on-container-exit --exit-code-from app",
     "bench:per-request": "node bench/per-request.bench.js",
     "build:wasm": "sh wasm/build.sh",
+    "build:egress-worker": "node scripts/build-egress-worker.js",
     "example:notes": "node examples/notes/app.js"
   }
 }
