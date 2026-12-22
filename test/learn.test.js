@@ -27,6 +27,20 @@ function project(files) {
 const learn = (dir, env = {}) => spawnSync(process.execPath, [START, '--learn', 'app.mjs'], { cwd: dir, encoding: 'utf8', env: { ...process.env, NODE_ENV: 'development', LOOTLESS_POLICY: '', ...env }, timeout: 60_000 });
 
 describe('[learn] lootless-start --learn', () => {
+  test('Node 26: node:sqlite under its new name is a use of it; node:ffi is said to have no entry', { skip: !process.allowedNodeEnvironmentFlags.has('--experimental-ffi') && 'no node:ffi in this Node' }, () => {
+    const dir = project({ 'app.mjs': "import { Database } from 'node:sqlite';\nnew Database(':memory:').close();\nconst ffi = process.getBuiltinModule('node:ffi');\nfor (const open of [() => ffi.dlopen('no-such-library', {}), () => new ffi.DynamicLibrary('nor-this')]) try { open(); } catch {}\n" });
+    try {
+      const r = learn(dir);
+      assert.equal(r.status, 0, r.stderr);
+      assert.ok(JSON.parse(readFileSync(path.join(dir, 'lootless.policy.proposed.json'), 'utf8')).policy.allow.sqlite, r.stderr);
+      assert.match(r.stderr, /node:ffi opened no-such-library/);
+      assert.match(r.stderr, /node:ffi opened nor-this/);
+      assert.doesNotMatch(r.stderr, /FFI is an experimental feature/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test('what the app used, where from, and what happened during a request; nothing applied', () => {
     const outside = path.join(realpathSync.native(tmpdir()), `lootless-learn-outside-${process.pid}.txt`);
     writeFileSync(outside, 'x');

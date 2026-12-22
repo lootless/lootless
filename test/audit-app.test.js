@@ -54,6 +54,16 @@ describe('[audit] lootless-start', { concurrency: true }, () => {
       assert.match(r.stderr, /node:sqlite is switched off[\s\S]*"sqlite": \{ "reason"/);
     }));
 
+  test('node:ffi is off, with a message that says what to use', { skip: !process.allowedNodeEnvironmentFlags.has('--experimental-ffi') && 'no node:ffi in this Node' }, () =>
+    inProject({ 'app.mjs': "console.log(JSON.stringify({ builtin: typeof process.getBuiltinModule('node:ffi') }));", 'static.mjs': "import 'node:ffi';", 'cjs.cjs': "require('node:ffi');" }, async (dir) => {
+      assert.deepEqual(lastLine(await run([START, 'app.mjs'], { cwd: dir })), { builtin: 'undefined' });
+      for (const file of ['static.mjs', 'cjs.cjs']) {
+        const r = await run([START, file], { cwd: dir });
+        assert.notEqual(r.code, 0);
+        assert.match(r.stderr, /node:ffi is switched off[\s\S]*allow\.addons/, file);
+      }
+    }));
+
   test('allow.sqlite and --allow-sqlite turn it on; a policy change says what that means', () =>
     inProject({ 'app.mjs': SQL }, async (dir) => {
       assert.deepEqual(lastLine(await run([START, '--allow-sqlite', 'app.mjs', ':memory:'], { cwd: dir })), { opened: 'yes' });

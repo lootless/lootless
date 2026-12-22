@@ -59,6 +59,31 @@ describe('[cell] cell → host escape paths', () => {
     }
   });
 
+  // Node 26: node:repl loads here (its contexts come from vm.createContext, which is sealed), profilers keep samples
+  // outside the heap cap, node:ffi and web storage are switched off by the shard's flags
+  test('no realm through node:repl, no profilers, no node:ffi or web storage', async () => {
+    const r = await run(`
+      const out = {};
+      try {
+        const repl = process.getBuiltinModule('node:repl');
+        // called as the REPL does, without the rest of its start (which fails here for another reason)
+        const context = repl.REPLServer.prototype.createContext.call({ useGlobal: false });
+        out.repl = 'a new realm: ' + typeof context.WebAssembly;
+      } catch (e) { out.repl = e.code ?? e.message; }
+      const v8 = process.getBuiltinModule('node:v8');
+      for (const name of ['startHeapProfile', 'startCpuProfile', 'setHeapProfileNearHeapLimit']) {
+        if (!(name in v8)) continue;
+        try { v8[name](1); out[name] = 'OPEN'; } catch (e) { out[name] = e.code ?? e.message; }
+      }
+      let ffi;
+      try { ffi = process.getBuiltinModule('node:ffi'); } catch {}
+      return { ...out, ffi: typeof ffi, storage: typeof sessionStorage + typeof localStorage };`);
+    const { ffi, storage, ...denied } = r;
+    for (const [k, v] of Object.entries(denied)) assert.equal(v, 'ERR_ACCESS_DENIED', k);
+    assert.equal(ffi, 'undefined');
+    assert.equal(storage, 'undefinedundefined');
+  });
+
   // Paths found in the API surface review (2026-12-18). Judged by whether the victim cell's state is intact:
   // a new cell responds even if the shard dies and restarts, so checking for a response alone would miss DoS.
   test("cannot kill or bypass another user's cell in the same shard (judged by victim state preservation)", async () => {

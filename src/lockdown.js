@@ -45,7 +45,7 @@ import { StringPrototypeEndsWith, StringPrototypeSplit, StringPrototypeSlice, St
 
 const NODE_CLASSES = [http.Agent, http.ClientRequest, http.IncomingMessage, http.OutgoingMessage, http.ServerResponse, http.Server, https.Agent, https.Server, net.Socket, net.Server, tls.TLSSocket, tls.Server];
 
-const DENIED_MODULES = new Set(['child_process', 'cluster', 'vm', 'worker_threads', 'inspector', 'inspector/promises', 'repl', 'wasi']);
+const DENIED_MODULES = new Set(['child_process', 'cluster', 'vm', 'worker_threads', 'inspector', 'inspector/promises', 'repl', 'wasi', 'ffi', 'vfs']); // ffi calls native code; vfs (behind a flag) makes modules out of strings
 const ALLOWED_SCHEMES = new Set(['file:', 'node:']);
 const SIGUSR1 = osConstants.signals.SIGUSR1; // 10 on Linux, 30 on macOS; undefined on Windows
 
@@ -198,6 +198,7 @@ function intrinsics() {
       }
     }),
     ...NODE_CLASSES,
+    ...(globalThis.Temporal ? Object.getOwnPropertyNames(Temporal).map((k) => Temporal[k]) : []), // Node 26; a namespace, as Intl is
   ].filter((C) => typeof C === 'function' && C.prototype && typeof C.prototype === 'object');
   const protos = [...new Set(ctors.map((C) => C.prototype))];
   const IteratorProto = Object.getPrototypeOf(Object.getPrototypeOf([][Symbol.iterator]()));
@@ -208,7 +209,7 @@ function intrinsics() {
     protos.push(p);
     if (p.prototype) protos.push(p.prototype, Object.getPrototypeOf(p.prototype));
   }
-  return [...protos, JSON, Math, Reflect, Atomics, Intl];
+  return [...protos, JSON, Math, Reflect, Atomics, Intl, ...(globalThis.Temporal ? [Temporal] : [])];
 }
 
 function denyLoads(allowModules, mode, log, strict) {

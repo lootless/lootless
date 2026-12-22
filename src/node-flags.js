@@ -12,6 +12,9 @@ const PLATFORM_FILES = ['/etc/alpine-release', '/etc/os-release', '/usr/lib/os-r
 /** Whether this Node can switch node:sqlite off (the permission model does not reach it). */
 export const sqliteSwitch = () => known('--experimental-sqlite');
 
+/** Whether this Node has node:ffi (26), which calls native code; no process of Lootless's or of an app gets it. */
+export const ffiSwitch = () => known('--experimental-ffi');
+
 /**
  * The permission model compares paths as written: each as given and by its canonical name (on Windows a folder can also
  * be named in 8.3 form, C:\\PROGRA~1), so the process may use either.
@@ -35,8 +38,9 @@ export const pathForms = (list) => [...new Set(list.flatMap((p) => {
  * @param {boolean} [needs.codeGeneration]  eval and Function
  * @param {boolean} [needs.proto]   the __proto__ accessor
  * @param {boolean} [needs.sqlite]  node:sqlite, which reads and writes any file the user may
+ * @param {boolean} [needs.webStorage]  the localStorage and sessionStorage globals, on by default from Node 26 (SQLite underneath)
  */
-export function nodeFlags({ read = [], write = [], net = false, childProcess = false, worker = false, addons = false, codeGeneration = false, proto = false, sqlite = false }) {
+export function nodeFlags({ read = [], write = [], net = false, childProcess = false, worker = false, addons = false, codeGeneration = false, proto = false, sqlite = false, webStorage = false }) {
   const writes = pathForms(write);
   const reads = [...new Set([...pathForms(read), ...writes, ...(addons && process.platform === 'linux' ? PLATFORM_FILES : [])])];
   // Node reads * in these as "anything from here on"
@@ -54,6 +58,9 @@ export function nodeFlags({ read = [], write = [], net = false, childProcess = f
   if (!codeGeneration) flags.push('--disallow-code-generation-from-strings');
   if (!proto) flags.push('--disable-proto=delete'); // not throw: code of Node's own reads that name too
   if (!sqlite && sqliteSwitch()) flags.push('--no-experimental-sqlite');
+  // the permission model refuses node:ffi as well; without the module, what looks for it finds that it is not there
+  if (ffiSwitch()) flags.push('--no-experimental-ffi');
+  if (!webStorage && known('--experimental-webstorage')) flags.push('--no-experimental-webstorage');
   return flags;
 }
 
@@ -68,6 +75,7 @@ export const policyNeeds = (policy) => ({
   codeGeneration: Boolean(policy.codeGenerationEverywhere),
   proto: Boolean(policy.proto),
   sqlite: Boolean(policy.sqlite),
+  webStorage: true,
 });
 
 /** NODE_OPTIONS split as Node splits it: on spaces, with "double quotes" grouping and \ escaping inside them. */

@@ -230,15 +230,37 @@ export function installLearning({ fd, key, root }) {
     const sqlite = process.getBuiltinModule('node:sqlite');
     const Database = sqlite?.DatabaseSync;
     if (typeof Database === 'function') {
-      sqlite.DatabaseSync = new Proxy(Database, {
+      const Learned = new Proxy(Database, {
         construct(target, args, newTarget) {
           note('sqlite', String(args[0] ?? '').slice(0, 300));
           return Reflect.construct(target, args, newTarget);
         },
       });
-      Object.defineProperty(Database.prototype, 'constructor', { value: sqlite.DatabaseSync, writable: true, configurable: true, enumerable: false });
+      // Node 26 has the same class under two names
+      for (const name of ['DatabaseSync', 'Database']) if (sqlite[name] === Database) sqlite[name] = Learned;
+      Object.defineProperty(Database.prototype, 'constructor', { value: Learned, writable: true, configurable: true, enumerable: false });
     }
   } catch {}
+
+  // ── node:ffi (Node 26): native code, which no policy entry allows ──
+  const { emitWarning } = process;
+  try {
+    process.emitWarning = () => {}; // loading it warns that it is experimental: not what the app did
+    const ffi = process.getBuiltinModule('node:ffi');
+    process.emitWarning = emitWarning;
+    if (ffi) {
+      wrap(ffi, 'dlopen', (a) => note('ffi', String(a[0] ?? '').slice(0, 300)));
+      const Library = ffi.DynamicLibrary;
+      ffi.DynamicLibrary = new Proxy(Library, {
+        construct(target, args, newTarget) {
+          note('ffi', String(args[0] ?? '').slice(0, 300));
+          return Reflect.construct(target, args, newTarget);
+        },
+      });
+    }
+  } catch {
+    process.emitWarning = emitWarning;
+  }
 
   // ── __proto__ ──
   const proto = Object.getOwnPropertyDescriptor(Object.prototype, '__proto__');

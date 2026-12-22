@@ -59,7 +59,7 @@ Each runner loads the file once, when it starts, and snapshots the engine; every
 - `memoryLimitMb` covers what the file allocates while loading as well as what a request allocates.
 - A request can have up to 63 broker calls waiting at once (the 64th throws): the program waits for requests on one call slot of the 64. In every tier, a request can make 50 broker calls in all by default (`capability: { maxUses }` in `createIsolation`).
 
-Cells seal process-wide APIs (V8 flags, kill, nested workers, sqlite, and more). Sealing is a deny list, so an **API surface audit test** compares every API visible inside a cell with a reviewed snapshot. A Node upgrade that adds a new API fails the test until it is reviewed.
+Cells seal process-wide APIs (V8 flags and profilers, kill, nested workers, sqlite, and more); `node:ffi` and web storage are switched off by the flags of every sandbox. Sealing is a deny list, so an **API surface audit test** compares every API visible inside a cell with a reviewed snapshot. A Node upgrade that adds a new API fails the test until it is reviewed.
 
 [`test/attack-suite.js`](../test/attack-suite.js) runs against an endpoint with a **deliberate RCE**. The attack code tries the following, and the suite verifies that every attempt fails:
 - reading `.env`, writing a web shell, running commands

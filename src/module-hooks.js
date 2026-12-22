@@ -7,6 +7,7 @@
 // refuse. Lootless's own later hooks (lockdown's, at listen) go through the function captured here.
 import { ObjectDefineProperty, ReflectApply, StringPrototypeSlice } from './primordials-core.js';
 import { withHint, SEE, FIX_LINE } from './hints.js';
+import { ffiSwitch } from './node-flags.js';
 
 const nodeModule = process.getBuiltinModule('node:module');
 const original = { registerHooks: nodeModule.registerHooks, register: nodeModule.register };
@@ -49,6 +50,9 @@ export function refuseCodeUrls() {
       // import resolves the name and fails later, require() fails here: said in both, with the reason
       if (specifier === 'node:sqlite' && !process.getBuiltinModule('node:sqlite')) {
         throw Object.assign(new Error(withHint('[lootless] lootless-start: node:sqlite is switched off', `it opens any file the app's user may, whatever allow.read and allow.write say (Node's permission model does not reach it)${FIX_LINE}if the app needs it: "allow": { "sqlite": { "reason": "..." } } in lootless.policy.json (--allow-sqlite without a policy)`, SEE.policy)), { code: 'ERR_UNKNOWN_BUILTIN_MODULE' });
+      }
+      if (specifier === 'node:ffi' && ffiSwitch() && !process.getBuiltinModule('node:ffi')) {
+        throw Object.assign(new Error(withHint('[lootless] lootless-start: node:ffi is switched off', 'it calls any native code, which no policy entry allows; use a native addon, installed as a package and named in allow.addons', SEE.policy)), { code: 'ERR_UNKNOWN_BUILTIN_MODULE' });
       }
       const resolved = next(specifier, context);
       const url = resolved?.url;
