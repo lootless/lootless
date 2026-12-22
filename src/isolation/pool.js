@@ -134,7 +134,7 @@ export class SandboxPool {
     const child = this.#launch
       ? this.#launch('sandbox', this.#opts.modulePath)
       : startSandbox('sandbox', RUNTIME, [pathToFileURL(this.#opts.modulePath).href], { env: this.#opts.env, execArgv });
-    const sb = { id: ++sandboxSeq, child, session: null, requests: 0, lastUsed: Date.now(), pending: new Map(), dead: false, logLeft: this.#opts.logBytes, strays: 0 };
+    const sb = { id: ++sandboxSeq, child, session: null, requests: 0, lastUsed: Date.now(), pending: new Map(), waiting: 0, dead: false, logLeft: this.#opts.logBytes, strays: 0 };
     for (const stream of [child.stdout, child.stderr]) stream.on('data', (chunk) => this.#log(sb, chunk));
     let startFailed;
     sb.ready = new Promise((resolve, reject) => {
@@ -222,10 +222,14 @@ export class SandboxPool {
     if (this.#closed) throw new HttpError(503, 'Service unavailable');
     if (Date.now() < this.#backoffUntil && !this.#bySession.get(session)) throw new HttpError(503, 'Service unavailable');
     const sb = this.#acquire(session);
+    // counted while it waits for the start: a session released meanwhile must not take the sandbox from this request
+    sb.waiting++;
     try {
       await sb.ready;
     } catch {
       throw new HttpError(503, 'Service unavailable'); // it did not start (the log says why)
+    } finally {
+      sb.waiting--;
     }
     // the token lives as long as the request may (a broker call after a slow step must not find it expired)
     const cap = this.#issue({ sub: user.id, sid: session, ops, aud: 'data-broker', ttlMs: this.#opts.timeoutMs + 1_000 });
@@ -253,7 +257,7 @@ export class SandboxPool {
     try {
       return await result;
     } finally {
-      if (sb.requests >= this.#opts.maxRequests) this.#retire(sb);
+      if (sb.requests >= this.#opts.maxRequests || sb.retiring) this.#retire(sb); // retiring: the request may have ended without an answer
     }
   }
 
@@ -267,7 +271,7 @@ export class SandboxPool {
       sb.pending.delete(m.id);
       clearTimeout(p.timer);
       // a sandbox retired while busy is killed once its last request finishes (found by an internal audit, 2026-12-18)
-      if (sb.retiring && sb.pending.size === 0) this.#kill(sb);
+      if (sb.retiring && sb.pending.size === 0 && sb.waiting === 0) this.#kill(sb);
       if (m.ok) p.resolve(m.value);
       else {
         const status = sandboxStatus(m.status);
@@ -302,7 +306,7 @@ export class SandboxPool {
 
   #retire(sb) {
     if (this.#bySession.get(sb.session) === sb) this.#bySession.delete(sb.session);
-    if (sb.pending.size === 0) this.#kill(sb);
+    if (sb.pending.size === 0 && sb.waiting === 0) this.#kill(sb);
     else sb.retiring = true;
   }
 

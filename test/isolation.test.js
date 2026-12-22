@@ -60,6 +60,29 @@ test('capability: the verifier fixes the mode (a token cannot choose its algorit
 // Found by an internal audit (2026-12-18): a sandbox released while a request was still running (fresh routes under
 // concurrency) was marked retiring and then never killed, so processes accumulated.
 describe('[process] sandbox lifecycle', () => {
+  test('a session released while its sandbox starts: the request that waits is answered, then the sandbox is killed', async () => {
+    const iso = createIsolation({ env: 'test' });
+    const pool = iso.pool({ module: HANDLERS, size: 0, timeoutMs: 5_000, log: () => {} });
+    const gone = async () => {
+      for (let i = 0; i < 100 && pool.stats.total > 0; i++) await new Promise((r) => setTimeout(r, 50));
+      assert.deepEqual(pool.stats, { idle: 0, assigned: 0, total: 0 });
+    };
+    try {
+      const ask = (code) => pool.run({ user: { id: 1 }, session: 's', handler: 'rce', ops: [], request: { body: { code } } });
+      const waiting = [ask('return 1;'), ask('return 2;')];
+      pool.release('s');
+      assert.deepEqual(await Promise.all(waiting), [1, 2]);
+      await gone();
+      // a request that is never sent (too large) does not leave the released sandbox running
+      const tooLarge = ask('x'.repeat(20 * 2 ** 20));
+      pool.release('s');
+      await assert.rejects(tooLarge, { status: 413 });
+      await gone();
+    } finally {
+      await iso.close();
+    }
+  });
+
   test('a sandbox released while busy is killed after its last request', async () => {
     const iso = createIsolation({ env: 'test' });
     const pool = iso.pool({ module: HANDLERS, size: 1, timeoutMs: 5_000, log: () => {} });
