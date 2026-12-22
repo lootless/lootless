@@ -14,7 +14,7 @@
 //   --allow-child-process      start processes: local isolation runners in development, serveCluster
 //   --allow-worker             worker threads
 //   --allow-addons             native addons (better-sqlite3, bcrypt, sharp, ...); on Linux also the files their loaders
-//                              read to tell glibc from musl (PLATFORM_FILES: no secrets in them)
+//                              read to tell glibc from musl (src/node-flags.js: no secrets in them)
 //   --allow-code-generation    eval / new Function (libraries that compile templates or validators)
 //   --allow-proto              the __proto__ accessor (old libraries)
 //   --allow-sqlite             node:sqlite, which the permission model does not reach: it reads and writes any file the
@@ -45,11 +45,9 @@ import { findPolicy, loadPolicy, strayPolicy } from '../src/policy.js';
 import { LOCK_FILE, SOURCES_DIR, readLock, lockText, hashCanonical, sourceText } from '../src/codegen-lock.js';
 import { GATE_MODES } from '../src/start-gate.js';
 import { nodeMessages } from '../src/node-version.js';
+import { nodeFlags, pathForms, policyNeeds, dropPermissionOptions, sqliteSwitch } from '../src/node-flags.js';
 import { propose } from '../src/learn-proposal.js';
 
-// node-gyp-build and detect-libc read these to choose a prebuilt binary, and fail when they cannot (permission errors
-// are not 'missing')
-const PLATFORM_FILES = ['/etc/alpine-release', '/etc/os-release', '/usr/lib/os-release', '/usr/bin/ldd'];
 const FLAGS = new Set(['--allow-child-process', '--allow-worker', '--allow-addons', '--allow-code-generation', '--allow-proto', '--allow-sqlite']);
 const fail = (message) => {
   process.stderr.write(`[lootless-start] ${message}\n`);
@@ -112,13 +110,6 @@ if (policyFile) {
     fail(e.message);
   }
   writes.push(...policy.write.map((w) => w.path));
-  reads.push(...policy.read.map((r) => r.path));
-  if (policy.addons.length) on.add('--allow-addons');
-  if (policy.childProcess) on.add('--allow-child-process');
-  if (policy.worker) on.add('--allow-worker');
-  if (policy.proto) on.add('--allow-proto');
-  if (policy.sqlite) on.add('--allow-sqlite');
-  if (policy.codeGenerationEverywhere) on.add('--allow-code-generation');
 }
 // known vulnerabilities of this Node, which nothing below makes up for (src/node-version.js)
 if (policy?.nodeAdvisories.mode !== 'off') {
@@ -161,32 +152,24 @@ if (leaves(path.relative(root, main))) fail(`${main} is outside the project root
 const lootless = realpathSync.native(fileURLToPath(new URL('..', import.meta.url)));
 process.stderr.write(`[lootless-start] project root (readable): ${root}${writes.length ? `; writable: ${writes.join(', ')}` : ''}${policy ? `; policy: ${policy.file}` : ''}\n`);
 
-// The permission model compares paths as written: grant each as given and by its canonical name (on Windows a folder
-// can also be named in 8.3 form, C:\\PROGRA~1), so the app may use either
-const forms = (list) => [...new Set(list.flatMap((p) => {
-  try {
-    return [p, realpathSync.native(p)];
-  } catch {
-    return [p];
-  }
-}))];
-const flags = [
-  '--permission',
-  // a directory the app writes, it reads back too (uploads, SQLite files)
-  ...forms([root, ...(rootOption ? [] : [projectRoot(mainAsGiven)]), lootless, ...reads, ...writes]).map((p) => `--allow-fs-read=${p}`),
-  ...(on.has('--allow-addons') && process.platform === 'linux' ? PLATFORM_FILES.map((p) => `--allow-fs-read=${p}`) : []),
-  ...forms(writes).map((p) => `--allow-fs-write=${p}`),
-  '--disable-sigusr1',
-];
-if (on.has('--allow-child-process')) flags.push('--allow-child-process');
-if (on.has('--allow-worker')) flags.push('--allow-worker');
-if (on.has('--allow-addons')) flags.push('--allow-addons');
-if (!on.has('--allow-code-generation')) flags.push('--disallow-code-generation-from-strings');
-if (!on.has('--allow-proto')) flags.push('--disable-proto=delete'); // not throw: code of Node's own reads that name too
-if (!on.has('--allow-sqlite')) {
-  if (process.allowedNodeEnvironmentFlags.has('--experimental-sqlite')) flags.push('--no-experimental-sqlite');
-  else process.stderr.write(`[lootless-start] Node ${process.versions.node} cannot switch node:sqlite off: the app can open any file its user may with it\n`);
+const needs = policy ? policyNeeds(policy) : {
+  read: reads,
+  write: writes,
+  net: true,
+  childProcess: on.has('--allow-child-process'),
+  worker: on.has('--allow-worker'),
+  addons: on.has('--allow-addons'),
+  codeGeneration: on.has('--allow-code-generation'),
+  proto: on.has('--allow-proto'),
+  sqlite: on.has('--allow-sqlite'),
+};
+let flags;
+try {
+  flags = nodeFlags({ ...needs, read: [root, ...(rootOption ? [] : [projectRoot(mainAsGiven)]), lootless, ...needs.read] });
+} catch (e) {
+  fail(e.message);
 }
+if (!needs.sqlite && !sqliteSwitch()) process.stderr.write(`[lootless-start] Node ${process.versions.node} cannot switch node:sqlite off: the app can open any file its user may with it\n`);
 // Before the app: with a policy, src/preload.js (native addons only from allow.addons from the first line, and the
 // packages named in allow.codeGeneration get a realm where strings may become code; the rest keeps V8's refusal).
 // Either way, V8's refusal of strings as code gets a message that names the package and the fix
@@ -194,7 +177,7 @@ if (!on.has('--allow-sqlite')) {
 flags.push(`--import=${new URL(policy ? '../src/preload.js' : '../src/codegen-refusal.js', import.meta.url).href}`);
 
 // NODE_OPTIONS reaches the child too: permission options there would widen what the flags above grant
-const env = { ...process.env, LOOTLESS_WRITABLE: forms(writes).join(path.delimiter) };
+const env = { ...process.env, LOOTLESS_WRITABLE: pathForms(writes).join(path.delimiter) };
 // lockdown() reads the policy too (native addons only from the packages it names)
 if (policy) env.LOOTLESS_POLICY = policy.file;
 else delete env.LOOTLESS_POLICY;
@@ -219,33 +202,7 @@ if (codegen === 'record') {
   env.LOOTLESS_CODEGEN_FD = '3';
   env.LOOTLESS_CODEGEN_KEY = recordKey;
 }
-if (env.NODE_OPTIONS) {
-  const all = nodeOptions(env.NODE_OPTIONS);
-  // as Node reads them: quotes removed, and _ in an option's name the same as -
-  const permission = (o) => /^--(permission|experimental-permission|allow-)/.test(o.replace(/^(--[^=]*)/, (n) => n.replace(/_/g, '-')));
-  const kept = all.filter((o) => !permission(o));
-  if (kept.length !== all.length) process.stderr.write('[lootless-start] ignoring permission options in NODE_OPTIONS\n');
-  if (kept.length) env.NODE_OPTIONS = kept.map((o) => (/[\s"\\]/.test(o) ? `"${o.replace(/(["\\])/g, '\\$1')}"` : o)).join(' ');
-  else delete env.NODE_OPTIONS;
-}
-
-/** NODE_OPTIONS split as Node splits it: on spaces, with "double quotes" grouping and \ escaping inside them. */
-function nodeOptions(text) {
-  const out = [];
-  let cur = null;
-  for (let k = 0; k < text.length; k++) {
-    const c = text[k];
-    if (c === '"') {
-      cur ??= '';
-      for (k++; k < text.length && text[k] !== '"'; k++) cur += text[k] === '\\' && k + 1 < text.length ? text[++k] : text[k];
-    } else if (/\s/.test(c)) {
-      if (cur !== null) out.push(cur);
-      cur = null;
-    } else cur = (cur ?? '') + c;
-  }
-  if (cur !== null) out.push(cur);
-  return out;
-}
+if (dropPermissionOptions(env)) process.stderr.write('[lootless-start] ignoring permission options in NODE_OPTIONS\n');
 
 // --learn: none of the flags above; src/learn.js notes what the app uses, on the same kind of keyed pipe
 if (learn) {

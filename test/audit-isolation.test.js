@@ -296,7 +296,7 @@ describe('[audit] isolation, second round', () => {
     };
     syncBuiltinESMExports();
     try {
-      const child = startSandbox('sandbox', 'x.js', [], { env: {}, execArgv: [] });
+      const child = startSandbox('sandbox', 'x.js', { heapMb: 64, env: {} });
       child.on('error', () => {});
       child.stdout.on('data', () => {});
       assert.deepEqual(await new Promise((resolve) => child.on('exit', (...a) => resolve(a))), [null, null]);

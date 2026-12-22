@@ -14,7 +14,7 @@
 // - Cost: starting a request from the snapshot costs well under a millisecond, so per-request isolation is the default.
 // Trade-offs: QuickJS is an interpreter (much slower than V8 for heavy compute), and handlers are one JavaScript file
 // with no imports or Node APIs (pure-JS npm packages work once bundled into it). Only broker calls reach the outside.
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { HttpError } from '../errors.js';
@@ -23,12 +23,10 @@ import { engineModule } from './wasm-engine.js';
 import { remoteLauncher } from './remote.js';
 import { startSandbox } from './child.js';
 import { sourceReporter, logBudget, consoleLines, handlerNames, summarize } from './wasm-report.js';
-import { minimalEnv, sanitizeLogText, assertNoSecretsReadable } from './util.js';
+import { sanitizeLogText, assertNoSecretsReadable } from './util.js';
 
 export { ENGINE_SHA256 } from './wasm-engine.js';
 
-const RUNTIME = fileURLToPath(new URL('./wasm-runtime.js', import.meta.url));
-const SRC_DIR = fileURLToPath(new URL('..', import.meta.url));
 // How long the engine may run without a word: past its CPU budget it stops itself (at worst after this long, on a busy
 // machine), except inside one native call. Then the runner is asked, and stopped if it does not answer.
 const ANSWER_MS = 1_000;
@@ -102,10 +100,7 @@ export class WasmPool {
   #spawn(index) {
     const child = this.#launch
       ? this.#launch('wasm', this.#sourcePath, this.#cfg)
-      : startSandbox('wasm', RUNTIME, [pathToFileURL(this.#sourcePath).href, JSON.stringify(this.#cfg)], {
-          env: minimalEnv(),
-          execArgv: ['--permission', `--allow-fs-read=${SRC_DIR}`, `--allow-fs-read=${path.dirname(this.#sourcePath)}`, '--max-old-space-size=256', '--expose-gc'],
-        });
+      : startSandbox('wasm', this.#sourcePath, { config: this.#cfg, read: [path.dirname(this.#sourcePath)] });
     const runner = { index, child, pending: new Map(), expired: new Map(), dead: false, running: null, watch: null };
     const startTimer = setTimeout(() => child.kill('SIGKILL'), START_MS);
     startTimer.unref();
