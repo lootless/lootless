@@ -24,13 +24,14 @@ async function serve(kind, { gate, allow = {}, args = [], env = {} } = {}, use) 
   const child = spawn(process.execPath, [START, ...args, path.join(dir, 'server.mjs'), kind], { stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, ...env } });
   const gone = new Promise((r) => child.once('close', r));
   let err = '';
+  let out = '';
   child.stderr.setEncoding('utf8').on('data', (c) => { err += c; });
   try {
     const port = await new Promise((resolve, reject) => {
-      child.stdout.setEncoding('utf8').on('data', (c) => { const m = /port (\d+)/.exec(c); if (m) resolve(Number(m[1])); });
+      child.stdout.setEncoding('utf8').on('data', (c) => { out += c; const m = /port (\d+)/.exec(out); if (m) resolve(Number(m[1])); });
       child.once('exit', (code) => reject(new Error(`the server ended (${code}): ${err}`)));
     });
-    await use(port, () => err.split('\n').filter((l) => l.includes('request gate')));
+    await use(port, () => err.split('\n').filter((l) => l.includes('request gate')), () => out);
   } finally {
     child.kill(); // SIGTERM, which lootless-start passes on: killed outright, it would leave the app running
     await gone;
@@ -104,7 +105,7 @@ describe('request gate under lootless-start', { concurrency: 3 }, () => {
     assert.equal((await get(port, '/a')).status, 200);
   }));
 
-  for (const kind of ['http2', 'http2-stream']) {
+  for (const kind of ['http2', 'http2-stream', 'http2-session']) {
     test(`enforce: ${kind}`, () => serve(kind, { gate: { mode: 'enforce' } }, async (port) => {
       const session = http2.connect(`http://127.0.0.1:${port}`);
       session.on('error', () => {});
@@ -116,6 +117,10 @@ describe('request gate under lootless-start', { concurrency: 3 }, () => {
       });
       try {
         for (const p of ['/a%2fb', '/a/../b', '//a']) assert.equal((await ask(p)).status, 400, p);
+        // one whose body never ends is closed all the same
+        const open = session.request({ ':path': '//a', ':method': 'POST' });
+        open.on('error', () => {}).resume();
+        await new Promise((resolve, reject) => { open.once('close', resolve); setTimeout(() => reject(new Error('still open')), 5000).unref(); });
         const r = JSON.parse((await ask('/a', { 'x-original-url': '/admin', 'x-kept': '1' })).body);
         assert.deepEqual([r.url, r.original, r.raw], ['/a', null, ['x-kept']]);
       } finally {
@@ -158,6 +163,36 @@ describe('request gate under lootless-start', { concurrency: 3 }, () => {
     }));
   }
 
+  test('what follows a refused request on its connection does not reach the app', () => serve('log', { args: ['--gate', 'enforce'] }, async (port, log, out) => {
+    const r = await raw(port, 'GET /first HTTP/1.1\r\nHost: a\r\n\r\nPOST /a HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\nGET /second HTTP/1.1\r\nHost: a\r\n\r\n');
+    assert.deepEqual(r.text.match(/HTTP\/1\.1 \d+/g), ['HTTP/1.1 200', 'HTTP/1.1 400']);
+    await get(port, '/last');
+    await settle();
+    assert.deepEqual(out().match(/app .*/g), ['app /first', 'app /last']);
+  }));
+
+  test('headers past the number Node reads: refused, since they are not known', () => serve('http', { args: ['--gate', 'enforce'] }, async (port) => {
+    for (const last of ['X-Original-URL: /admin', 'Transfer-Encoding: gzip, chunked']) assert.ok([400, 431].includes((await get(port, '/a', `${'a:\r\n'.repeat(998)}${last}\r\n`)).status), last);
+    assert.equal((await get(port, '/a', 'a:\r\n'.repeat(900))).status, 200);
+  }));
+
+  test('exceptions for the target and its encoding leave the other rules', async () => {
+    const ask = (rules, good, bad) => serve('http', { gate: { mode: 'enforce', except: rules.map((rule) => ({ rule, reason: 'an old client' })) } }, async (port) => {
+      for (const t of good) assert.equal((await get(port, t)).status, 200, t);
+      for (const t of bad) assert.equal((await get(port, t)).status, 400, t);
+    });
+    await ask(['target'], ['http://b/a', 'http://b', 'http://b?x'], ['http://b/../a', 'http://b//a', '//a', 'http://b/a%2fb']);
+    await ask(['encoding'], ['/caf%e9', '/100%'], ['/a%0ab%ff', '/%2e%2e;%ff', '/%2e%2e/%ff', '/a%2f%ff']);
+    await ask(['encoding', 'encoded-separator'], ['/a%2f%ff'], ['/a%2f%2e%2e%2fb%ff']);
+  });
+
+  for (const [how, options] of [['a policy', { gate: { mode: 'enforce' }, allow: { childProcess: { reason: 'cluster' } } }], ['options', { args: ['--allow-child-process', '--gate', 'enforce'] }]]) {
+    test(`enforce: a server in a cluster, with ${how}`, () => serve('cluster', options, async (port) => {
+      assert.equal((await get(port, '//a')).status, 400);
+      assert.equal((await get(port, '/a')).status, 200);
+    }));
+  }
+
   test('off: silent', () => serve('lenient', { args: ['--gate', 'off'] }, async (port, log) => {
     assert.equal((await get(port, '//a')).status, 200);
     await settle();
@@ -169,6 +204,31 @@ describe('request gate under lootless-start', { concurrency: 3 }, () => {
     await settle();
     assert.equal(log().length, 1);
   }));
+});
+
+test('a server of createApp is left to the app, unless something else listens for its requests', async () => {
+  const { installGate } = await import('../src/start-gate.js');
+  const { createApp } = await import('../src/index.js');
+  const lines = [];
+  assert.equal(installGate({ mode: 'enforce', log: (l) => lines.push(l) }), true);
+  const app = createApp({ env: 'development', logger: { info() {}, warn() {}, error() {} } });
+  app.get('/', { public: true }, () => 'ok');
+  const server = await app.listen(0);
+  const { port } = server.address();
+  const ask = (t, h) => raw(port, `GET ${t} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n${h ?? ''}\r\n`);
+  try {
+    assert.equal((await ask('//a')).status, 400);
+    assert.deepEqual(lines, []);
+    const got = [];
+    server.on('checkContinue', (req, res) => { got.push(req.url); res.end(); });
+    assert.equal((await ask('//a', 'Expect: 100-continue\r\n')).status, 400);
+    server.prependListener('request', (req) => got.push(req.url));
+    assert.equal((await ask('/a/../b')).status, 400);
+    assert.deepEqual(got, []);
+    assert.equal(lines.length, 2);
+  } finally {
+    server.close();
+  }
 });
 
 test('gate in the policy: checked as the rest is, and a review sees what it lets through', () => {

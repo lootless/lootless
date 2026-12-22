@@ -21,7 +21,7 @@ import http from 'node:http';
 import { onSocketClose, endStalled } from './socket-close.js';
 import { eventSink } from './events.js';
 import { Refusal, checkFraming, parseTarget, headerKind, isPlainName } from './request-gate.js';
-import { GATED } from './start-gate.js';
+import { markGated } from './start-gate.js';
 import { ShieldRoutes } from './shield-routes.js';
 import { ValidationError } from './validate.js';
 import { RateLimiter, positiveInt, checkKeys, normalizeIp, rateKey } from './ratelimit.js';
@@ -269,7 +269,7 @@ export class Shield {
     const host = String(req.headers.host ?? '').toLowerCase();
     if (!host || !(this.#hosts ? this.#hosts.has(host) : DEV_HOST.test(host))) throw new Reject(400, 'Invalid Host header', 'invalid_host', host.slice(0, 100));
     if (req.headers.upgrade) throw new Reject(501, 'Upgrades are not supported', 'upgrade_rejected');
-    passed(checkFraming(req.headers));
+    passed(checkFraming(req.headers, req.rawHeaders));
     const cl = req.headers['content-length'];
     if (cl !== undefined && Number(cl) > this.#o.maxBody) throw new Reject(413, 'Payload too large', 'too_large');
     const { search } = passed(parseTarget(req.url, this.#o));
@@ -690,8 +690,8 @@ export class Shield {
   /** Create an http.Server running this shield, with slow-client timeouts set. */
   createServer() {
     const server = http.createServer({ requestTimeout: this.#o.requestTimeout, headersTimeout: this.#o.headersTimeout }, this.handle);
-    Object.defineProperty(server, GATED, { value: true });
     endStalled(server);
+    markGated(server);
     server.on('upgrade', async (req, socket) => {
       // Node has taken its own listeners off this socket: without one, a client that resets the connection ends the process
       socket.on('error', () => {});

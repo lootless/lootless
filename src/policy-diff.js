@@ -79,7 +79,8 @@ export function policyChanges(before, after) {
   }
   // gate: without it, report. Less than before is widening
   {
-    const strength = (p) => (p === null || p === undefined ? 1 : { off: 0, report: 1, enforce: 2 }[p?.gate?.mode ?? 'report'] ?? -1);
+    const MODES = new Map([['off', 0], ['report', 1], ['enforce', 2]]);
+    const strength = (p) => MODES.get(p?.gate?.mode ?? 'report') ?? -1;
     const says = ['requests are not checked before the app sees them (gate off)', 'requests the gate would refuse are only reported (gate report)', 'requests with two readings are refused before the app sees them (gate enforce)'];
     const a = strength(before);
     const b = strength(after);

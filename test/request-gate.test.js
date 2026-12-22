@@ -33,6 +33,8 @@ describe('request gate', () => {
   });
 
   test('where the body ends has one reading', () => {
+    assert.equal(checkFraming({}, new Array(1998)), null);
+    assert.equal(checkFraming({}, new Array(2000))?.event, 'smuggling_rejected');
     for (const h of [{}, { 'content-length': '0' }, { 'content-length': '12' }, { 'transfer-encoding': 'Chunked' }]) assert.equal(checkFraming(h), null);
     for (const h of [
       { 'content-length': '1', 'transfer-encoding': 'chunked' }, { 'transfer-encoding': 'gzip, chunked' }, { 'transfer-encoding': 'identity' }, { 'transfer-encoding': '' },

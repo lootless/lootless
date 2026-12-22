@@ -21,6 +21,20 @@ import {
 } from './primordials-core.js';
 
 const decode = decodeURIComponent;
+const { fromCharCode } = String;
+const { parseInt } = Number;
+
+/** A segment that is not UTF-8, decoded byte by byte. */
+function decodeBytes(seg) {
+  let out = '';
+  for (let i = 0; i < seg.length; i++) {
+    if (seg[i] === '%' && matches(/^[0-9a-f]{2}$/i, StringPrototypeSlice(seg, i + 1, i + 3))) {
+      out += fromCharCode(parseInt(StringPrototypeSlice(seg, i + 1, i + 3), 16));
+      i += 2;
+    } else out += seg[i];
+  }
+  return out;
+}
 const matches = (re, text) => RegExpPrototypeExec(re, text) !== null;
 
 /** Why a request is refused: the status and message for the client, the event and its detail for the log, and the rule. */
@@ -34,11 +48,19 @@ export class Refusal {
   }
 }
 
-/** Where the body ends must have one reading, whatever parser is in front of this server or behind it. Null when it has. */
-export function checkFraming(headers) {
+/** Node keeps this many headers of a request in `headers` (server.maxHeadersCount changes it). */
+const MAX_HEADERS = 1000;
+
+/**
+ * Where the body ends must have one reading, whatever parser is in front of this server or behind it. Null when it has.
+ * raw: rawHeaders. Node 22.19 leaves headers past its limit out of `headers`, and other versions out of both, while its
+ * parser goes by them: at the limit, what was sent is not known. (Later versions answer 431 past it.)
+ */
+export function checkFraming(headers, raw = null, max = MAX_HEADERS) {
   const te = headers['transfer-encoding'];
   const cl = headers['content-length'];
   const refused = (detail) => new Refusal(400, 'Bad request', 'smuggling_rejected', detail, 'framing');
+  if (raw !== null && max > 0 && raw.length >= max * 2) return refused('as many headers as are read, or more');
   if (te !== undefined && cl !== undefined) return refused('content-length with transfer-encoding');
   if (te !== undefined && StringPrototypeToLowerCase(te) !== 'chunked') return refused('transfer-encoding');
   if (cl !== undefined && !matches(/^\d{1,15}$/, cl)) return refused('content-length');
@@ -61,7 +83,13 @@ export function parseTarget(rawUrl, { maxUrl = 8192, allowSemicolon = false, exc
   // a request target has no fragment: an app that cuts it off (Express) would route /admin#x to /admin
   if (StringPrototypeIncludes(rawUrl, '#') && on('fragment')) return badPath('fragment', 'fragment');
   const q = StringPrototypeIndexOf(rawUrl, '?');
-  const rawPath = q === -1 ? rawUrl : StringPrototypeSlice(rawUrl, 0, q);
+  let rawPath = q === -1 ? rawUrl : StringPrototypeSlice(rawUrl, 0, q);
+  if (!StringPrototypeStartsWith(rawPath, '/')) {
+    // let through by `except`: http://host/path, whose path is checked
+    const origin = RegExpPrototypeExec(/^[a-z][a-z0-9+.-]*:\/\/[^/\\#]*/i, rawPath);
+    if (origin !== null) rawPath = StringPrototypeSlice(rawPath, origin[0].length);
+    if (!StringPrototypeStartsWith(rawPath, '/')) rawPath = `/${rawPath}`;
+  }
   const separators = matches(/%2f|%5c|\\/i, rawPath);
   if ((separators || matches(/%00/, rawPath)) && on('encoded-separator')) return badPath('encoded-separator', 'encoded separator');
   if (!allowSemicolon && StringPrototypeIncludes(rawPath, ';') && on('semicolon')) return badPath('semicolon', 'semicolon');
@@ -73,7 +101,7 @@ export function parseTarget(rawUrl, { maxUrl = 8192, allowSemicolon = false, exc
       seg = decode(segments[i]);
     } catch {
       if (on('encoding')) return badPath('encoding', 'encoding');
-      seg = segments[i];
+      seg = decodeBytes(segments[i]); // the other rules hold for it
     }
     if (seg === '' && on('empty-segment')) return badPath('empty-segment', DOTS);
     if (matches(/[\x00-\x1f\x7f]/, seg) && on('control-character')) return badPath('control-character', DOTS);

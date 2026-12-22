@@ -4,7 +4,7 @@
 // Node hands every request it has parsed to its server with server.emit(), and http, https, and http2 servers all
 // inherit from net.Server: an emit on net.Server.prototype sees each request before the app's listeners do (read in
 // lib/_http_server.js and lib/internal/http2/{core,compat}.js of Node 22.19, 22.24, and 24.24). HTTP/2 is checked at
-// its 'stream' event, from which Node makes the request it emits next.
+// the 'stream' event of its session, from which the server's events are made.
 //
 // Modes: 'report' (the default) changes nothing and says on stderr what 'enforce' would refuse or take out; 'enforce'
 // answers 400 before the app sees the request, takes internal headers out, and keeps Node's parser strict; 'off'.
@@ -39,8 +39,20 @@ import { withHint, SEE } from './hints.js';
 export const GATE_MODES = ['report', 'enforce', 'off'];
 /** What an exception may name. Framing has none: where a body ends is not a matter of the app's. */
 export const GATE_RULES = [...TARGET_RULES.filter((r) => r !== 'semicolon'), 'lenient-parser'];
-/** On a server whose own handler asks src/request-gate.js (app.listen, Shield): its requests are not checked twice. */
-export const GATED = SymbolFor('lootless.gated');
+const GATED = SymbolFor('lootless.gated');
+/**
+ * A server whose own handler asks src/request-gate.js (app.listen, Shield) checks and logs its requests itself: they are
+ * left to it, as long as nobody else listens for them (socket.io puts a listener of its own in front).
+ */
+export const markGated = (server) => ObjectDefineProperty(server, GATED, { value: server.rawListeners('request') });
+const leftTo = (server) => {
+  const own = server[GATED];
+  if (own === undefined) return false;
+  const now = server.rawListeners('request');
+  if (now.length !== own.length) return false;
+  for (let i = 0; i < own.length; i++) if (now[i] !== own[i]) return false;
+  return true;
+};
 const INSTALLED = SymbolFor('lootless.gate');
 
 /** Next.js's code in the browser sends these itself; Next.js does not take them for its internal ones. */
@@ -97,11 +109,11 @@ export function installGate({ mode = 'report', except = [], headers: taken = [],
   const turnOn = policy ? '"gate": { "mode": "enforce" } in lootless.policy.json' : 'lootless-start --gate enforce';
   const allowing = (entry) => `a request the app must take: "gate": { "except": [{ ${entry}, "reason": "..." }] } in lootless.policy.json`;
   const sayRefused = (method, url, r) => say(r.rule, `${shown(method)} ${shown(url)}: ${r.detail ?? 'not a path'} (${r.rule})`, enforce ? 'refused' : `it would be refused by ${turnOn}`, r.rule === 'framing' ? undefined : allowing(`"rule": "${r.rule}"`));
-  const sayHeaders = (names, method, url) => say('header', `${shown(method)} ${shown(url)} came with ${shown(ArrayPrototypeJoin(names, ','))}, which only a framework or a proxy sets`, enforce ? 'taken out' : `it would be taken out by ${turnOn}`, allowing(`"header": "${dashed(names[0])}"`));
+  const sayHeaders = (names, method, url) => say('header', `${shown(method)} ${shown(url)} came with ${shown(ArrayPrototypeJoin(names, ','))}, which only a framework or a proxy sets`, enforce ? 'taken out' : `it would be taken out by ${turnOn}`, allowing(`"header": "${StringPrototypeSlice(dashed(names[0]), 0, 60)}"`));
 
-  /** A Refusal, or null. */
-  const check = (method, url, headers) => {
-    const framing = checkFraming(headers);
+  /** A Refusal, or null. raw, max: as checkFraming takes them. */
+  const check = (method, url, headers, raw, max) => {
+    const framing = checkFraming(headers, raw, max);
     if (framing !== null) return framing;
     if (method === 'CONNECT' || (method === 'OPTIONS' && url === '*')) return null; // these name no path
     const r = parseTarget(url, target);
@@ -113,27 +125,57 @@ export function installGate({ mode = 'report', except = [], headers: taken = [],
     return null;
   };
 
-  const seen = new SafeWeakMap(); // headers of a request → whether it was refused
-  /** Whether to refuse: the request's headers are checked once, however often it is emitted. */
-  const refuses = (method, url, headers, drop) => {
-    if (WeakMapPrototypeHas(seen, headers)) return WeakMapPrototypeGet(seen, headers);
+  const seen = new SafeWeakMap(); // request, or HTTP/2 stream → whether it was refused
+  /**
+   * Whether to refuse the request that key stands for; checked once, however often it is emitted. headers(): Node makes
+   * them when they are first read, which can fail. drop(headers): takes internal headers out, and returns their names.
+   */
+  const refuses = (key, method, url, headers, drop, raw, max) => {
+    if (WeakMapPrototypeHas(seen, key)) return WeakMapPrototypeGet(seen, key);
     let refused = false;
     try {
-      const r = check(method, url, headers);
+      const h = headers();
+      const r = check(method, url, h, raw, max);
       if (r !== null) {
         sayRefused(method, url, r);
         refused = enforce;
       }
       if (!refused) {
-        const names = enforce ? drop() : internalHeaders(headers, keep);
+        const names = enforce ? drop(h) : internalHeaders(h, keep);
         if (names.length) sayHeaders(names, method, url);
       }
     } catch (e) {
       refused = enforce; // what cannot be checked is not passed on
-      say('error', `a request could not be checked (${e?.message})`, enforce ? 'refused' : 'passed on');
+      say('error', `a request could not be checked (${shown(e?.message)})`, enforce ? 'refused' : 'passed on');
     }
-    WeakMapPrototypeSet(seen, headers, refused);
+    WeakMapPrototypeSet(seen, key, refused);
     return refused;
+  };
+  // sockets with a refused request: what came behind it on the connection may be the rest of that request
+  const closing = new SafeWeakMap();
+  /** For an event of server with a request: 'pass', 'refuse', or 'ignore' (it came behind a refused one). */
+  const judge = (server, req) => {
+    const { stream } = req; // HTTP/2, checked as a stream already
+    if (stream !== undefined && stream !== null && WeakMapPrototypeHas(seen, stream)) return WeakMapPrototypeGet(seen, stream) ? 'ignore' : 'pass';
+    const { socket } = req;
+    const known = socket !== null && typeof socket === 'object';
+    if (known && WeakMapPrototypeHas(closing, socket)) return 'ignore';
+    const max = typeof server.maxHeadersCount === 'number' ? server.maxHeadersCount : undefined;
+    if (!refuses(req, req.method, req.url, () => req.headers, () => dropInternalHeaders(req, keep), req.rawHeaders ?? null, max)) return 'pass';
+    if (known) WeakMapPrototypeSet(closing, socket, true);
+    return 'refuse';
+  };
+  const refusesStream = (stream, headers, raw) => {
+    if (headers === null || typeof headers !== 'object' || typeof headers[':method'] !== 'string') return false;
+    const drop = () => {
+      const names = internalHeaders(headers, keep);
+      for (let i = 0; i < names.length; i++) ReflectDeleteProperty(headers, names[i]);
+      if (names.length && raw) dropRaw(raw, names);
+      return names;
+    };
+    // an extended CONNECT (a WebSocket) names a path
+    const method = headers[':method'] === 'CONNECT' && headers[':path'] !== undefined ? 'CONNECT (extended)' : headers[':method'];
+    return refuses(stream, method, headers[':path'], () => headers, drop, null);
   };
 
   const answer = (res) => {
@@ -151,9 +193,9 @@ export function installGate({ mode = 'report', except = [], headers: taken = [],
     socket.end(`HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: ${BODY.length}\r\n\r\n${BODY}`);
     setTimeout(() => socket.destroy(), 2000).unref();
   };
+  // the body is left unread: Node then closes the stream after the answer, whether or not the client ends it
   const answerStream = (stream) => {
     stream.on('error', () => {});
-    stream.resume();
     try {
       stream.respond({ ':status': 400, 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' });
       stream.end(BODY);
@@ -163,34 +205,34 @@ export function installGate({ mode = 'report', except = [], headers: taken = [],
   };
 
   const base = ObjectGetPrototypeOf(prototype);
-  const isRequest = (a) => a !== null && typeof a === 'object' && typeof a.url === 'string' && typeof a.method === 'string' && a.headers !== null && typeof a.headers === 'object';
+  const isRequest = (a) => a !== null && typeof a === 'object' && typeof a.url === 'string' && typeof a.method === 'string';
+  // a session has its own 'stream' event, which an app can listen to instead of the server's
+  const guardSession = (session) => {
+    const own = session.emit;
+    ObjectDefineProperty(session, 'emit', {
+      value: function emit(event, stream, headers, flags, raw) {
+        if (event === 'stream' && refusesStream(stream, headers, raw)) {
+          answerStream(stream);
+          return true;
+        }
+        return ReflectApply(own, this, arguments);
+      },
+      writable: true,
+      enumerable: false,
+      configurable: true,
+    });
+  };
   const emit = function emit(event, a, b) {
-    if (event === 'request' || event === 'checkContinue' || event === 'checkExpectation') {
-      if (isRequest(a) && this[GATED] !== true && refuses(a.method, a.url, a.headers, () => dropInternalHeaders(a, keep))) {
-        answer(b);
-        return true;
+    if (event === 'request' || event === 'checkContinue' || event === 'checkExpectation' || event === 'upgrade' || event === 'connect') {
+      if (isRequest(a) && !(event === 'request' && leftTo(this))) {
+        const verdict = judge(this, a);
+        if (verdict === 'refuse') {
+          if (typeof b?.writeHead === 'function') answer(b); // a response; an upgrade over HTTP/1.1 has only a socket
+          else answerSocket(b);
+        }
+        if (verdict !== 'pass') return true;
       }
-    } else if (event === 'upgrade' || event === 'connect') {
-      if (isRequest(a) && refuses(a.method, a.url, a.headers, () => dropInternalHeaders(a, keep))) {
-        if (typeof b?.writeHead === 'function') answer(b); // HTTP/2: a response
-        else answerSocket(b);
-        return true;
-      }
-    } else if (event === 'stream' && b !== null && typeof b === 'object' && typeof b[':method'] === 'string') {
-      const raw = arguments[4]; // stream, headers, flags, rawHeaders
-      const drop = () => {
-        const names = internalHeaders(b, keep);
-        for (let i = 0; i < names.length; i++) ReflectDeleteProperty(b, names[i]);
-        if (names.length && raw) dropRaw(raw, names);
-        return names;
-      };
-      // an extended CONNECT (a WebSocket) names a path
-      const method = b[':method'] === 'CONNECT' && b[':path'] !== undefined ? 'CONNECT (extended)' : b[':method'];
-      if (refuses(method, b[':path'], b, drop)) {
-        answerStream(a);
-        return true;
-      }
-    }
+    } else if (event === 'session' && typeof a?.altsvc === 'function') guardSession(a);
     // looked up now: the domain module, and tracing tools, replace it
     return ReflectApply(base.emit, this, arguments);
   };

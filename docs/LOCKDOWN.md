@@ -70,8 +70,8 @@ Start with `report`, read what it says under real traffic, then set `enforce`. W
 
 | Rule | What it refuses |
 |---|---|
-| `framing` | `Content-Length` with `Transfer-Encoding`, or either in an unusual form. It takes no exception. |
-| `target` | A request target that is not a path (`GET http://other/`) |
+| `framing` | `Content-Length` with `Transfer-Encoding`, or either in an unusual form, and a request with as many headers as Node reads (1000, or `maxHeadersCount`): the rest of them would not be known. It takes no exception. What follows a refused request on its connection is not read. |
+| `target` | A request target that is not a path (`GET http://other/`). With an exception, the path in it is still checked. |
 | `fragment` | `#` in a request target |
 | `encoded-separator` | `%2f`, `%5c`, `\`, or `%00` in the path. With an exception, `..` between encoded separators is still refused. |
 | `dot-segment`, `empty-segment` | `.`, `..` (encoded too), `..;x`, and `//` |
@@ -82,7 +82,7 @@ The headers taken out are `X-Original-URL`, `X-Rewrite-URL`, `X-HTTP-Method-Over
 
 A letter or digit that is encoded for no reason (`/%61dmin`) is said in both modes and refused in neither: the app reads `/admin`, and a rule in front of it that compares text does not.
 
-What it does not do: it reads what Node has parsed, not the bytes, so it does not replace a proxy that parses requests strictly, and it does not limit rates, sizes, or times. It checks requests; it is not a barrier against code already running in the app.
+What it does not do: headers after a body (`req.trailers`) and what `shouldUpgradeCallback` is given are not checked. It reads what Node has parsed, not the bytes, so it does not replace a proxy that parses requests strictly, and it does not limit rates, sizes, or times. It checks requests; it is not a barrier against code already running in the app.
 
 ## Templates compiled ahead of time: `lootless-build`
 
