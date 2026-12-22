@@ -5,7 +5,7 @@
 //   lootless-start [options] app.js [app args...]
 //
 // By default the app may read its project (folder chosen below, node_modules included) and write nowhere; it may not
-// start processes or workers, load native addons, or turn strings into code with eval/Function, `__proto__` throws,
+// start processes or workers, load native addons, or turn strings into code with eval/Function, `__proto__` is gone from objects,
 // and SIGUSR1 does not start the inspector. What an app needs beyond that is declared in its lootless.policy.json
 // (src/policy.js), which then is the only source of exceptions; without one, these options open it:
 //   --root <dir>               the project folder the app may read (default: found from the entry, see projectRoot)
@@ -174,7 +174,7 @@ if (on.has('--allow-child-process')) flags.push('--allow-child-process');
 if (on.has('--allow-worker')) flags.push('--allow-worker');
 if (on.has('--allow-addons')) flags.push('--allow-addons');
 if (!on.has('--allow-code-generation')) flags.push('--disallow-code-generation-from-strings');
-if (!on.has('--allow-proto')) flags.push('--disable-proto=throw');
+if (!on.has('--allow-proto')) flags.push('--disable-proto=delete'); // not throw: code of Node's own reads that name too
 if (!on.has('--allow-sqlite')) {
   if (process.allowedNodeEnvironmentFlags.has('--experimental-sqlite')) flags.push('--no-experimental-sqlite');
   else process.stderr.write(`[lootless-start] Node ${process.versions.node} cannot switch node:sqlite off: the app can open any file its user may with it\n`);

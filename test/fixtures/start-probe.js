@@ -23,6 +23,6 @@ console.log(JSON.stringify({
   readBackAllowed: attempt(() => readFileSync(path.join(writable, 'upload.bin'))),
   eval: attempt(() => eval('1')),
   newFunction: attempt(() => new Function('return 1')()),
-  proto: attempt(() => ({}).__proto__),
+  proto: '__proto__' in {} ? 'accessor' : 'no accessor',
   permission: typeof process.permission?.has === 'function' && process.permission.has('fs.write', path.join(here, 'x')) === false,
 }));

@@ -457,8 +457,9 @@ function installRealm(packages, root, check) {
 }
 
 // Installed only when lootless-start preloads this module (it sets the marker, which is removed here): imported later,
-// by the app or by an import() of input, it installs nothing. In a worker thread the marker is gone (the main thread removed it), but the worker runs the same --import first
-const preloaded = process.env.LOOTLESS_PRELOAD === '1' || (!isMainThread && process.execArgv.includes(`--import=${SELF}`));
+// by the app or by an import() of input, it installs nothing. In a worker thread, and in a process the app forks (cluster,
+// child_process.fork), the marker is gone (the first process removed it), but both run the same --import first
+const preloaded = process.env.LOOTLESS_PRELOAD === '1' || (process.execArgv.includes(`--import=${SELF}`));
 // a worker is enforced, whatever its environment says: new Worker(file, { env }) sets that environment
 const mode = isMainThread ? process.env.LOOTLESS_CODEGEN || 'enforce' : 'enforce';
 const recordFd = isMainThread ? Number(process.env.LOOTLESS_CODEGEN_FD) : NaN;
