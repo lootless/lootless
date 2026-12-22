@@ -80,7 +80,8 @@ Refusals at run time (lockdown, egress, code generation) end the same way: a `fi
 | **Mass assignment** | Fields not in the schema → 400 |
 | **Prototype pollution** | `__proto__`/`constructor`/`prototype` keys are dropped while parsing JSON |
 | **HTTP parameter pollution** | Duplicate query keys → 400 (unless the schema is an array) |
-| **Path traversal** | `..`, `%2f`, `%5c`, `\`, null bytes, and `//` are rejected before routing. Static files block dotfiles, symlink escapes, Windows reserved names and ADS (`:`); SVG is not served |
+| **Path traversal** | `..` (and `..;x`), `%2f`, `%5c`, `\`, null bytes, `//`, and `#` are rejected before routing. Static files block dotfiles, symlink escapes, Windows reserved names and ADS (`:`); SVG is not served |
+| **Requests with two readings** | `Content-Length` together with `Transfer-Encoding`, or either in an unusual form → 400, also in a server of your own with a lenient parser. Headers that only a framework or a proxy sets (`x-middleware-*`, `x-original-url`, method overrides) are taken out before your handler runs |
 | **Open redirect** | `ctx.redirect()` allows only relative paths or HTTPS hosts listed in `redirectHosts` |
 | **Host header injection / DNS rebinding** | Hosts not in `allowedHosts` → 400 |
 | **Clickjacking and friends** | `X-Frame-Options: DENY`, `frame-ancestors 'none'`, COOP/CORP, `nosniff`, `Referrer-Policy: no-referrer`, Permissions-Policy, HSTS over HTTPS |
@@ -91,7 +92,7 @@ Refusals at run time (lockdown, egress, code generation) end the same way: a `fi
 | **CORS** | Off by default (same-origin). `cors: { origins: [...] }` takes exact https origins only: no reflection, no patterns, and `*` cannot be combined with credentials. Allowed origins still need the CSRF token |
 | **Method abuse** | TRACE and similar → 501, other wrong methods → 405 with `Allow` |
 
-Security events (CSRF rejections, bad Host, rate limiting, open redirect attempts, authorization failures) are delivered to `onSecurityEvent`.
+Security events (CSRF rejections, bad Host, refused paths, removed headers, rate limiting, open redirect attempts, authorization failures) are delivered to `onSecurityEvent`.
 
 ## API overview
 

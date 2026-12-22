@@ -436,6 +436,12 @@ export type SecurityEvent = {
   ip: string | undefined;
 } & (
   | { type: 'invalid_host'; host: string }
+  /** A path that can be read in more than one way: an encoded separator, a dot or empty segment, a fragment. */
+  | { type: 'bad_path'; reason?: string }
+  /** Content-Length and Transfer-Encoding together, or one of them in a form that parsers read differently. */
+  | { type: 'smuggling_rejected'; reason: string }
+  /** Headers that only a framework or a proxy sets (x-middleware-*, x-original-url, method overrides) were taken out of the request. */
+  | { type: 'header_stripped'; headers: string }
   | { type: 'csrf_rejected'; reason: 'cross_site' | 'origin_mismatch' | 'token' }
   | { type: 'forbidden'; route: string }
   /** An outbound connection refused by egress; method, url, and ip are those of the request that made it, if any. */

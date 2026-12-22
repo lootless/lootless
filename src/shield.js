@@ -20,6 +20,7 @@ import { lockdown } from './lockdown.js';
 import http from 'node:http';
 import { onSocketClose, endStalled } from './socket-close.js';
 import { eventSink } from './events.js';
+import { Refusal, checkFraming, parseTarget, headerKind, isPlainName } from './request-gate.js';
 import { ShieldRoutes } from './shield-routes.js';
 import { ValidationError } from './validate.js';
 import { RateLimiter, positiveInt, checkKeys, normalizeIp, rateKey } from './ratelimit.js';
@@ -42,16 +43,6 @@ const METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIO
 const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 const DEV_HOST = /^(localhost|127\.0\.0\.1|\[::1\])(:\d{1,5})?$/;
 const HOP_BY_HOP = new Set(['connection', 'keep-alive', 'proxy-connection', 'transfer-encoding', 'te', 'trailer', 'upgrade', 'proxy-authorization', 'proxy-authenticate']);
-// Request headers clients must not control. Matching ones are dropped; the first group is also reported as an attack signal.
-const SUSPICIOUS_REQUEST = /^(x-middleware-.*|x-nextjs-.*|x-invoke-.*|x-matched-path|x-now-.*|x-original-url|x-rewrite-url|x-http-method(-override)?|x-method-override)$/;
-const SPOOFABLE_REQUEST = new RegExp(`^(${[
-  'x-forwarded(-.*)?', 'forwarded(-for(-ip)?)?', 'x-original-forwarded-for', 'x-real-ip', 'x-client-ip', 'client-ip', 'x-client-address',
-  'x-remote-(ip|addr|host)', 'x-originating-ip', 'x-original-host', 'x-host', '(x-)?true-client-ip', 'x-cluster-client-ip', '(wl-)?proxy-client-ip',
-  // as a CDN or cloud load balancer names it: an app that reads one trusts that only that service sets it
-  'cf-connecting-ip(v6)?', 'cf-pseudo-ipv4', 'fastly-client-ip', 'fly-client-ip', 'x-envoy-external-address', 'x-azure-(clientip|socketip)', 'x-appengine-user-ip', 'x-nf-client-connection-ip', 'x-vercel-.*', 'cloudfront-viewer-address',
-].join('|')})$`);
-/** Who a login proxy says the user is: only a proxy in front of Shield may (trustProxy). */
-const PROXY_USER = /^(x-)?(remote|webauth|auth-request)-(user|name|email|groups?)$/;
 /** A cookie name as a browser means it is ASCII. Others can read as another name upstream: U+00A0 "__Host-sid" is trimmed to __Host-sid. */
 const plainCookies = (header) => header.split(';').filter((c) => !/[^\x20-\x7e\t]/.test(c.split('=', 1)[0])).join(';').trim();
 const LEAKY_RESPONSE = /^(server|x-powered-by|x-aspnet-version|x-aspnetmvc-version|x-runtime|x-middleware-.*)$/;
@@ -71,6 +62,12 @@ class Reject extends Error {
   }
 }
 
+/** What src/request-gate.js answered, thrown when it is a refusal. */
+function passed(answer) {
+  if (answer instanceof Refusal) throw new Reject(answer.status, answer.message, answer.event, answer.detail);
+  return answer;
+}
+
 function parseUpstream(u) {
   if (u && typeof u === 'object' && typeof u.socketPath === 'string') return { socketPath: u.socketPath };
   let url;
@@ -83,30 +80,6 @@ function parseUpstream(u) {
     throw new TypeError('[lootless] shield.upstream must be a plain http://host:port URL (the app should listen on localhost or a private network)');
   }
   return { host: url.hostname.replace(/^\[|\]$/g, ''), port: Number(url.port || 80) };
-}
-
-/** Reject path manipulation instead of normalizing it: the app and Shield must never disagree about which path was asked for. */
-function checkTarget(rawUrl, { maxUrl, allowSemicolon }) {
-  if (typeof rawUrl !== 'string' || !rawUrl.startsWith('/') || rawUrl.length > maxUrl) throw new Reject(400, 'Bad request target', 'bad_path');
-  // a request target has no fragment: an app that cuts it off (Express) would route /admin#x to /admin
-  if (rawUrl.includes('#')) throw new Reject(400, 'Bad path', 'bad_path', 'fragment');
-  const q = rawUrl.indexOf('?');
-  const rawPath = q === -1 ? rawUrl : rawUrl.slice(0, q);
-  if (/%2f|%5c|%00/i.test(rawPath) || rawPath.includes('\\')) throw new Reject(400, 'Bad path', 'bad_path', 'encoded separator');
-  if (!allowSemicolon && rawPath.includes(';')) throw new Reject(400, 'Bad path', 'bad_path', 'semicolon');
-  const parts = rawPath === '/' ? [] : rawPath.slice(1).split('/');
-  if (parts.length && parts[parts.length - 1] === '') parts.pop();
-  for (const p of parts) {
-    let seg;
-    try {
-      seg = decodeURIComponent(p);
-    } catch {
-      throw new Reject(400, 'Bad path', 'bad_path', 'encoding');
-    }
-    const bare = seg.split(';')[0];
-    if (seg === '' || bare === '.' || bare === '..' || /[\x00-\x1f\x7f]/.test(seg)) throw new Reject(400, 'Bad path', 'bad_path', 'dot or empty segment');
-  }
-  return q === -1 ? '' : rawUrl.slice(q + 1);
 }
 
 // A body is checked as UTF-8 text, so it must be what the app will read: in UTF-7, "+AF8AXw-proto+AF8AXw-" is
@@ -295,12 +268,10 @@ export class Shield {
     const host = String(req.headers.host ?? '').toLowerCase();
     if (!host || !(this.#hosts ? this.#hosts.has(host) : DEV_HOST.test(host))) throw new Reject(400, 'Invalid Host header', 'invalid_host', host.slice(0, 100));
     if (req.headers.upgrade) throw new Reject(501, 'Upgrades are not supported', 'upgrade_rejected');
-    if (req.headers['transfer-encoding'] !== undefined && req.headers['content-length'] !== undefined) throw new Reject(400, 'Bad request', 'smuggling_rejected', 'content-length with transfer-encoding');
-    if (req.headers['transfer-encoding'] !== undefined && req.headers['transfer-encoding'].toLowerCase() !== 'chunked') throw new Reject(400, 'Bad request', 'smuggling_rejected', 'transfer-encoding');
+    passed(checkFraming(req.headers));
     const cl = req.headers['content-length'];
-    if (cl !== undefined && (!/^\d{1,15}$/.test(cl))) throw new Reject(400, 'Bad request', 'smuggling_rejected', 'content-length');
     if (cl !== undefined && Number(cl) > this.#o.maxBody) throw new Reject(413, 'Payload too large', 'too_large');
-    const search = checkTarget(req.url, this.#o);
+    const { search } = passed(parseTarget(req.url, this.#o));
     if (this.#o.pollutionGuard && search) checkParams(search, this.#o.maxParams, 'query');
     if (this.#o.csrf && !SAFE_METHODS.has(req.method)) this.#checkCsrf(req, host);
   }
@@ -321,16 +292,15 @@ export class Shield {
     const suspicious = [];
     const listed = new Set(String(req.headers.connection ?? '').toLowerCase().split(',').map((s) => s.trim()).filter((h) => h && !END_TO_END.has(h)));
     for (const [k, v] of Object.entries(req.headers)) {
+      const kind = headerKind(k);
       // Upstreams with CGI-style header names (PHP, WSGI, Rack) read X_Real_IP and X-Real-IP as the same HTTP_X_REAL_IP:
-      // underscored names would slip past the checks below. Dropped, as nginx does by default.
-      // So are the other characters HTTP allows in a name: x.real.ip is one of those names to some of them too.
-      if (!/^[a-z0-9-]+$/.test(k)) {
-        const dashed = k.replace(/[^a-z0-9]/g, '-');
-        if (SUSPICIOUS_REQUEST.test(dashed) || SPOOFABLE_REQUEST.test(dashed)) suspicious.push(k);
+      // names with other characters than letters, digits, and dashes are dropped, as nginx does by default.
+      if (!isPlainName(k)) {
+        if (kind === 'internal' || kind === 'forwarding') suspicious.push(k);
         continue;
       }
-      if (HOP_BY_HOP.has(k) || listed.has(k) || SPOOFABLE_REQUEST.test(k)) continue;
-      if (SUSPICIOUS_REQUEST.test(k) || (!this.#o.trustProxy && PROXY_USER.test(k))) {
+      if (HOP_BY_HOP.has(k) || listed.has(k) || kind === 'forwarding') continue;
+      if (kind === 'internal' || (kind === 'user' && !this.#o.trustProxy)) {
         suspicious.push(k);
         continue;
       }
