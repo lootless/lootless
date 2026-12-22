@@ -6,6 +6,7 @@ import { SafeHtml, safeJsonStringify } from './html.js';
 import { validate, toSchema, ValidationError, Schema, s } from './validate.js';
 import { Cookies } from './cookies.js';
 import { applySecurityHeaders, buildCsp, PROTECTED_HEADERS } from './headers.js';
+import { Refusal, checkFraming, parseTarget, dropInternalHeaders } from './request-gate.js';
 import { readBody, parseBody, paramsToObject } from './body.js';
 import { parseBoundary, parseMultipart, UPLOAD_TYPES } from './multipart.js';
 import { compileCors, applyCors, isAllowedOrigin } from './cors.js';
@@ -46,30 +47,7 @@ const LARGE_BODY = 1024 * 1024;
 const DEFAULT_PARAM = /^[A-Za-z0-9._~-]{1,200}$/;
 const DEV_HOST = /^(localhost|127\.0\.0\.1|\[::1\])(:\d{1,5})?$/;
 
-// ───────────────────────── path parsing ─────────────────────────
-
-/** Reject all path manipulation (.., %2f, backslash, null byte, double slash) before routing */
-function parseTarget(rawUrl, maxParams) {
-  if (typeof rawUrl !== 'string' || !rawUrl.startsWith('/') || rawUrl.length > 8192) throw new HttpError(400, 'Bad request target');
-  const q = rawUrl.indexOf('?');
-  const rawPath = q === -1 ? rawUrl : rawUrl.slice(0, q);
-  if (/%2f|%5c|%00/i.test(rawPath) || rawPath.includes('\\')) throw new HttpError(400, 'Bad path');
-
-  const parts = rawPath === '/' ? [] : rawPath.slice(1).split('/');
-  if (parts.length && parts[parts.length - 1] === '') parts.pop(); // allow trailing slash
-  const segments = parts.map((p) => {
-    let seg;
-    try {
-      seg = decodeURIComponent(p);
-    } catch {
-      throw new HttpError(400, 'Bad path encoding');
-    }
-    if (seg === '' || seg === '.' || seg === '..' || /[\x00-\x1f\x7f]/.test(seg)) throw new HttpError(400, 'Bad path');
-    return seg;
-  });
-  const query = paramsToObject(new URLSearchParams(q === -1 ? '' : rawUrl.slice(q + 1)), maxParams);
-  return { segments, query };
-}
+// ───────────────────────── routes ─────────────────────────
 
 function compilePath(pattern) {
   if (!pattern.startsWith('/')) throw new Error(`[lootless] route path must start with "/": ${pattern}`);
@@ -760,6 +738,13 @@ export class App {
     }
   }
 
+  /** What src/request-gate.js answered; a refusal is an event, and the response. */
+  #passed(answer, req, ip) {
+    if (!(answer instanceof Refusal)) return answer;
+    this._event(answer.event, { req, ip }, answer.detail === undefined ? {} : { reason: answer.detail });
+    throw new HttpError(answer.status, answer.message);
+  }
+
   #checkCsrf(ctx, rawBody) {
     const { req } = ctx;
     const fail = (reason) => {
@@ -819,7 +804,12 @@ export class App {
       }
       if (!SUPPORTED_METHODS.has(req.method)) throw new HttpError(501, 'Method not supported');
       this.#checkHost(req);
-      const target = parseTarget(req.url, this._limits.params);
+      this.#passed(checkFraming(req.headers), req, ip);
+      // ";" is an ordinary character in a segment here: only "..;x", which others read as "..", is refused
+      const target = this.#passed(parseTarget(req.url, { allowSemicolon: true }), req, ip);
+      const query = paramsToObject(new URLSearchParams(target.search), this._limits.params);
+      const dropped = dropInternalHeaders(req);
+      if (dropped.length) this._event('header_stripped', { req, ip }, { headers: dropped.join(',').slice(0, 200) });
 
       if (applyCors(this._cors, req, res)) return; // preflight answered
 
@@ -842,7 +832,7 @@ export class App {
       const ctx = new Context({
         app: this, req, res, requestId, nonce, ip,
         cookieSecure: !this.dev || secure, // always Secure cookies in production
-        rawQuery: target.query,
+        rawQuery: query,
         rawParams: params,
       });
       const unsafeMethod = !SAFE_METHODS.has(req.method);
@@ -899,7 +889,7 @@ export class App {
         if (params['*'] && !STATIC_HANDLERS.has(route.handler) && !params['*'].every((seg) => DEFAULT_PARAM.test(seg))) throw new HttpError(404);
         ctx.params = params;
       }
-      if (route.schemas.query) ctx.query = validate(route.schemas.query, target.query, { coerce: true });
+      if (route.schemas.query) ctx.query = validate(route.schemas.query, query, { coerce: true });
       if (route.schemas.body) {
         const body = rawBody && typeof rawBody === 'object' && !Array.isArray(rawBody) ? { ...rawBody } : rawBody;
         if (body && typeof body === 'object') delete body._csrf;
@@ -911,7 +901,7 @@ export class App {
       if (this.dev && !route.options.isolate) {
         const warn = (line) => this.logger.warn?.(line);
         route.warned ??= new Set();
-        if (!route.schemas.query) ctx.query = unvalidated({ kind: 'query', route, raw: target.query, text: true, warn, warned: route.warned });
+        if (!route.schemas.query) ctx.query = unvalidated({ kind: 'query', route, raw: query, text: true, warn, warned: route.warned });
         if (!route.schemas.body) {
           const text = Boolean(route.upload) || !/json/i.test(String(req.headers['content-type'] ?? ''));
           ctx.body = unvalidated({ kind: 'body', route, raw: rawBody, text, warn, warned: route.warned });

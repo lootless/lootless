@@ -36,9 +36,9 @@ test('requests refused before a route is found count toward the limit, whose eve
     const statuses = [];
     for (const [method, p, headers] of [['GET', '/', { host: 'evil.test' }], ['GET', '/%zz', {}], ['PROPFIND', '/', {}], ['GET', '/none', {}], ['GET', '/', {}], ['GET', '/', { host: 'evil.test' }], ['GET', '/', {}]]) statuses.push((await t.request(method, p, { headers })).status);
     assert.deepEqual(statuses, [400, 400, 501, 404, 429, 429, 429]);
-    assert.deepEqual(events, ['invalid_host', 'rate_limited']);
+    assert.deepEqual(events, ['invalid_host', 'bad_path', 'rate_limited']);
     for (let i = 0; i < 6; i++) await t.request('GET', '/', { headers: { 'x-forwarded-for': '10.0.0.9' } });
-    assert.deepEqual(events, ['invalid_host', 'rate_limited', 'rate_limited'], 'another client has an event of its own');
+    assert.deepEqual(events, ['invalid_host', 'bad_path', 'rate_limited', 'rate_limited'], 'another client has an event of its own');
   } finally {
     await t.close();
   }
