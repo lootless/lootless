@@ -27,6 +27,23 @@ const SWITCHES = [
 // allow.egress is a list the other way round: without it, the app may connect anywhere but cloud metadata
 const EGRESS = { at: ['allow', 'egress'], key: (e) => e?.to, says: (k) => `may connect to ${k}` };
 
+// Sections with a mode and exceptions: off, report (also without the section), enforce
+const STRENGTH = new Map([['off', 0], ['report', 1], ['enforce', 2]]);
+const MODED = [
+  {
+    section: 'gate',
+    says: ['requests are not checked before the app sees them (gate off)', 'requests the gate would refuse are only reported (gate report)', 'requests with two readings are refused before the app sees them (gate enforce)'],
+    key: (e) => (e?.header === undefined ? `rule ${e?.rule}` : `header ${e.header}`),
+    passes: (k) => `the request gate lets through: ${k}`,
+  },
+  {
+    section: 'nodeAdvisories',
+    says: ['known vulnerabilities of the running Node are not mentioned (nodeAdvisories off)', 'the app starts on a Node with known vulnerabilities, which are reported (nodeAdvisories report)', 'the app does not start on a Node with known vulnerabilities (nodeAdvisories enforce)'],
+    key: (e) => e?.cve,
+    passes: (k) => `a Node with ${k} is accepted`,
+  },
+];
+
 const get = (o, at) => at.reduce((v, k) => (v && typeof v === 'object' ? v[k] : undefined), o);
 const reasonOf = (e) => (e && typeof e === 'object' && typeof e.reason === 'string' ? e.reason : '');
 const keyed = (list, key) => {
@@ -77,23 +94,19 @@ export function policyChanges(before, after) {
     else if (a !== undefined && b === undefined) narrowed.push({ section, says, reason: reasonOf(a) });
     else if (a !== undefined && reasonOf(a) !== reasonOf(b)) changed.push({ section, says, reason: reasonOf(b), was: reasonOf(a) });
   }
-  // gate: without it, report. Less than before is widening
-  {
-    const MODES = new Map([['off', 0], ['report', 1], ['enforce', 2]]);
-    const strength = (p) => MODES.get(p?.gate?.mode ?? 'report') ?? -1;
-    const says = ['requests are not checked before the app sees them (gate off)', 'requests the gate would refuse are only reported (gate report)', 'requests with two readings are refused before the app sees them (gate enforce)'];
+  // gate and nodeAdvisories: without them, report. Less than before is widening
+  for (const { section, says, key, passes } of MODED) {
+    const strength = (p) => STRENGTH.get(p?.[section]?.mode ?? 'report') ?? -1;
     const a = strength(before);
     const b = strength(after);
-    if (a !== b) (b < a ? widened : narrowed).push({ section: 'gate.mode', says: says[b] ?? 'gate.mode is not one this version of lootless-check reads: review it by hand', reason: reasonOf(after?.gate) });
-    const key = (e) => (e?.header === undefined ? `rule ${e?.rule}` : `header ${e.header}`);
-    const ka = keyed(before?.gate?.except, key);
-    const kb = keyed(after?.gate?.except, key);
-    const passes = (k) => `the request gate lets through: ${k}`;
+    if (a !== b) (b < a ? widened : narrowed).push({ section: `${section}.mode`, says: says[b] ?? `${section}.mode is not one this version of lootless-check reads: review it by hand`, reason: reasonOf(after?.[section]) });
+    const ka = keyed(before?.[section]?.except, key);
+    const kb = keyed(after?.[section]?.except, key);
     for (const [k, e] of kb) {
-      if (!ka.has(k)) widened.push({ section: 'gate.except', says: passes(k), reason: reasonOf(e) });
-      else if (reasonOf(ka.get(k)) !== reasonOf(e)) changed.push({ section: 'gate.except', says: passes(k), reason: reasonOf(e), was: reasonOf(ka.get(k)) });
+      if (!ka.has(k)) widened.push({ section: `${section}.except`, says: passes(k), reason: reasonOf(e) });
+      else if (reasonOf(ka.get(k)) !== reasonOf(e)) changed.push({ section: `${section}.except`, says: passes(k), reason: reasonOf(e), was: reasonOf(ka.get(k)) });
     }
-    for (const [k, e] of ka) if (!kb.has(k)) narrowed.push({ section: 'gate.except', says: passes(k), reason: reasonOf(e) });
+    for (const [k, e] of ka) if (!kb.has(k)) narrowed.push({ section: `${section}.except`, says: passes(k), reason: reasonOf(e) });
   }
   // the file itself removed: with no policy, exceptions in code (createApp's egress) and lootless-start's --allow-*
   // options are accepted again, which nothing in the file shows

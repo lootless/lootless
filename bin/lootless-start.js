@@ -44,6 +44,7 @@ import { projectRoot, isTop } from '../src/project.js';
 import { findPolicy, loadPolicy, strayPolicy } from '../src/policy.js';
 import { LOCK_FILE, SOURCES_DIR, readLock, lockText, hashCanonical, sourceText } from '../src/codegen-lock.js';
 import { GATE_MODES } from '../src/start-gate.js';
+import { nodeMessages } from '../src/node-version.js';
 import { propose } from '../src/learn-proposal.js';
 
 // node-gyp-build and detect-libc read these to choose a prebuilt binary, and fail when they cannot (permission errors
@@ -118,6 +119,13 @@ if (policyFile) {
   if (policy.proto) on.add('--allow-proto');
   if (policy.sqlite) on.add('--allow-sqlite');
   if (policy.codeGenerationEverywhere) on.add('--allow-code-generation');
+}
+// known vulnerabilities of this Node, which nothing below makes up for (src/node-version.js)
+if (policy?.nodeAdvisories.mode !== 'off') {
+  const { vulnerable, ended } = nodeMessages({ except: policy?.nodeAdvisories.except });
+  if (ended) process.stderr.write(`[lootless-start] ${ended}\n`);
+  if (vulnerable && policy?.nodeAdvisories.mode === 'enforce') fail(`${vulnerable}\n  or: name the CVEs that do not reach this app in nodeAdvisories.except of ${policyFile}, each with a reason`);
+  if (vulnerable) process.stderr.write(`[lootless-start] ${vulnerable}\n`);
 }
 // the lock holds for the realm of allow.codeGeneration and for vm: with any policy that does not lift V8's refusal
 const realm = policy && !policy.codeGenerationEverywhere;

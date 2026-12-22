@@ -10,7 +10,9 @@ import { fileURLToPath } from 'node:url';
 import { hostChecks } from '../src/index.js';
 import { start } from './helpers.js';
 
-const checks = (opts) => hostChecks(opts).map((f) => f.check).sort();
+// the version of the Node that runs the tests has its own (test/node-version.test.js)
+const advisories = { mode: 'off' };
+const checks = (opts) => hostChecks({ advisories, ...opts }).map((f) => f.check).sort();
 
 test('root, an enabled inspector, and no permission model are reported', () => {
   const quiet = { entry: null, inspector: false, platform: 'linux' };
@@ -27,7 +29,7 @@ test('code the app can write is reported: the entry package and its node_modules
   try {
     writeFileSync(path.join(dir, 'package.json'), '{}');
     writeFileSync(path.join(dir, 'server.js'), '');
-    const found = hostChecks({ entry: path.join(dir, 'server.js'), getuid: null, execArgv: ['--disable-sigusr1'], nodeOptions: '', permission: {}, inspector: false });
+    const found = hostChecks({ entry: path.join(dir, 'server.js'), getuid: null, execArgv: ['--disable-sigusr1'], nodeOptions: '', permission: {}, inspector: false, advisories });
     assert.deepEqual(found.map((f) => f.check), ['writable_code']);
     assert.match(found[0].message, new RegExp(dir.replace(/[\\]/g, '\\\\')));
   } finally {
@@ -45,7 +47,7 @@ test('a workspace: the hoisted node_modules at the root and a writable entry fil
     mkdirSync(path.join(ws, 'packages', 'app', 'dist'), { recursive: true });
     writeFileSync(path.join(ws, 'packages', 'app', 'dist', 'package.json'), '{"type":"module"}');
     writeFileSync(path.join(ws, 'packages', 'app', 'dist', 'server.js'), '');
-    const found = hostChecks({ entry: path.join(ws, 'packages', 'app', 'dist', 'server.js'), getuid: null, execArgv: ['--disable-sigusr1'], nodeOptions: '', permission: {}, inspector: false });
+    const found = hostChecks({ entry: path.join(ws, 'packages', 'app', 'dist', 'server.js'), getuid: null, execArgv: ['--disable-sigusr1'], nodeOptions: '', permission: {}, inspector: false, advisories });
     assert.equal(found.length, 1);
     for (const p of [ws, path.join(ws, 'node_modules'), path.join(ws, 'packages', 'app', 'dist', 'server.js')]) assert.ok(found[0].message.includes(p), p);
     void chmodSync;
