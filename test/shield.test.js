@@ -336,16 +336,27 @@ describe('shield: upstream failures and config', () => {
     let asked = 0;
     const up = http.createServer((q, r) => { asked++; r.end('ok'); });
     await new Promise((r) => up.listen(0, '127.0.0.1', r));
-    const store = { increment: async (key, windowMs) => { await new Promise((r) => setTimeout(r, 80)); return { count: 1, resetMs: windowMs }; } };
-    const s = await createShield({ upstream: `http://127.0.0.1:${up.address().port}`, env: 'test', rateLimit: { max: 1000, store, storeTimeoutMs: 2000 }, onEvent: () => {} }).listen(0, '127.0.0.1');
+    // the store answers once every client has left, however slow the machine is
+    let waiting = 0;
+    let answer;
+    const left = new Promise((r) => { answer = r; });
+    const store = { increment: async (key, windowMs) => { waiting++; await left; return { count: 1, resetMs: windowMs }; } };
+    const s = await createShield({ upstream: `http://127.0.0.1:${up.address().port}`, env: 'test', rateLimit: { max: 1000, store, storeTimeoutMs: 20_000 }, onEvent: () => {} }).listen(0, '127.0.0.1');
     try {
-      await Promise.all(Array.from({ length: 60 }, (_, i) => new Promise((r) => {
+      const until = async (what, ok) => {
+        for (let i = 0; i < 200 && !(await ok()); i++) await new Promise((r) => setTimeout(r, 25));
+        assert.ok(await ok(), what);
+      };
+      const clients = Array.from({ length: 60 }, (_, i) => {
         const c = net.connect(s.address().port, '127.0.0.1', () => {
           c.write(i % 2 ? 'GET / HTTP/1.1\r\nHost: localhost\r\n\r\n' : 'POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\n\r\n12345');
-          setTimeout(() => { c.destroy(); r(); }, 30);
         });
-        c.on('error', () => {});
-      })));
+        return c.on('error', () => {});
+      });
+      await until('every request asks the store', () => waiting === 60);
+      for (const c of clients) c.destroy();
+      await until('every client has left', () => new Promise((r) => s.getConnections((e, n) => r(n === 0))));
+      answer();
       await new Promise((r) => setTimeout(r, 200));
       assert.equal(asked, 0);
       assert.equal((await request(s.address().port, 'GET', '/', { headers: { host: 'localhost' } })).status, 200);
