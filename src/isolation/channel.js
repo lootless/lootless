@@ -9,6 +9,10 @@
 //   reordered, or injected frame fails authentication
 // - any failure is fatal for the channel: the app kills the shard (a cell can still crash its own shard: DoS only)
 import { generateKeyPairSync, diffieHellman, createPublicKey, hkdfSync, createCipheriv, createDecipheriv } from 'node:crypto';
+import { MAX_FRAME } from './frames.js';
+
+// a frame carries the message encrypted and in base64: longer by a third
+const MAX_TEXT = Math.floor((MAX_FRAME - 1024) * 0.74);
 
 export class ChannelError extends Error {}
 
@@ -62,8 +66,10 @@ export class SecureChannel {
   /** Encrypt a message into a frame for process.send / child.send. */
   seal(message) {
     if (!this.established) throw new ChannelError('not established');
-    // before the counter moves: a message that does not become JSON (a BigInt) would leave the two ends out of step
+    // before the counter moves: a message that does not become JSON (a BigInt), or that the pipe would refuse as too
+    // long, would leave the two ends out of step
     const text = JSON.stringify(message);
+    if (Buffer.byteLength(text) > MAX_TEXT) throw new ChannelError('message too large');
     const cipher = createCipheriv('aes-256-gcm', this.#tx, SecureChannel.#nonce(this.#txCount++));
     const ct = Buffer.concat([cipher.update(text, 'utf8'), cipher.final(), cipher.getAuthTag()]);
     return { t: 'x', c: ct.toString('base64') };

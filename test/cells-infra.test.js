@@ -1,15 +1,15 @@
 // Crash quarantine must not punish users for infrastructure failures. Found by an internal audit (2026-12-18): two
 // sandbox-host restarts within quarantineMs got innocent users refused, because a suspect alone on a dead quarantine
-// shard was taken as the culprit. Runs in its own file: it wraps child_process.fork to kill every shard at once.
+// shard was taken as the culprit. Runs in its own file: it wraps child_process.spawn to kill every shard at once.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import cp from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 
 const kids = [];
-const fork = cp.fork;
-cp.fork = (...a) => {
-  const c = fork(...a);
+const spawn = cp.spawn;
+cp.spawn = (...a) => {
+  const c = spawn(...a);
   kids.push(c);
   return c;
 };

@@ -14,9 +14,12 @@ COPY package.json package-lock.json* pnpm-lock.yaml* yarn.lock* bun.lock* ./
 # npm only: another lockfile would leave node_modules silently empty, so the build stops instead. Workspaces need their
 # package.json files copied here too. A private registry token comes in as a build secret, never as a file in the image:
 #   docker build --secret id=npmrc,src=$HOME/.npmrc ...
+# While the token is there, no package runs code (--ignore-scripts); their install scripts run in the next step, without it.
 RUN --mount=type=secret,id=npmrc,target=/root/.npmrc,required=false \
     if [ -f pnpm-lock.yaml ] || [ -f yarn.lock ] || [ -f bun.lock ]; then echo "this stage installs with npm (package-lock.json); adapt it for your package manager" >&2; exit 1; fi && \
-    mkdir -p node_modules && if [ -f package-lock.json ]; then npm ci --omit=dev --no-audit --no-fund; fi
+    mkdir -p node_modules && if [ -f package-lock.json ]; then npm ci --omit=dev --ignore-scripts --no-audit --no-fund; fi
+# Native addons are built or downloaded here. Remove this line if no dependency needs an install script.
+RUN if [ -f package-lock.json ]; then npm rebuild --no-audit --no-fund; fi
 
 FROM node:24.24.0-bookworm-slim@sha256:115c0283a4266dd3efe6c0cd3841738842d8fd66fb8b4fd2eebbaee2ff7d27b8
 

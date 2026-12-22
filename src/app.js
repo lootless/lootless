@@ -11,6 +11,8 @@ import { parseBoundary, parseMultipart, UPLOAD_TYPES } from './multipart.js';
 import { compileCors, applyCors, isAllowedOrigin } from './cors.js';
 import { RateLimiter, positiveInt, checkKeys, normalizeIp } from './ratelimit.js';
 import { serveStatic } from './static.js';
+import { endStalled } from './socket-close.js';
+import { eventSink } from './events.js';
 import { unvalidated } from './unvalidated.js';
 import { lockdown } from './lockdown.js';
 import { guardEgress, egressInCode } from './egress.js';
@@ -40,6 +42,7 @@ const LIMIT_KEYS = new Set(['body', 'params']);
 const ROUTE_OPTIONS = new Set(['public', 'allow', 'body', 'query', 'params', 'csrf', 'rateLimit', 'bodyLimit', 'isolate', 'upload']);
 const UPLOAD_KEYS = new Set(['types', 'maxFiles', 'maxFileBytes', 'maxFields']);
 const ISOLATE_KEYS = new Set(['pool', 'handler', 'ops', 'session', 'fresh']);
+const LARGE_BODY = 1024 * 1024;
 const DEFAULT_PARAM = /^[A-Za-z0-9._~-]{1,200}$/;
 const DEV_HOST = /^(localhost|127\.0\.0\.1|\[::1\])(:\d{1,5})?$/;
 
@@ -324,7 +327,7 @@ export class App {
     if (this._cspReportOnly) this.logger.warn?.('[lootless] CSP is in report-only mode: violations are reported, not blocked. Use only while migrating.');
     this._trustProxy = options.trustProxy === true;
     this._redirectHosts = new Set((options.redirectHosts ?? []).map((h) => h.toLowerCase()));
-    this._onSecurityEvent = options.onSecurityEvent ?? ((e) => this.logger.warn?.(`[lootless:security] ${JSON.stringify(e)}`));
+    this._onSecurityEvent = eventSink(options.onSecurityEvent ?? ((e) => this.logger.warn?.(`[lootless:security] ${JSON.stringify(e)}`)));
     const handle = this.handle.bind(this);
     // the request in progress, so an outbound connection refused by egress is reported with the request that caused it
     this.handle = (req, res) => {
@@ -857,7 +860,10 @@ export class App {
       };
       // Upload bodies are large: authenticate before reading them, so anonymous clients cannot make the server buffer
       // megabytes per request (found by an internal audit, 2026-12-18). authenticate() then sees no body for these routes.
-      if (route.upload) await authorize();
+      // The same for a route whose bodyLimit is raised, or an app whose limits.body is: parsing what anyone sends would
+      // hold up the others.
+      const authorizeFirst = Boolean(route.upload) || (route.options.bodyLimit ?? 0) > this._limits.body || (route.options.bodyLimit ?? this._limits.body) > LARGE_BODY;
+      if (authorizeFirst) await authorize();
 
       // 1. Body (size limit + safe parsing)
       let rawBody = {};
@@ -879,8 +885,8 @@ export class App {
       // 2. CSRF (applied by default to state-changing methods)
       if (unsafeMethod && route.options.csrf !== false) this.#checkCsrf(ctx, rawBody);
 
-      // 3. Authentication/authorization (upload routes did this before reading the body)
-      if (!route.upload) await authorize();
+      // 3. Authentication/authorization (routes with large bodies did this before reading them)
+      if (!authorizeFirst) await authorize();
 
       // 4. Input validation (only validated values go into ctx)
       if (route.schemas.params) {
@@ -1059,6 +1065,7 @@ export class App {
       this.handle,
     );
     server.maxRequestsPerSocket = 1000;
+    endStalled(server);
     return new Promise((resolve, reject) => {
       server.once('error', reject);
       server.listen(port, host, () => resolve(server));
@@ -1083,6 +1090,8 @@ function secretsPlan(option, env) {
   const extra = typeof option === 'object' ? option : {};
   checkKeys('secrets', extra, SECRETS_KEYS);
   if (extra.values !== undefined && (!Array.isArray(extra.values) || extra.values.some((v) => typeof v !== 'string' && !Buffer.isBuffer(v)))) throw new TypeError('[lootless] secrets.values must be an array of strings or Buffers');
+  // shorter ones are not looked for (they turn up in ordinary output): said here, not ignored
+  for (const [i, v] of (extra.values ?? []).entries()) if (Buffer.byteLength(v) < 8) throw new TypeError(`[lootless] secrets.values[${i}] is shorter than 8 bytes: too short to look for in responses`);
   if (extra.env !== undefined && typeof extra.env !== 'boolean') throw new TypeError('[lootless] secrets.env must be a boolean');
   if (extra.block !== undefined && typeof extra.block !== 'boolean') throw new TypeError('[lootless] secrets.block must be a boolean');
   if (env === 'test' && option !== true) return null;

@@ -30,6 +30,7 @@ import net from 'node:net';
 import { createCipheriv, createDecipheriv, createHash, createHmac, createPrivateKey, createPublicKey, generateKeyPairSync, hkdfSync, randomBytes, sign, verify } from 'node:crypto';
 import { rmSync, chmodSync, lstatSync } from 'node:fs';
 import { positiveInt } from './ratelimit.js';
+import { eventSink } from './events.js';
 import { safeEqual } from './crypto.js';
 import * as hpke from './hpke.js';
 
@@ -60,7 +61,7 @@ const SERVER_KEYS = new Set(['socketPath', 'token', 'keys', 'indexKey', 'fields'
 const REMOTE_KEYS = new Set(['socketPath', 'token', 'timeoutMs']);
 const FIELD_KEYS = new Set(['index', 'normalize', 'pad']);
 const CACHE_KEYS = new Set(['max', 'ttlMs']);
-const LIMIT_KEYS = new Set(['usersPerMinute', 'opsPerUserPerMinute', 'indexPerMinute']);
+const LIMIT_KEYS = new Set(['usersPerMinute', 'opsPerUserPerMinute', 'indexPerMinute', 'forgottenKeys']);
 const NORMALIZERS = {
   trim: (v) => String(v).trim(),
   lowercase: (v) => String(v).toLowerCase(),
@@ -73,7 +74,6 @@ const WRAPPED = /^ldk1\.([A-Za-z0-9_-]{1,32})\.([A-Za-z0-9_-]{16})\.([A-Za-z0-9_
 const MAX_ID = 256;
 const MAX_VALUE = 1024 * 1024;
 const OPEN_FAILURES = new Set(['malformed', 'open_failed', 'no_key', 'malformed_key', 'unknown_kek', 'key_unwrap_failed', 'key_forgotten']);
-const MAX_FORGOTTEN = 100_000;
 
 export class VaultError extends Error {
   constructor(reason, { status = 500, detail } = {}) {
@@ -314,16 +314,18 @@ class KeyCore {
   #cacheTtl;
   /**
    * Fingerprints of keys deleted by forget(): of the key itself, so that every wrapped copy stops working (cached by
-   * another app instance, or in a backup from before a KEK rotation, which wraps the same key in other bytes); of the
-   * wrapped text when it does not unwrap here.
+   * another app instance, or in a backup from before a KEK rotation, which wraps the same key in other bytes).
    */
   #forgotten = new Set();
+
+  #maxForgotten;
 
   #signer;
 
   #attestable;
 
-  constructor({ keys, indexKey, fields, cache = {}, signing, writeOnlyFields }) {
+  constructor({ keys, indexKey, fields, cache = {}, signing, writeOnlyFields, maxForgotten = 1_000_000 }) {
+    this.#maxForgotten = maxForgotten;
     this.#signer = signerOf(signing, 'vault');
     if (writeOnlyFields !== undefined) {
       if (!Array.isArray(writeOnlyFields) || writeOnlyFields.some((n) => typeof n !== 'string' || !FIELD_NAME.test(n))) {
@@ -427,25 +429,22 @@ class KeyCore {
   }
 
   forget(sub, wrapped = []) {
-    const mark = (key) => {
-      this.#forgotten.add(fingerprint(key));
-      if (this.#forgotten.size > MAX_FORGOTTEN) this.#forgotten.delete(this.#forgotten.values().next().value);
-    };
     this.#cache.delete(sub);
     for (const w of wrapped) {
       if (typeof w !== 'string') continue;
-      let key = w;
+      let mark;
       try {
-        key = this.#unwrap(sub, w).dek;
-      } catch {}
-      mark(key);
+        mark = fingerprint(this.#unwrap(sub, w).dek);
+      } catch {
+        continue; // it does not open here, so there is nothing to refuse
+      }
+      // Full: an error, not the oldest one out. Whoever may call this could otherwise push out a key that must stay refused.
+      if (!this.#forgotten.has(mark) && this.#forgotten.size >= this.#maxForgotten) throw new VaultError('forgotten_full', { status: 503 });
+      this.#forgotten.add(mark);
     }
   }
 
   #dek(sub, wrapped) {
-    if (typeof wrapped === 'string' && this.#forgotten.size > 0 && this.#forgotten.has(fingerprint(wrapped))) {
-      throw new VaultError('key_forgotten');
-    }
     const hit = this.#cache.get(sub);
     if (hit && hit.wrapped === wrapped && hit.until > Date.now()) {
       this.#cache.delete(sub); // refresh LRU position
@@ -519,6 +518,9 @@ const HELLO = 'lootless:keyd:v1';
 const PREAUTH_FRAME = 512;
 const MAX_FRAME = 4 * MAX_VALUE;
 const MAX_PREAUTH = 16;
+// what all connections together may keep in memory: frames not complete yet, and replies not read yet. Out of memory, the
+// key server would start again without its list of forgotten keys.
+const MAX_HELD = 32 * 2 ** 20;
 const proof = (token, role, ns, nc) => createHmac('sha256', token).update(`${HELLO}:${role}:${ns}:${nc}`).digest('base64url');
 
 function sessionKeys(token, ns, nc) {
@@ -562,8 +564,11 @@ function sendFrame(socket, obj) {
   return true;
 }
 
-/** Frame reader: limit() bounds each frame (small before authentication); a frame is copied once, when complete. */
-function readFrames(socket, limit, handler) {
+/**
+ * Frame reader: limit() bounds each frame (small before authentication); a frame is copied once, when complete.
+ * holds(size): called with the bytes of the frame being read; false ends the connection.
+ */
+function readFrames(socket, limit, handler, holds = () => true) {
   let chunks = [];
   let size = 0;
   socket.on('data', (chunk) => {
@@ -573,7 +578,7 @@ function readFrames(socket, limit, handler) {
       if (chunks[0].length < 4) chunks = [Buffer.concat(chunks)];
       const len = chunks[0].readUInt32BE(0);
       if (len > limit()) return socket.destroy();
-      if (size < 4 + len) return;
+      if (size < 4 + len) break;
       const all = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
       const rest = all.subarray(4 + len);
       let msg;
@@ -586,6 +591,7 @@ function readFrames(socket, limit, handler) {
       size = rest.length;
       handler(msg);
     }
+    if (!holds(size)) socket.destroy();
   });
 }
 
@@ -657,8 +663,8 @@ export async function startKeyServer(options) {
   if (typeof logger !== 'object' || logger === null) throw new TypeError('[lootless] key server: logger must be an object');
   if (options.onEvent !== undefined && typeof options.onEvent !== 'function') throw new TypeError('[lootless] key server: onEvent must be a function');
   const token = toKey(options.token, 'key server token');
-  const onEvent = options.onEvent ?? ((e) => logger.warn?.(`[lootless] keyd ${JSON.stringify(e)}`));
-  const core = new KeyCore({ keys: options.keys, indexKey: options.indexKey, fields: options.fields, cache: options.cache, signing: options.signing, writeOnlyFields: options.writeOnlyFields });
+  const onEvent = eventSink(options.onEvent ?? ((e) => logger.warn?.(`[lootless] keyd ${JSON.stringify(e)}`)));
+  const core = new KeyCore({ keys: options.keys, indexKey: options.indexKey, fields: options.fields, cache: options.cache, signing: options.signing, writeOnlyFields: options.writeOnlyFields, maxForgotten: positiveInt('limits.forgottenKeys', options.limits?.forgottenKeys ?? 1_000_000) });
   const limits = new Limits(options.limits ?? {}, onEvent);
   const maxConnections = positiveInt('key server maxConnections', options.maxConnections ?? 64);
 
@@ -671,13 +677,19 @@ export async function startKeyServer(options) {
       case 'rewrap': limits.user(sub); return core.rewrap(sub, m.wrapped);
       case 'index': limits.index(); return { index: core.index(m.field, m.value) };
       case 'attest': limits.user(idOf(m.sub, 'user id')); return core.attest(sub, m.field, idOf(m.recordId, 'record id'), m.digest);
-      case 'forget': core.forget(sub, Array.isArray(m.wrapped) ? m.wrapped.slice(0, 8) : []); return {};
+      case 'forget': limits.user(sub); core.forget(sub, Array.isArray(m.wrapped) ? m.wrapped.slice(0, 8) : []); return {};
       default: throw new VaultError('unknown_op');
     }
   };
 
   let preauth = 0;
   const sockets = new Set();
+  const partial = new Map(); // socket → bytes of a frame that is not complete
+  const heldTooMuch = () => {
+    let held = 0;
+    for (const s of sockets) held += (partial.get(s) ?? 0) + s.writableLength;
+    return held > MAX_HELD;
+  };
   const server = net.createServer((socket) => {
     if (preauth >= MAX_PREAUTH) return socket.destroy();
     preauth++;
@@ -692,6 +704,7 @@ export async function startKeyServer(options) {
     socket.on('close', () => {
       clearTimeout(timer);
       sockets.delete(socket);
+      partial.delete(socket);
       leavePreauth();
     });
     sendFrame(socket, { t: 'hello', nonce: ns });
@@ -725,7 +738,23 @@ export async function startKeyServer(options) {
         } else reply = { id: req.id, ok: false, reason: 'bad_request', status: 400, detail: String(e?.message ?? e).slice(0, 200) };
       }
       sendFrame(socket, lanes.out.seal(reply));
+      if (heldTooMuch()) tooMuch();
+      else if (socket.writableNeedDrain && !socket.isPaused()) {
+        // replies are not being read: no more requests until they are
+        socket.pause();
+        socket.once('drain', () => socket.resume());
+      }
+    }, (size) => {
+      if (size) partial.set(socket, size);
+      else partial.delete(socket);
+      if (!size || !heldTooMuch()) return true;
+      tooMuch();
+      return false;
     });
+    function tooMuch() {
+      onEvent({ type: 'vault_keyd_overloaded' });
+      socket.destroy();
+    }
   });
   server.maxConnections = maxConnections;
 
@@ -886,7 +915,7 @@ export class Vault {
     }
     this.#store = s;
     if (options.onEvent !== undefined && typeof options.onEvent !== 'function') throw new TypeError('[lootless] vault.onEvent must be a function');
-    this.#onEvent = options.onEvent ?? (() => {});
+    this.#onEvent = eventSink(options.onEvent ?? (() => {}));
     const cache = options.cache ?? {};
     for (const k of Object.keys(cache)) if (!CACHE_KEYS.has(k)) throw new Error(`[lootless] unknown vault cache option "${k}"`);
     this.#cacheMax = positiveInt('vault.cache.max', cache.max ?? 10_000);

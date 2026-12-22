@@ -21,9 +21,9 @@ export const DENY = Object.freeze({
   'node:wasi': ['WASI'],
   'node:cluster': ['fork', 'setupPrimary', 'setupMaster'],
   'node:module': ['register', 'registerHooks'],
-  'node:child_process': ['spawn', 'spawnSync', 'exec', 'execSync', 'execFile', 'execFileSync', 'fork'],
+  'node:child_process': ['spawn', 'spawnSync', 'exec', 'execSync', 'execFile', 'execFileSync', 'fork', '_forkChild', 'ChildProcess'], // ChildProcess: a handle that was never started signals whatever number is in its memory (measured on Node 22.19: the app's process group)
   // creating a new context (realm) would yield pre-seal WebAssembly/SharedArrayBuffer again
-  'node:vm': ['createContext', 'runInNewContext', 'runInContext', 'compileFunction', 'Script', 'SourceTextModule', 'SyntheticModule', 'measureMemory'],
+  'node:vm': ['createContext', 'runInNewContext', 'runInContext', 'compileFunction', 'createScript', 'Script', 'SourceTextModule', 'SyntheticModule', 'measureMemory'],
 });
 
 export const PROCESS_DENY = Object.freeze([
@@ -61,19 +61,20 @@ function lock(obj, name, value) {
   }
 }
 
-export function sealCell({ wasm = false } = {}) {
-  // WebAssembly memory is outside the V8 heap, so the heap cap does not apply (1GB allocation measured). Disabled by default.
-  if (!wasm) lock(globalThis, 'WebAssembly', undefined);
-  for (const [mod, names] of Object.entries(DENY)) {
-    let m;
-    try {
-      m = process.getBuiltinModule(mod);
-    } catch {
-      continue; // module that cannot be loaded in a worker at all (e.g. trace_events) -> user code cannot reach it either
-    }
-    // seal only existing properties (creating missing names would grow the API surface; if one appears later, the surface audit catches it)
-    for (const name of names) if (name in m) lock(m, name, denied(`${mod}.${name}`));
+/** Replace functions of a built-in module; only existing ones (creating missing names would grow the API surface). */
+function sealModule(mod, names = DENY[mod]) {
+  let m;
+  try {
+    m = process.getBuiltinModule(mod);
+  } catch {
+    return; // module that cannot be loaded in a worker at all (e.g. trace_events) -> user code cannot reach it either
   }
+  if (!m) return; // switched off (--no-experimental-sqlite)
+  // if a name appears later, the surface audit catches it
+  for (const name of names) if (name in m) lock(m, name, denied(`${mod}.${name}`));
+}
+
+function sealProcessObject() {
   for (const name of PROCESS_DENY) {
     if (!(name in process)) continue;
     // report is an object, not a function, so replace it with a sealed object of the same shape
@@ -82,6 +83,38 @@ export function sealCell({ wasm = false } = {}) {
       : denied(`process.${name}`);
     lock(process, name, value);
   }
+}
+
+/**
+ * A process tier sandbox: what the permission model does not cover. A signal to the parent, which runs as the same
+ * user, ends the sandbox host (SIGKILL) or opens the app's debugger (SIGUSR1); node:sqlite reads and writes any file, and V8's
+ * flags name files to write a function's source to; setPriority slows the parent down.
+ */
+export function sealProcess() {
+  sealProcessObject();
+  for (const mod of ['node:sqlite', 'node:trace_events', 'node:inspector', 'node:v8', 'node:child_process', 'node:cluster']) sealModule(mod);
+  sealModule('node:os', ['setPriority']);
+  process.getBuiltinModule('node:module').syncBuiltinESMExports();
+}
+
+export function sealCell({ wasm = false } = {}) {
+  // WebAssembly memory is outside the V8 heap, so the heap cap does not apply (1GB allocation measured). Disabled by default.
+  if (!wasm) {
+    lock(globalThis, 'WebAssembly', undefined);
+    // an imported wasm module (a data:application/wasm URL is enough) brings its memory, and with it the constructors
+    process.getBuiltinModule('node:module').registerHooks({
+      load(url, context, next) {
+        const loaded = next(url, context);
+        if (loaded.format === 'wasm') throw Object.assign(new Error('WebAssembly modules are denied inside a lootless cell'), { code: 'ERR_ACCESS_DENIED' });
+        return loaded;
+      },
+    });
+  }
+  // a script made by other means runs in no new context either
+  const { Script } = process.getBuiltinModule('node:vm');
+  for (const name of ['runInNewContext', 'runInContext']) lock(Script.prototype, name, denied(`vm.Script.${name}`));
+  for (const mod of Object.keys(DENY)) sealModule(mod);
+  sealProcessObject();
   // writing process.title: changes the process name visible to the OS (violates the black-box principle)
   lock(process, 'title', 'lootless-cell');
   // cells do not need shared memory (a cross-thread sharing channel + high-resolution timer)

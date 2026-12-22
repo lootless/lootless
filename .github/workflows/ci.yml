@@ -71,6 +71,22 @@ jobs:
         with:
           persist-credentials: false
       - run: npm run test:os
+      # what the launcher refuses (signals to other processes) and what still works, in the same image
+      - run: docker run --rm -v "$PWD/test/os/launcher.sh:/launcher.sh:ro" lootless-os-test-app sh /launcher.sh
+      - if: always()
+        run: docker compose -f test/os/compose.yaml down -v
+
+  # The same on arm64: the launcher's filter is another one there (system call numbers), and emulation cannot run it.
+  os-isolation-arm64:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: npm run test:os
+      # what the launcher refuses (signals to other processes) and what still works, in the same image
+      - run: docker run --rm -v "$PWD/test/os/launcher.sh:/launcher.sh:ro" lootless-os-test-app sh /launcher.sh
       - if: always()
         run: docker compose -f test/os/compose.yaml down -v
 

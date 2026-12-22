@@ -10,16 +10,20 @@
 // Trust direction: the app (which holds the host-side broker and keys) only asks the sandbox host "what to launch".
 // The sandbox host does not take execution flags (permissions, allowed read paths) from the request; it builds them from its own config.
 import net from 'node:net';
-import { fork } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { realpathSync, writeFileSync, chmodSync, rmSync, existsSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { positiveInt } from '../ratelimit.js';
-import { minimalEnv, assertNoSecretsReadable } from './util.js';
+import { minimalEnv, assertNoSecretsReadable, sanitizeLogText } from './util.js';
+import { writeFrame as write, onFrames as read, MAX_FRAME, ENVELOPE } from './frames.js';
+import { startSandbox, READ } from './child.js';
 
-const MAX_FRAME = 4 * 2 ** 20;
+// a sandbox's message (at most MAX_FRAME), in one of the host's
+const writeFrame = (socket, obj) => write(socket, obj, MAX_FRAME + ENVELOPE);
+const onFrames = (socket, handler, options) => read(socket, handler, { ...options, max: MAX_FRAME + ENVELOPE });
+const AROUND = JSON.stringify({ t: 'm', d: 0 }).length - 1;
 const ISOLATION_DIR = fileURLToPath(new URL('.', import.meta.url));
 const SRC_DIR = fileURLToPath(new URL('..', import.meta.url));
 const RUNTIMES = {
@@ -27,41 +31,6 @@ const RUNTIMES = {
   shard: fileURLToPath(new URL('./shard-runtime.js', import.meta.url)),
   wasm: fileURLToPath(new URL('./wasm-runtime.js', import.meta.url)),
 };
-
-// ───────── Framing: 4-byte length + JSON ─────────
-
-export function writeFrame(socket, obj) {
-  if (socket.destroyed) return false;
-  const body = Buffer.from(JSON.stringify(obj));
-  const head = Buffer.alloc(4);
-  head.writeUInt32BE(body.length);
-  socket.write(Buffer.concat([head, body]));
-  return true;
-}
-
-export function onFrames(socket, handler) {
-  let buf = Buffer.alloc(0);
-  socket.on('data', (chunk) => {
-    buf = Buffer.concat([buf, chunk]);
-    while (buf.length >= 4) {
-      const len = buf.readUInt32BE(0);
-      if (len > MAX_FRAME) {
-        socket.destroy(new Error('frame too large'));
-        return;
-      }
-      if (buf.length < 4 + len) return;
-      let msg;
-      try {
-        msg = JSON.parse(buf.subarray(4, 4 + len).toString('utf8'));
-      } catch {
-        socket.destroy(new Error('malformed frame'));
-        return;
-      }
-      buf = buf.subarray(4 + len);
-      handler(msg);
-    }
-  });
-}
 
 // ───────── Sandbox host (runs in a container with no network) ─────────
 
@@ -126,8 +95,7 @@ export function startSandboxHost(options) {
 
         // execution flags come from this host's config, not from the request
         const reads = [SRC_DIR, path.dirname(modulePath), ...extra];
-        // with a launcher: launcher node [execArgv...] module [args...] (fork puts execArgv right after execPath)
-        const execArgv = [...(launcher ? [process.execPath] : []), '--permission', ...reads.map((p) => `--allow-fs-read=${p}`)];
+        const execArgv = ['--permission', ...reads.map((p) => `--allow-fs-read=${p}`)];
         const args = [pathToFileURL(modulePath).href];
         if (msg.kind === 'sandbox') {
           execArgv.push(`--max-old-space-size=${memoryLimitMb}`);
@@ -144,7 +112,7 @@ export function startSandboxHost(options) {
             '--disable-warning=SecurityWarning', '--disable-warning=ExperimentalWarning');
           args.push(JSON.stringify(cfg));
         }
-        child = fork(RUNTIMES[msg.kind], args, { env: minimalEnv(), execPath: launcher || process.execPath, execArgv, serialization: 'json', stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
+        child = startSandbox(msg.kind, RUNTIMES[msg.kind], args, { env: minimalEnv(), execArgv, launcher: launcher || null });
         children++;
         // if container memory runs low, make the kernel OOM killer kill the sandbox before the host daemon (Linux)
         if (process.platform === 'linux' && child.pid) {
@@ -187,6 +155,8 @@ export function startSandboxHost(options) {
 
 class RemoteChild extends EventEmitter {
   #socket;
+  #frames;
+  #killed = false;
   constructor(socketPath, spec) {
     super();
     this.stdout = new PassThrough();
@@ -197,12 +167,17 @@ class RemoteChild extends EventEmitter {
     this.#socket.on('error', (e) => this.#exit(null, null, e.message));
     this.#socket.on('close', () => this.#exit(null, null, 'disconnected'));
     writeFrame(this.#socket, { t: 'spawn', ...spec });
-    onFrames(this.#socket, (msg) => {
-      if (msg.t === 'm') this.emit('message', msg.d);
-      else if (msg.t === 'o') this.stdout.write(Buffer.from(String(msg.d), 'base64'));
-      else if (msg.t === 'e') this.stderr.write(Buffer.from(String(msg.d), 'base64'));
-      else if (msg.t === 'x') this.#exit(msg.code, msg.signal, msg.error);
-    });
+    this.#frames = onFrames(this.#socket, (msg, length) => {
+      // the host may have been taken over too: nothing it sends is taken for more than its type says
+      if (msg === null || typeof msg !== 'object') throw new Error('unexpected frame');
+      if (msg.t === 'm') this.emit('message', msg.d, length);
+      else if ((msg.t === 'o' || msg.t === 'e') && typeof msg.d === 'string') this[msg.t === 'o' ? 'stdout' : 'stderr'].write(Buffer.from(msg.d, 'base64'));
+      else if (msg.t === 'x') this.#exit(Number.isInteger(msg.code) ? msg.code : null, typeof msg.signal === 'string' ? msg.signal : null, typeof msg.error === 'string' ? sanitizeLogText(msg.error.slice(0, 500)) : undefined);
+    }, READ[spec.kind]);
+  }
+
+  get receiving() {
+    return this.#frames.unfinished;
   }
 
   get connected() {
@@ -211,11 +186,14 @@ class RemoteChild extends EventEmitter {
 
   send(msg) {
     if (!this.connected) throw Object.assign(new Error('channel closed'), { code: 'ERR_IPC_CHANNEL_CLOSED' });
-    writeFrame(this.#socket, { t: 'm', d: msg });
+    // refused here when the host could not pass it on
+    write(this.#socket, { t: 'm', d: msg }, MAX_FRAME + AROUND);
     return true;
   }
 
   kill() {
+    if (this.#killed) return true;
+    this.#killed = true;
     if (this.connected) writeFrame(this.#socket, { t: 'k' });
     this.#socket.end();
     // a host that hangs never closes its side

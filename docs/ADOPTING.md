@@ -147,7 +147,10 @@ From here on, the policy and the lock are the list of what the app may do beyond
 /lootless.policy.json   @your-org/security-reviewers
 /lootless.codegen.lock  @your-org/security-reviewers
 /lootless.codegen.sources/  @your-org/security-reviewers
+/.github/  @your-org/security-reviewers
 ```
+
+`.github/` is in the list because `CODEOWNERS` and the workflow that runs `lootless-check` live there: without an owner, a pull request could take either away.
 
 Commit `lootless.codegen.sources/` with the lock: it holds each recorded source as text (`--codegen record` writes it), which is what a reviewer reads, and give it the same code owners.
 

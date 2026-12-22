@@ -225,6 +225,21 @@ export function installLearning({ fd, key, root }) {
     return nativeEval(source);
   };
 
+  // ── node:sqlite: a database opened is a use of it (the files are not listed: allow.sqlite is for all of them) ──
+  try {
+    const sqlite = process.getBuiltinModule('node:sqlite');
+    const Database = sqlite?.DatabaseSync;
+    if (typeof Database === 'function') {
+      sqlite.DatabaseSync = new Proxy(Database, {
+        construct(target, args, newTarget) {
+          note('sqlite', String(args[0] ?? '').slice(0, 300));
+          return Reflect.construct(target, args, newTarget);
+        },
+      });
+      Object.defineProperty(Database.prototype, 'constructor', { value: sqlite.DatabaseSync, writable: true, configurable: true, enumerable: false });
+    }
+  } catch {}
+
   // ── __proto__ ──
   const proto = Object.getOwnPropertyDescriptor(Object.prototype, '__proto__');
   if (proto?.get && proto.configurable) {

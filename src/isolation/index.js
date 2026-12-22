@@ -1,6 +1,7 @@
 import { HttpError } from '../errors.js';
 import { randomUUID } from 'node:crypto';
 import { checkKeys } from '../ratelimit.js';
+import { eventSink } from '../events.js';
 
 /** Only these say "not production": anything else (staging, prod, a typo) gets production's safeguards. */
 const LOCAL_ENVS = new Set(['development', 'test']);
@@ -40,7 +41,8 @@ function withoutPollutionKeys(value) {
 
 export function createIsolation(options = {}) {
   checkKeys('createIsolation', options, ISOLATION_KEYS); // a typo in security config is fatal, not ignored
-  const { capability = {}, onEvent = () => {}, env = process.env.NODE_ENV ?? 'production', vault = null } = options;
+  const { capability = {}, onEvent: listener = () => {}, env = process.env.NODE_ENV ?? 'production', vault = null } = options;
+  const onEvent = eventSink(listener);
   checkKeys('capability', capability, CAPABILITY_KEYS);
   // The broker lives in this process (trust zone), so the default is HMAC. Use 'ed25519' if the broker is deployed separately.
   const { mode = 'hmac', ttlMs, rotateMs, clockSkewMs, maxUses } = capability;

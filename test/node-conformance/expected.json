@@ -9,6 +9,7 @@
   "vm": {
     "test-vm-basic.js": "The test compiles a function with cachedData (its other checks pass). The vm guard refuses a cache from a caller that is not in allow.vm, by design: V8 checks a code cache against the source's length only, so a cache made from other code of that length would run instead of the source the lock checked.",
     "test-vm-cached-data.js": "The test compiles with cachedData. The vm guard refuses a cache from a caller that is not in allow.vm, by design: V8 checks a code cache against the source's length only, so a cache made from other code of that length would run instead of the source the lock checked.",
+    "test-vm-codegen.js": "The test turns strings into code inside new contexts. The vm guard makes every new context refuse that, by design (its Function works from anywhere); packages in allow.vm are exempt.",
     "test-vm-createcacheddata.js": "The test compiles with cachedData. The vm guard refuses a cache from a caller that is not in allow.vm, by design: V8 checks a code cache against the source's length only, so a cache made from other code of that length would run instead of the source the lock checked.",
     "test-vm-module-cached-data.js": "The test compiles with cachedData. The vm guard refuses a cache from a caller that is not in allow.vm, by design: V8 checks a code cache against the source's length only, so a cache made from other code of that length would run instead of the source the lock checked."
   }

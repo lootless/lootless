@@ -156,8 +156,12 @@ export type IsolationEvent =
   | { type: 'cell_session_refusal_lifted'; session: string; reason: string }
   | { type: 'shard_crashed'; shard: number; quarantined: number }
   | { type: 'shard_channel_tampered'; shard: number }
+  /** The shard no longer hears the app (a cell may be reading its pipe): stopped, as after a crash */
+  | { type: 'shard_stalled'; shard: number }
   | { type: 'shard_lost'; shard: number }
-  | { type: 'wasm_limit'; session: string; reason: string };
+  | { type: 'wasm_limit'; session: string; reason: string }
+  /** A runner that did not answer (one long native call) was stopped; the session is refused for a minute */
+  | { type: 'wasm_runner_stalled'; session: string | undefined };
 
 /** The data broker: the only path from a sandbox to data. Scope comes from the signed capability's `sub`. */
 export declare class Broker {

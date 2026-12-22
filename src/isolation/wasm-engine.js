@@ -367,10 +367,13 @@ export class EnginePool {
  * and answering it with the request starts the handler.
  * brokerCall(op, argsJson) → Promise<{ ok: boolean, data: string }> performs a broker call outside the sandbox
  * (directly on the app side, or by asking the app over IPC from a runner). Never receives the capability.
+ * inTurn(run) → run()'s result: called around every run of the engine (a runner says first whose it is).
+ * engine.over afterwards: ms of CPU by which the request went past its budget.
  * Returns the handler's JSON value or throws HttpError (503 for resource limits, 500 otherwise).
  */
-export async function execute(engine, snapshot, input, { cpuMs, timeoutMs }, brokerCall) {
+export async function execute(engine, snapshot, input, { cpuMs, timeoutMs }, brokerCall, inTurn = async (run) => run()) {
   engine.uses++;
+  engine.over = 0;
   // Engines come back from release() restored or new; anything else is not run (and is replaced on release)
   if (!engine.clean) throw new HttpError(503, 'Service unavailable');
   engine.clean = false;
@@ -378,7 +381,7 @@ export async function execute(engine, snapshot, input, { cpuMs, timeoutMs }, bro
   // One CPU budget per request, spent across every run of the engine (found by an internal audit, 2026-12-18: re-arming
   // the full budget on each broker-call resume let a request burn about 50x its budget).
   let leftUs = cpuMs * 1000;
-  const spend = (run) => {
+  const spend = (run) => inTurn(() => {
     if (leftUs <= 0) throw Object.assign(new HttpError(503, 'Service unavailable'), { limit: 'interrupted (cpu budget)' });
     const u0 = process.threadCpuUsage();
     try {
@@ -390,9 +393,11 @@ export async function execute(engine, snapshot, input, { cpuMs, timeoutMs }, bro
     } finally {
       const u1 = process.threadCpuUsage();
       leftUs -= u1.user + u1.system - u0.user - u0.system;
+      // one native call (indexOf over long strings) does not ask for the interrupt until it returns
+      if (leftUs < 0) engine.over = Math.round(-leftUs / 1000);
     }
-  };
-  let state = spend((us) => engine.resolve(0, true, input, us));
+  });
+  let state = await spend((us) => engine.resolve(0, true, input, us));
   while (state === LJ.PENDING) {
     const calls = engine.calls.splice(0);
     if (calls.length === 0) throw new HttpError(500, 'pending without broker calls');
@@ -404,7 +409,7 @@ export async function execute(engine, snapshot, input, { cpuMs, timeoutMs }, bro
       }),
     ]).finally(() => clearTimeout(timer));
     for (const r of results) {
-      state = spend((us) => engine.resolve(r.id, r.ok, r.data, us));
+      state = await spend((us) => engine.resolve(r.id, r.ok, r.data, us));
       if (state !== LJ.PENDING) break;
     }
   }

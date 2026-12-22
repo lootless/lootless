@@ -1,16 +1,20 @@
-.git
-.github
-node_modules
 research_notes
 reports
 internal
-*.log
-# secrets never go into the image: env files (keyd.env, app.env, .env) are passed at run time
-.env
-.env.*
-!.env.example
-*.env
+**/.git
+**/.github
+**/node_modules
+**/*.log
+# secrets: env files (keyd.env, app.env, .env) are passed at run time
+**/.env
+**/.env.*
+!**/.env.example
+**/*.env
 # registry credentials: passed to the build as a secret (deploy/docker/Dockerfile), never copied
-.npmrc
-*.pem
-*.key
+**/.npmrc
+**/*.pem
+**/*.key
+**/*.p12
+**/*.pfx
+**/.aws
+**/.ssh

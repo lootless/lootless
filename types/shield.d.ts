@@ -14,6 +14,8 @@ export interface ShieldLimits {
   jsonDepth?: number;
   /** Query/form parameters. Default 256. */
   queryParams?: number;
+  /** Requests of one client at the upstream at once; more wait up to 10 s. Default 64, or no limit with `rateLimit: false`. */
+  concurrent?: number;
 }
 
 export interface ShieldHeaders {

@@ -54,6 +54,12 @@ const URL_ATTRS = new Set([
 ]);
 // Attributes whose safety cannot be ensured by checking part of the value: interpolation is forbidden outright
 const FORBIDDEN_ATTRS = new Set(['style', 'srcdoc', 'srcset', 'imagesrcset']);
+// SMIL: these set another attribute, which may be a link's href
+const ANIMATION_VALUES = new Set(['to', 'from', 'by', 'values']);
+const isAnimation = (tag) => tag === 'set' || tag.startsWith('animate');
+// &amp; is what an "&" in a URL is written as; any other stands for a character that is not seen here
+const CHAR_REF = /&(?:#(?:\d|x[0-9a-f])|(?!amp;)[a-z][a-z0-9]*;)/i;
+const REF_BEGUN = /&[#0-9a-z]*$/i; // the value could complete it
 const SAFE_URL_PREFIX = /^(?:[/#?]|\.{1,2}\/|https?:\/\/|mailto:|tel:)/i;
 const WS = /[\t\n\f\r ]/;
 
@@ -99,6 +105,7 @@ function scan(chunk, st) {
       case S.AFTER_ATTR_NAME:
         if (c === '=') st.s = S.BEFORE_VALUE;
         else if (c === '>') closeTag(st);
+        else if (c === '/') st.s = S.TAG; // as browsers: in <a download /href="..."> the attribute is href
         else if (!WS.test(c)) { st.s = S.ATTR_NAME; st.attr = c.toLowerCase(); }
         break;
       case S.BEFORE_VALUE:
@@ -128,6 +135,7 @@ function scan(chunk, st) {
         // the matching end tag must be followed by whitespace, '/' or '>' (</scriptx does not end a script)
         if (st.tag === 'script' && chunk.startsWith('-->', i)) st.scriptComment = false;
         if (c !== '<' || st.tag === 'plaintext') break;
+        if (/[a-z/!?]/i.test(chunk[i + 1] ?? 'a')) st.markup = true;
         // "<!--" then "<script" inside a script puts the browser in the double-escaped state, where the next </script>
         // does not end the script: where the script really ends is then unclear, so such templates are refused
         // (tracked across holes: the flag lives in the scanner state)
@@ -142,6 +150,7 @@ function scan(chunk, st) {
           st.s = S.TAG;
           st.isEnd = true;
           st.scriptComment = false;
+          st.markup = false;
           i = end - 1;
         }
         break;
@@ -159,20 +168,38 @@ function closeTag(st) {
 function holeContext(st, nextChunk) {
   if (st.isEnd && TAG_STATES.has(st.s)) throw new TypeError('html: interpolation inside end tags is forbidden.');
   switch (st.s) {
-    case S.TEXT:
     case S.RCDATA:
+      // inside svg, browsers read what is in <title> as markup, not text: a value after "<img onerror=" would be code
+      if (st.markup) throw new TypeError(`html: interpolation after markup inside <${st.tag}> is forbidden (write "<" there as &lt;).`);
+      return { kind: 'text' };
+    case S.TEXT:
       return { kind: 'text' };
     case S.VALUE_DQ:
     case S.VALUE_SQ: {
       const attr = st.attr;
       if (attr.startsWith('on')) throw new TypeError('html: interpolation into on* event handler attributes is forbidden.');
       if (FORBIDDEN_ATTRS.has(attr)) throw new TypeError(`html: interpolation into the "${attr}" attribute is forbidden.`);
+      if (isAnimation(st.tag)) {
+        if (attr === 'attributename') throw new TypeError(`html: interpolation into attributeName of <${st.tag}> is forbidden.`);
+        if (ANIMATION_VALUES.has(attr)) {
+          const after = nextChunk.split(st.s === S.VALUE_DQ ? '"' : "'", 1)[0];
+          if (after.includes(':') || CHAR_REF.test(after)) throw new TypeError(`html: ":" or a character reference after an interpolation in "${attr}" of <${st.tag}> is forbidden.`);
+          return { kind: 'animation' };
+        }
+      }
       if (!URL_ATTRS.has(attr)) return { kind: 'attr' };
       const quote = st.s === S.VALUE_DQ ? '"' : "'";
       const end = nextChunk.indexOf(quote);
       if (end === -1) throw new TypeError(`html: a URL attribute ("${attr}") may contain only one interpolation.`);
       const prefix = st.val;
-      return { kind: 'url', prefix, suffix: nextChunk.slice(0, end), prefixSafe: SAFE_URL_PREFIX.test(prefix) };
+      const suffix = nextChunk.slice(0, end);
+      const prefixSafe = SAFE_URL_PREFIX.test(prefix);
+      // where the scheme and host are decided, a character reference is read by the browser and not by the checks here
+      const decided = prefix.split(/\?|(?<!&)#/, 1)[0];
+      if (CHAR_REF.test(decided) || (decided === prefix && REF_BEGUN.test(prefix)) || (!prefixSafe && CHAR_REF.test(suffix))) {
+        throw new TypeError(`html: write the URL in "${attr}" without character references (&#47;, &colon;) next to an interpolation, and "&" before one as &amp;.`);
+      }
+      return { kind: 'url', prefix, suffix, prefixSafe };
     }
     case S.RAWTEXT:
       throw new TypeError(`html: interpolation inside <${st.tag}> is forbidden. Pass data with jsonScript() instead.`);
@@ -199,6 +226,8 @@ function analyze(strings) {
         scan(strings[i], st);
         if (i < strings.length - 1) holes.push(holeContext(st, strings[i + 1]));
       }
+      // a piece that ends inside a tag, a comment, or a script would decide the context of what comes after it elsewhere
+      if (st.s !== S.TEXT) throw new TypeError(`html: the template ends inside ${st.s === S.RAWTEXT || st.s === S.RCDATA ? `<${st.tag}>` : st.s === S.COMMENT || st.s === S.BOGUS ? 'a comment or declaration' : 'a tag'}. Write the whole element in one template.`);
       plan = { holes };
     } catch (error) {
       plan = { error };
@@ -214,11 +243,22 @@ function renderUrl(value, ctx) {
   if (typeof value === 'object' && !(value instanceof URL) && !(value instanceof SafeHtml)) {
     throw new TypeError('html: URL attributes accept strings or URL objects only.');
   }
-  const raw = String(value);
+  let raw = String(value);
+  if (ctx.prefix.trim() === '/') {
+    // "/" and "/host" make "//host", another site; browsers read "\\" as "/" there, and drop tabs and line breaks
+    raw = raw.replace(/[\t\n\r]/g, '').replace(/^[/\\]/, (c) => encodeURIComponent(c));
+  }
   if (ctx.prefixSafe) return escapeHtml(raw); // a fixed prefix ("/", "https://", etc.) already determines the scheme
   if (isSafeUrl(ctx.prefix + raw + ctx.suffix)) return escapeHtml(raw);
   if (ctx.prefix === '') return '#';
   throw new TypeError('html: unsafe URL produced by interpolation.');
+}
+
+/** A value an SVG animation gives to another attribute: numbers, colors, paths, but nothing that could be a URL's scheme. */
+function renderAnimation(value) {
+  const text = value === null || value === undefined || value === false ? '' : String(value);
+  if (text.includes(':')) throw new TypeError('html: a value of an SVG animation (to, from, by, values) may not contain ":".');
+  return escapeHtml(text);
 }
 
 /** Inside attribute values, SafeHtml is escaped again, including inside arrays, so markup cannot leave the attribute. */
@@ -263,6 +303,7 @@ export function html(strings, ...values) {
     const ctx = holes[i];
     if (ctx.kind === 'url') out += renderUrl(values[i], ctx);
     else if (ctx.kind === 'attr') out += renderAttr(values[i]);
+    else if (ctx.kind === 'animation') out += renderAnimation(values[i]);
     else out += render(values[i], ctx.kind);
     out += strings[i + 1];
   }

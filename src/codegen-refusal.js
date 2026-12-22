@@ -357,6 +357,30 @@ export function guardVm(decide = null, options = {}) {
     CallSiteGetFileName = sample ? ObjectGetPrototypeOf(sample).getFileName ?? null : null;
   }
   const vm = process.getBuiltinModule('node:vm');
+  // A new context may turn strings into code whatever the main one may (Node's default for each), and its Function works
+  // from anywhere: refused in every context but those of Lootless's own fixed sources and of packages in allow.vm
+  const noStrings = (opts, key, fn, filenameForm = false) => {
+    const caller = vmCaller(fn);
+    if (caller.own || (!caller.repl && caller.file !== null && trustedFile(caller.file) === true)) return opts;
+    const given = filenameForm && typeof opts === 'string' ? { filename: opts } : opts === undefined ? {} : opts;
+    if (given === null || typeof given !== 'object' || ArrayIsArray(given)) return opts; // vm refuses it with its own error
+    const cg = given[key];
+    if (cg !== undefined && (cg === null || typeof cg !== 'object')) return opts;
+    const strings = cg === undefined ? undefined : cg.strings;
+    if (strings === true) throw refuse(withHint(`[lootless] vm: a context with code generation from strings (${key}.strings) is refused`, `code that is not the app's runs in an isolate: iso.transformer(), not a vm context${FIX_LINE}a package that needs one (jsdom) goes in allow.vm: "allow": { "vm": [{ "package": "<package>", "reason": "..." }] }`, SEE.codegen), fn);
+    const wasm = cg === undefined ? undefined : cg.wasm;
+    const out = {};
+    const keys = ReflectOwnKeys(given);
+    for (let i = 0; i < keys.length; i++) {
+      const d = ReflectGetOwnPropertyDescriptor(given, keys[i]);
+      if (keys[i] !== key && d && d.enumerable) ObjectDefineProperty(out, keys[i], { value: given[keys[i]], writable: true, enumerable: true, configurable: true });
+    }
+    const kept = { strings: false };
+    if (wasm !== undefined) kept.wasm = wasm;
+    ObjectDefineProperty(out, key, { value: kept, writable: true, enumerable: true, configurable: true });
+    ObjectSetPrototypeOf(out, ObjectGetPrototypeOf(given));
+    return out;
+  };
   const refuse = (why, fn) => {
     const e = new NativeEvalError(why);
     ErrorCaptureStackTrace(e, fn);
@@ -442,12 +466,32 @@ export function guardVm(decide = null, options = {}) {
         const i = at[name];
         const pass = gate(`vm.${name}`, [c], call[i], wrapped);
         if (call.length > i) call[i] = pass;
+        if (name === 'runInNewContext') {
+          if (call.length < 2) call[1] = undefined;
+          call[2] = noStrings(call[2], 'contextCodeGeneration', wrapped, true);
+        }
         return ReflectApply(original, this, call);
       },
     }[name];
     ObjectDefineProperty(wrapped, 'length', { value: original.length });
     ObjectDefineProperty(vm, name, loose(wrapped));
   }
+  const originalCreate = vm.createContext;
+  const createContext_ = function createContext(contextObject, opts) {
+    const pass = noStrings(opts, 'codeGeneration', createContext_);
+    // called with no argument at all, vm makes the object itself
+    return arguments.length === 0 ? ReflectApply(originalCreate, this, [undefined, pass]) : ReflectApply(originalCreate, this, [contextObject, pass]);
+  };
+  ObjectDefineProperty(createContext_, 'length', { value: originalCreate.length });
+  ObjectDefineProperty(vm, 'createContext', loose(createContext_));
+  // lootless-ignore vm: wraps the method of scripts, whose source was checked when they were made
+  const scriptPrototype = vm.Script.prototype;
+  const scriptRun = scriptPrototype.runInNewContext;
+  const scriptRun_ = function runInNewContext(contextObject, opts) {
+    return ReflectApply(scriptRun, this, [contextObject, noStrings(opts, 'contextCodeGeneration', scriptRun_)]);
+  };
+  ObjectDefineProperty(scriptRun_, 'length', { value: scriptRun.length });
+  ObjectDefineProperty(scriptPrototype, 'runInNewContext', { value: scriptRun_, writable: true, enumerable: false, configurable: true });
   // compileFunction validates its arguments (strings only); what is not a string goes to it as given, to be refused
   // with its own error, in a fresh array (a proxy could answer otherwise the second time)
   // lootless-ignore vm: the guard's own reference, called only after the check
@@ -527,13 +571,42 @@ export function guardModuleCompile() {
   // there is none, and a registry app code plants later is not looked up
   const rewritten = LAUNCH.policy ? ReflectGetOwnPropertyDescriptor(globalThis, SymbolFor('lootless.rewritten'))?.value : undefined;
   let loading = null; // the module load() is loading, until its _compile starts
+  // the hook that refuses modules in folders the app may write sees what require() and import resolve; a path handed to
+  // these functions directly (new Module().load('./data/x.js')) comes past it
+  const dirs = writableDirs();
+  // a file of the compile cache runs in place of the module it is for, checked by length and checksum only (see
+  // bin/lootless-start.js, which turns the cache off): asking for it answers that it is off
+  if (LAUNCH.started && typeof Module.enableCompileCache === 'function') {
+    const off = { status: Module.constants.compileCacheStatus.DISABLED };
+    ObjectDefineProperty(Module, 'enableCompileCache', { value: () => ({ ...off }), writable: false, configurable: false, enumerable: true });
+    Module.syncBuiltinESMExports();
+  }
+  const fromWritable = (file, fn) => {
+    if (dirs.length && typeof file === 'string' && inWritable(file, dirs)) throw refused('from a directory the app may write', fn);
+  };
+  const js = Module._extensions['.js'];
+  if (dirs.length && typeof js === 'function') {
+    const js_ = function (mod, filename) {
+      fromWritable(filename, js_);
+      return ReflectApply(js, this, arguments);
+    };
+    Module._extensions['.js'] = js_;
+  }
+  // the loader reads files with fs.readFileSync, as it is then: replaced, it can say anything is in the file
+  const nodeFs = process.getBuiltinModule('node:fs');
+  const readsFiles = () => ReflectGetOwnPropertyDescriptor(nodeFs, 'readFileSync')?.value === FsReadFileSync;
+  let read = true; // whether it was Node's own when the load began
   const load_ = function load(filename) {
+    fromWritable(filename, load_);
+    const readBefore = read;
+    read = readsFiles();
     const before = loading;
     loading = this;
     try {
       return ReflectApply(originalLoad, this, arguments);
     } finally {
       loading = before;
+      read = readBefore;
     }
   };
   ObjectDefineProperty(load_, 'length', { value: originalLoad.length });
@@ -545,7 +618,8 @@ export function guardModuleCompile() {
   };
   const _compile = function _compile(content, filename) {
     if (Module.wrap !== wrap || Module.wrapper !== wrapper) throw refused('inside a replaced Module.wrap', _compile);
-    if (loading !== null && this === loading) {
+    fromWritable(filename, _compile);
+    if (loading !== null && this === loading && read && readsFiles()) {
       loading = null; // once: the module's own code may not compile another string as itself
       return ReflectApply(compile, this, arguments);
     }

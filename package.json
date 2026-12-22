@@ -1,6 +1,6 @@
 {
   "name": "lootless",
-  "version": "0.10.1",
+  "version": "0.11.0",
   "description": "Get breached. Lose nothing. A secure-by-default web framework and isolation layer for Node.js (experimental).",
   "keywords": [
     "security",

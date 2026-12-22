@@ -2,18 +2,23 @@
 // This process starts in the following state (see pool.js):
 //   - Node permission model: file reads only from allowed code directories; no writes, process spawning, workers, or addons
 //   - empty environment (no secrets)
-//   - the only channel to the outside is one IPC channel to the parent
+//   - the only channel to the outside is one pipe to the parent (link.js)
 // Code here is assumed to be taken over by an attacker eventually. So this file is "inside" the trust boundary.
 
 // This is an ES module (the package's "type"), but the sandbox may not read the package.json that says so: Node then
 // tells by the syntax, and some Node 22 releases took a file whose only import is an import() for CommonJS. A static import
 // settles it.
 import process from 'node:process';
+import './link.js';
+import { sealProcess } from './seal.js';
 
 // On Windows, even when env is passed empty, libuv copies "required" variables such as PATH, USERNAME, USERPROFILE
 // from the parent. Delete them before handler code loads (keep only SystemRoot-like ones needed to start).
 const KEEP_ENV = new Set(['SystemRoot', 'SYSTEMROOT', 'windir']);
 for (const k of Object.keys(process.env)) if (!KEEP_ENV.has(k)) delete process.env[k];
+
+// what the permission model leaves open: signals to the parent (the app, or the sandbox host), node:sqlite
+sealProcess();
 
 // lootless-ignore dynamic-load: the handler module named by the pool configuration, not by input
 const handlers = (await import(process.argv[2])).default;
@@ -54,9 +59,5 @@ process.on('message', async (m) => {
     }
   }
 });
-
-// If the parent (host) dies, IPC disconnects. Exit immediately so no orphan sandbox remains.
-// (On Windows, killing the parent does not kill child processes.)
-process.on('disconnect', () => process.exit(0));
 
 process.send({ t: 'ready' });

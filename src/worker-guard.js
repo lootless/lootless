@@ -17,12 +17,15 @@ import { leaves } from './paths.js';
 import {
   ArrayPrototypeSome,
   ObjectFreeze,
+  ObjectGetPrototypeOf,
+  ObjectSetPrototypeOf,
   ReflectGetOwnPropertyDescriptor,
   SymbolFor,
   FileURLToPath,
   FsRealpathSyncNative,
   ObjectDefineProperty,
   ReflectApply,
+  ReflectConstruct,
   ReflectOwnKeys,
   StringPrototypeSplit,
   RegExpPrototypeExec,
@@ -39,8 +42,11 @@ const pathResolve = path.resolve;
 const DELIMITER = path.delimiter;
 
 // what lootless-start gave this thread, before any app code ran (a worker's own copy comes from its parent's guard)
-export const LAUNCH = Object.freeze({ policy: process.env.LOOTLESS_POLICY || '', writable: process.env.LOOTLESS_WRITABLE || '' });
-const LOOTLESS_ENV = /^LOOTLESS_/;
+export const LAUNCH = Object.freeze({ policy: process.env.LOOTLESS_POLICY || '', writable: process.env.LOOTLESS_WRITABLE || '', nodeOptions: process.env.NODE_OPTIONS || '', started: process.permission !== undefined });
+// Under lootless-start, NODE_OPTIONS too: Node reads a worker's from its env, and --import data:... or --require there
+// is code from a string, or from a folder the app may write, before the worker's first guard. And the compile cache
+// (see bin/lootless-start.js).
+const FIXED_ENV = LAUNCH.started ? /^(LOOTLESS_|NODE_OPTIONS$|NODE_(DISABLE_)?COMPILE_CACHE$)/i : /^LOOTLESS_/i;
 
 const canonical = (p) => {
   try {
@@ -132,29 +138,49 @@ export function guardWorkers({ mode = 'enforce', log = null, preloaded = false }
   const environment = (env) => {
     const source = env === undefined || env === null ? process.env : env;
     const out = {};
-    for (const k of ReflectOwnKeys(source)) if (typeof k === 'string' && !RegExpPrototypeExec(LOOTLESS_ENV, k)) out[k] = source[k];
+    for (const k of ReflectOwnKeys(source)) if (typeof k === 'string' && !RegExpPrototypeExec(FIXED_ENV, k)) out[k] = source[k];
+    if (LAUNCH.started) {
+      if (LAUNCH.nodeOptions) out.NODE_OPTIONS = LAUNCH.nodeOptions;
+      out.NODE_DISABLE_COMPILE_CACHE = '1';
+    }
     if (LAUNCH.policy) out.LOOTLESS_POLICY = LAUNCH.policy;
     if (LAUNCH.writable) out.LOOTLESS_WRITABLE = LAUNCH.writable;
     const egress = carried();
     if (egress) out.LOOTLESS_EGRESS = egress.options;
     return out;
   };
-  class Worker extends Original {
-    constructor(filename, options) {
-      const what = target(filename);
-      const opts = copy(options);
-      if (opts !== null && typeof opts === 'object') {
-        check(what, opts);
-        opts.env = environment(opts.env);
-        // without lootless-start's preload in the worker, the egress guard comes in with its entry (src/egress.js)
-        const egress = preloaded ? null : carried();
-        if (egress) egress.withEntry(opts);
-      }
-      super(what, opts);
+  const Worker = replaceWorker((filename, options) => {
+    const what = target(filename);
+    const opts = copy(options);
+    if (opts !== null && typeof opts === 'object') {
+      check(what, opts);
+      opts.env = environment(opts.env);
+      // without lootless-start's preload in the worker, the egress guard comes in with its entry (src/egress.js)
+      const egress = preloaded ? null : carried();
+      if (egress) egress.withEntry(opts);
     }
-  }
+    return [what, opts];
+  }, { fixed: true });
   define(Worker, TAMED, true);
-  // enumerable, as Node's own: an ES module facade made after this (import { Worker }) exports enumerable keys only
-  ObjectDefineProperty(workerThreads, 'Worker', { value: Worker, writable: false, configurable: false, enumerable: true });
   nodeModule.syncBuiltinESMExports();
+}
+
+/**
+ * worker_threads.Worker replaced by one that hands Node the arguments prepare(filename, options) returns. Not a
+ * subclass: the class it replaces would be its prototype, and the constructor of every worker's, for the asking.
+ */
+export function replaceWorker(prepare, { fixed }) {
+  const Original = workerThreads.Worker;
+  const Worker = function (filename, options) {
+    if (!new.target) throw new TypeError("Class constructor Worker cannot be invoked without 'new'");
+    return ReflectConstruct(Original, prepare(filename, options), new.target);
+  };
+  ObjectSetPrototypeOf(Worker, ObjectGetPrototypeOf(Original));
+  ObjectDefineProperty(Worker, 'name', { value: 'Worker', writable: false, configurable: true, enumerable: false });
+  ObjectDefineProperty(Worker, 'length', { value: Original.length, writable: false, configurable: true, enumerable: false });
+  ObjectDefineProperty(Worker, 'prototype', { value: Original.prototype, writable: false, configurable: false, enumerable: false });
+  ObjectDefineProperty(Original.prototype, 'constructor', { value: Worker, writable: !fixed, configurable: !fixed, enumerable: false });
+  // enumerable, as Node's own: an ES module facade made after this (import { Worker }) exports enumerable keys only
+  ObjectDefineProperty(workerThreads, 'Worker', { value: Worker, writable: false, configurable: !fixed, enumerable: true });
+  return Worker;
 }

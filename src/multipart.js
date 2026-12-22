@@ -117,6 +117,7 @@ export function parseMultipart(buf, boundary, { types, maxFiles, maxFileBytes, m
   const fields = {};
   const files = [];
   let fieldCount = 0;
+  let empty = 0;
   let pos = delim.length;
 
   for (;;) {
@@ -165,7 +166,10 @@ export function parseMultipart(buf, boundary, { types, maxFiles, maxFileBytes, m
     const hasName = params.has('filename') || params.has('filename*');
     const clientName = params.has('filename*') ? decodeExtValue(params.get('filename*')) ?? params.get('filename') ?? '' : params.get('filename');
     // browsers send an empty <input type=file> as filename="" with no content: nothing was chosen
-    if (hasName && clientName === '' && content.length === 0) continue;
+    if (hasName && clientName === '' && content.length === 0) {
+      if (++empty > maxFiles + maxFields) throw new HttpError(413, 'Too many files');
+      continue;
+    }
     if (hasName) {
       if (files.length >= maxFiles) throw new HttpError(413, 'Too many files');
       if (content.length > maxFileBytes) throw new HttpError(413, 'File too large');
