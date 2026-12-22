@@ -20,6 +20,7 @@
 //       "egress":       [{ "to": "api.stripe.com:443", "reason": "payments" }, { "to": "10.0.0.0/8:5432", "reason": "the database" }],
 //       "egressMetadata": { "reason": "the AWS SDK takes credentials from the instance role" }
 //     },
+//     "gate": { "mode": "enforce", "except": [{ "rule": "encoded-separator", "reason": "project paths hold %2F" }] },
 //     "check": {
 //       "ignore": [{ "rule": "dynamic-load", "path": "src/i18n/**", "reason": "locales from a fixed list" }]
 //     }
@@ -40,6 +41,8 @@ import { StringPrototypeSplit, StringPrototypeStartsWith, FsRealpathSyncNative }
 import { LOCK_FILE } from './codegen-lock.js';
 import { ConfigError, didYouMean } from './errors.js';
 import { parseEgressEntry } from './egress-entry.js';
+import { GATE_MODES, GATE_RULES } from './start-gate.js';
+import { headerKind } from './request-gate.js';
 
 export const POLICY_FILE = 'lootless.policy.json';
 const PACKAGE_NAME = /^(@[a-z0-9][\w.-]*\/)?[a-z0-9][\w.-]*$/;
@@ -293,10 +296,12 @@ export function loadPolicy(file, { entry } = {}) {
     });
 
   if (guard(() => object(raw, ''), null) === null) finish();
-  only(raw, '', ['$schema', 'version', 'allow', 'check']);
+  only(raw, '', ['$schema', 'version', 'allow', 'gate', 'check']);
   if (raw.version !== 1) note('version', 'must be 1', '"version": 1');
   const allow = section(() => object(raw.allow ?? {}, 'allow')) ?? {};
   only(allow, 'allow', ['write', 'read', 'addons', 'codeGeneration', 'codeGenerationEverywhere', 'vm', 'childProcess', 'worker', 'proto', 'sqlite', 'egress', 'egressMetadata']);
+  const gate = section(() => object(raw.gate ?? {}, 'gate')) ?? {};
+  only(gate, 'gate', ['mode', 'except', 'reason']);
   const check = section(() => object(raw.check ?? {}, 'check')) ?? {};
   only(check, 'check', ['ignore']);
 
@@ -328,6 +333,21 @@ export function loadPolicy(file, { entry } = {}) {
       return { to: e.to.trim(), reason: reason(e, w) };
     })) ?? []),
     egressMetadata: section(() => switchEntry(allow.egressMetadata, 'allow.egressMetadata')),
+    // requests, checked before the app sees them (src/start-gate.js)
+    gate: section(() => {
+      const mode = gate.mode ?? 'report';
+      if (!GATE_MODES.includes(mode)) fail('gate.mode', `must be ${GATE_MODES.map((m) => `"${m}"`).join(', ')}`, '"mode": "enforce"');
+      if (mode === 'off') reason(gate, 'gate');
+      const except = list(gate.except, 'gate.except', (e, w) => {
+        only(e, w, ['rule', 'header', 'reason']);
+        if ((e.rule === undefined) === (e.header === undefined)) fail(w, 'needs a "rule" or a "header" (one of them)', '"rule": "encoded-separator"');
+        if (e.rule !== undefined && !GATE_RULES.includes(e.rule)) fail(w, `unknown rule ${JSON.stringify(e.rule)} (known: ${GATE_RULES.join(', ')})`);
+        if (e.header !== undefined && (typeof e.header !== 'string' || !/^[a-z0-9-]+$/i.test(e.header) || headerKind(e.header.toLowerCase()) !== 'internal')) fail(w, 'needs a "header" that the gate takes out, such as "x-http-method-override"');
+        reason(e, w);
+        return e.rule === undefined ? { header: e.header.toLowerCase() } : { rule: e.rule };
+      });
+      return { mode, except: except.filter((e) => e.rule).map((e) => e.rule), headers: except.filter((e) => e.header).map((e) => e.header) };
+    }) ?? { mode: 'enforce', except: [], headers: [] },
     ignore: section(() => list(check.ignore, 'check.ignore', (e, w) => {
       only(e, w, ['rule', 'path', 'reason']);
       if (typeof e.rule !== 'string' || !/^[a-z-]+$/.test(e.rule)) fail(w, 'needs a "rule" (a lootless-check rule name)', '"rule": the rule name lootless-check printed, such as "eval"');

@@ -77,6 +77,24 @@ export function policyChanges(before, after) {
     else if (a !== undefined && b === undefined) narrowed.push({ section, says, reason: reasonOf(a) });
     else if (a !== undefined && reasonOf(a) !== reasonOf(b)) changed.push({ section, says, reason: reasonOf(b), was: reasonOf(a) });
   }
+  // gate: without it, report. Less than before is widening
+  {
+    const MODES = new Map([['off', 0], ['report', 1], ['enforce', 2]]);
+    const strength = (p) => MODES.get(p?.gate?.mode ?? 'report') ?? -1;
+    const says = ['requests are not checked before the app sees them (gate off)', 'requests the gate would refuse are only reported (gate report)', 'requests with two readings are refused before the app sees them (gate enforce)'];
+    const a = strength(before);
+    const b = strength(after);
+    if (a !== b) (b < a ? widened : narrowed).push({ section: 'gate.mode', says: says[b] ?? 'gate.mode is not one this version of lootless-check reads: review it by hand', reason: reasonOf(after?.gate) });
+    const key = (e) => (e?.header === undefined ? `rule ${e?.rule}` : `header ${e.header}`);
+    const ka = keyed(before?.gate?.except, key);
+    const kb = keyed(after?.gate?.except, key);
+    const passes = (k) => `the request gate lets through: ${k}`;
+    for (const [k, e] of kb) {
+      if (!ka.has(k)) widened.push({ section: 'gate.except', says: passes(k), reason: reasonOf(e) });
+      else if (reasonOf(ka.get(k)) !== reasonOf(e)) changed.push({ section: 'gate.except', says: passes(k), reason: reasonOf(e), was: reasonOf(ka.get(k)) });
+    }
+    for (const [k, e] of ka) if (!kb.has(k)) narrowed.push({ section: 'gate.except', says: passes(k), reason: reasonOf(e) });
+  }
   // the file itself removed: with no policy, exceptions in code (createApp's egress) and lootless-start's --allow-*
   // options are accepted again, which nothing in the file shows
   if (before !== null && before !== undefined && (after === null || after === undefined)) widened.push({ section: 'lootless.policy.json', says: 'the policy file is removed: exceptions in code and lootless-start --allow-* options are accepted again', reason: '' });

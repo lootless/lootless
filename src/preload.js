@@ -40,6 +40,7 @@ import { loadPolicy, packageOf, canonical } from './policy.js';
 import { limitAddons } from './lockdown.js';
 import { guardWorkers, LAUNCH, writableDirs, inWritable } from './worker-guard.js';
 import { guardWorkerEgress } from './egress.js';
+import { installGate } from './start-gate.js';
 import { registerHooks, sealHooks, refuseWritableLoads, refuseCodeUrls } from './module-hooks.js';
 import { LOCK_FILE, readLock, rootForms, canonicalArgs, hashCanonical } from './codegen-lock.js';
 import { withHint, SEE, FIX_LINE } from './hints.js';
@@ -553,6 +554,8 @@ if (preloaded && LAUNCH.policy) {
       );
     }
   }
+  // requests, before the app's own listeners (src/start-gate.js)
+  installGate({ ...policy.gate, policy: true });
   // last: no hook after these (a hook can give any module any source; see src/module-hooks.js)
   sealHooks();
 }

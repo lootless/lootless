@@ -7,6 +7,7 @@ import { validate, toSchema, ValidationError, Schema, s } from './validate.js';
 import { Cookies } from './cookies.js';
 import { applySecurityHeaders, buildCsp, PROTECTED_HEADERS } from './headers.js';
 import { Refusal, checkFraming, parseTarget, dropInternalHeaders } from './request-gate.js';
+import { markGated } from './start-gate.js';
 import { readBody, parseBody, paramsToObject } from './body.js';
 import { parseBoundary, parseMultipart, UPLOAD_TYPES } from './multipart.js';
 import { compileCors, applyCors, isAllowedOrigin } from './cors.js';
@@ -804,7 +805,7 @@ export class App {
       }
       if (!SUPPORTED_METHODS.has(req.method)) throw new HttpError(501, 'Method not supported');
       this.#checkHost(req);
-      this.#passed(checkFraming(req.headers), req, ip);
+      this.#passed(checkFraming(req.headers, req.rawHeaders), req, ip);
       // ";" is an ordinary character in a segment here: only "..;x", which others read as "..", is refused
       const target = this.#passed(parseTarget(req.url, { allowSemicolon: true }), req, ip);
       const query = paramsToObject(new URLSearchParams(target.search), this._limits.params);
@@ -1056,6 +1057,7 @@ export class App {
     );
     server.maxRequestsPerSocket = 1000;
     endStalled(server);
+    markGated(server);
     return new Promise((resolve, reject) => {
       server.once('error', reject);
       server.listen(port, host, () => resolve(server));

@@ -115,7 +115,9 @@ test(`Shield passes nothing that Express reads as outside the schema (seed ${SEE
   const reached = {};
   try {
     const end = Date.now() + MS;
-    while (Date.now() < end) {
+    // a slow machine gets longer, for the check at the end
+    const enough = () => ['list', 'create', 'get'].every((handler) => reached[handler] > 20);
+    while (Date.now() < end || (!enough() && Date.now() < end + 20_000)) {
       const kind = random(4);
       const users = random(3) ? '/api/users' : change('/api/users');
       const request = [

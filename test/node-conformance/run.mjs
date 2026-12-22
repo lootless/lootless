@@ -10,9 +10,9 @@
 // The source is the release tarball from nodejs.org, checked against the release's SHASUMS256.txt; only lib/ and the
 // tests are extracted. LOOTLESS_NODE_SRC names a folder that holds them already.
 import { createHash } from 'node:crypto';
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { availableParallelism, tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -41,6 +41,18 @@ const SUITES = [
     preload: `import { guardVm } from ${JSON.stringify(pathToFileURL(path.join(HERE, '..', '..', 'src', 'codegen-refusal.js')).href)};\nguardVm(() => '');\n`,
     tests: /^test-vm-/,
   },
+  {
+    // the request gate wraps net.Server's emit and two of its options (src/start-gate.js): Node's server tests with it.
+    // report is what every app under lootless-start gets: it may change nothing
+    name: 'gate-report',
+    preload: `import { installGate } from ${JSON.stringify(pathToFileURL(path.join(HERE, '..', '..', 'src', 'start-gate.js')).href)};\ninstallGate({ mode: 'report', log() {} });\n`,
+    tests: /^test-(http2?|https)-/,
+  },
+  {
+    name: 'gate',
+    preload: `import { installGate } from ${JSON.stringify(pathToFileURL(path.join(HERE, '..', '..', 'src', 'start-gate.js')).href)};\ninstallGate({ mode: 'enforce', log() {} });\n`,
+    tests: /^test-(http2?|https)-/,
+  },
 ];
 
 async function fetchSource() {
@@ -61,18 +73,23 @@ async function fetchSource() {
   if (r.status !== 0) throw new Error('tar failed');
 }
 
-function run(dir, file, preload) {
+// Node's own runner gives each of these at once a number, for its temporary folder
+const AT_ONCE = Math.max(1, Math.min(4, availableParallelism()));
+function run(dir, file, preload, thread = 0) {
   const src = readFileSync(path.join(dir, file), 'utf8');
   const flags = (/^\/\/ Flags: (.*)$/m.exec(src)?.[1] ?? '').split(/\s+/).filter(Boolean);
   const args = [...flags, ...(preload ? [`--import=${preload}`] : []), file];
-  const r = spawnSync(process.execPath, args, { cwd: dir, encoding: 'utf8', timeout: 60_000 });
-  return { ok: r.status === 0, tail: (r.stderr || '').split('\n').filter((l) => l && !/^\s+at /.test(l)).slice(0, 4).join(' | ') };
+  return new Promise((resolve) => {
+    execFile(process.execPath, args, { cwd: dir, encoding: 'utf8', timeout: 60_000, killSignal: 'SIGKILL', maxBuffer: 64 * 2 ** 20, env: { ...process.env, TEST_THREAD_ID: String(thread), TEST_SERIAL_ID: String(thread) } }, (error, stdout, stderr) => resolve({ ok: !error, tail: tailOf(stderr) }));
+  });
 }
+const tailOf = (stderr) => (stderr || '').split('\n').filter((l) => l && !/^\s+at /.test(l)).slice(0, 4).join(' | ');
 
 await fetchSource();
 const expected = JSON.parse(readFileSync(path.join(HERE, 'expected.json'), 'utf8'));
 const dir = path.join(root, 'test', 'parallel');
 let failed = false;
+const passes = new Map(); // file → whether it passes without a wrapper, for suites that share files
 const emptyFile = path.join(cache, 'preload-empty.mjs');
 writeFileSync(emptyFile, '');
 const empty = pathToFileURL(emptyFile).href;
@@ -84,10 +101,19 @@ for (const suite of SUITES.filter((s) => !process.env.LOOTLESS_SUITE || s.name =
   const known = expected[suite.name] ?? {};
   const differences = [];
   let compared = 0;
-  for (const f of files) {
-    if (!run(dir, f, empty).ok) continue; // fails here without Lootless (platform, environment): not ours to judge
-    compared++;
-    const r = run(dir, f, preload);
+  const queue = [...files];
+  const again = [];
+  await Promise.all(Array.from({ length: AT_ONCE }, async (_, thread) => {
+    for (let f = queue.shift(); f !== undefined; f = queue.shift()) {
+      if (!passes.has(f)) passes.set(f, (await run(dir, f, empty, thread)).ok);
+      if (!passes.get(f)) continue; // fails here without Lootless (platform, environment): not ours to judge
+      compared++;
+      if (!(await run(dir, f, preload, thread)).ok) again.push(f);
+    }
+  }));
+  // a difference counts when it is there with nothing else running: some of these tests measure time
+  for (const f of again.sort()) {
+    const r = await run(dir, f, preload);
     if (!r.ok) differences.push([f, r.tail]);
   }
   const unexpected = differences.filter(([f]) => !Object.hasOwn(known, f));
