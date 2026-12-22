@@ -13,11 +13,11 @@ export const DENY = Object.freeze({
   // let a stored payload in a victim's cell hand data to an attacker's cell on the same shard (reproduced), and
   // locks.query() exposes lock names held by other cells.
   'node:worker_threads': ['Worker', 'BroadcastChannel', 'postMessageToThread', 'locks'], // nested workers: escape the cell's memory cap
-  'node:v8': ['setFlagsFromString', 'writeHeapSnapshot', 'getHeapSnapshot', 'setHeapSnapshotNearHeapLimit'], // process-wide V8 flags, heap dumps
+  'node:v8': ['setFlagsFromString', 'writeHeapSnapshot', 'getHeapSnapshot', 'setHeapSnapshotNearHeapLimit', 'setHeapProfileNearHeapLimit', 'startHeapProfile', 'startCpuProfile'], // process-wide V8 flags, heap dumps; profilers keep their samples outside the heap the cell is held to
   'node:os': ['setPriority', 'userInfo', 'networkInterfaces', 'hostname'], // changing host priority, exposing host info
   'node:trace_events': ['createTracing'],
   'node:inspector': ['Session', 'open', 'close', 'url', 'waitForDebugger'], // already blocked by the permission model; defense in depth
-  'node:sqlite': ['DatabaseSync', 'StatementSync', 'Session', 'backup'], // in-memory DB is off-heap memory the watchdog cannot see (300MB measured)
+  'node:sqlite': ['DatabaseSync', 'StatementSync', 'Database', 'Statement', 'Session', 'backup'], // in-memory DB is off-heap memory the watchdog cannot see (300MB measured)
   'node:wasi': ['WASI'],
   'node:cluster': ['fork', 'setupPrimary', 'setupMaster'],
   'node:module': ['register', 'registerHooks'],

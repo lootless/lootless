@@ -39,7 +39,14 @@ describe('[node flags] what a process needs, and nothing else', () => {
     assert.deepEqual(changed({ codeGeneration: true }), ['not --disallow-code-generation-from-strings']);
     assert.deepEqual(changed({ proto: true }), ['not --disable-proto=delete']);
     assert.deepEqual(changed({ sqlite: true }), ['not --no-experimental-sqlite']);
+    assert.deepEqual(changed({ webStorage: true }), ['not --no-experimental-webstorage']);
     assert.deepEqual(changed({ write: ['/nowhere/data'] }), ['--allow-fs-read=/nowhere/data', '--allow-fs-write=/nowhere/data']);
+  });
+
+  test('node:ffi, where Node has it, is off whatever is needed', () => {
+    const all = nodeFlags({ net: true, childProcess: true, worker: true, addons: true, codeGeneration: true, proto: true, sqlite: true, webStorage: true });
+    assert.equal(all.includes('--no-experimental-ffi'), process.allowedNodeEnvironmentFlags.has('--experimental-ffi'));
+    assert.equal(all.some((f) => f.startsWith('--allow-ffi')), false);
   });
 
   test('a path with * is refused: Node would take it for a wildcard', () => {
@@ -60,7 +67,7 @@ describe('[node flags] what a process needs, and nothing else', () => {
       for (const f of readdirSync(path.join(ROOT, dir))) {
         if (!/\.c?js$/.test(f) || f === 'node-flags.js') continue;
         const code = readFileSync(path.join(ROOT, dir, f), 'utf8').split('\n').filter((l) => !/^\s*(\/\/|\*)/.test(l)).join('\n');
-        if (/['"`]--(permission\b|allow-fs-|no-experimental-sqlite)/.test(code)) found.push(`${dir}/${f}`);
+        if (/['"`]--(permission\b|allow-fs-|no-experimental-(sqlite|ffi|webstorage))/.test(code)) found.push(`${dir}/${f}`);
       }
     }
     assert.deepEqual(found, []);
@@ -73,7 +80,7 @@ describe('[node flags] sandboxes', () => {
       const flags = sandboxFlags(kind, { read: ['/srv/handlers'], heapMb: 64 });
       const more = grants(flags).filter((f) => !f.startsWith('--allow-fs-read=') && f !== '--allow-net');
       assert.deepEqual(more, kind === 'shard' ? ['--allow-worker'] : [], kind);
-      for (const f of ['--permission', '--disable-sigusr1', '--no-experimental-sqlite']) assert.ok(flags.includes(f), `${kind}: ${f}`);
+      for (const f of ['--permission', '--disable-sigusr1', '--no-experimental-sqlite', '--no-experimental-webstorage']) assert.ok(flags.includes(f), `${kind}: ${f}`);
     }
   });
 
@@ -117,7 +124,7 @@ describe('[node flags] the app, from its policy', () => {
       assert.ok(some.includes('--allow-worker') && !some.includes('--allow-child-process'));
       assert.ok(some.some((f) => f.startsWith('--allow-fs-write=') && f.endsWith('data')));
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      rmSync(dir, { recursive: true, force: true, maxRetries: 10 });
     }
   });
 });
@@ -199,7 +206,7 @@ describe('[node flags] the key server', () => {
         await exited;
       }
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      rmSync(dir, { recursive: true, force: true, maxRetries: 10 });
     }
   });
 });

@@ -270,6 +270,45 @@ describe('[vm guard] under lootless-start', () => {
     }
   });
 
+  test('node:repl loads for a package in allow.vm only, however it is asked for', async () => {
+    const dir = project({
+      'node_modules/shell/package.json': '{"name":"shell","main":"index.js"}',
+      'node_modules/shell/index.js': "exports.load = () => typeof require('node:repl').start; exports.builtin = () => typeof process.getBuiltinModule('repl').start;",
+      'node_modules/shell/esm.mjs': "import { start } from 'node:repl'; export const kind = typeof start;",
+      'lootless.policy.json': { version: 1, allow: { vm: [{ package: 'shell', reason: 'an admin console on purpose' }] } },
+      'app.mjs': PROBE(`
+        const { Module } = await import('node:module');
+        const { getBuiltinModule } = await import('node:process');
+        const inside = require.resolve('shell');
+        const ways = {
+          require: () => require('repl'),
+          prefixed: () => require('node:repl'),
+          import: () => import('node:repl'),
+          builtin: () => process.getBuiltinModule('repl'),
+          builtinPrefixed: () => process.getBuiltinModule('node:repl'),
+          named: () => getBuiltinModule('node:repl'),
+          forgedParent: () => createRequire(inside)('node:repl'),
+          forgedLoad: () => Module._load('repl', { filename: inside, id: inside, paths: [] }),
+        };
+        const all = async (when) => {
+          for (const [name, f] of Object.entries(ways)) {
+            const got = await (async () => f())().then(() => 'loaded', (e) => (e.code === 'ERR_LOOTLESS_CODEGEN' ? 'refused' : e.message));
+            if (got !== 'refused') out[when + ' ' + name] = got;
+          }
+        };
+        await all('before');
+        out.shell = require('shell').load();
+        out.shellBuiltin = require('shell').builtin();
+        out.shellEsm = await import('shell/esm.mjs').then((m) => m.kind, (e) => e.message);
+        await all('after');`),
+    });
+    try {
+      assert.deepEqual(outOf(await start(dir, ['app.mjs'])), { shell: 'function', shellBuiltin: 'function', shellEsm: 'function' });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   // Node 22's internal/util takes another realm's global with vm.runInNewContext('this') when a web stream closes (a
   // fetch with a string body): Node's own fixed call passes, and the same source from the app is still the app's
   test('Node\'s own fixed vm calls pass: fetch sends a body', async () => {

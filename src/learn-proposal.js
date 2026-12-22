@@ -120,6 +120,9 @@ export function propose(uses, { root, policy = null }) {
         if (policy?.[use.kind]) continue;
         add(use.kind, '', use);
         break;
+      case 'ffi':
+        notes.push(`node:ffi opened ${use.value || 'the program itself'} (${where(use.from)}): lootless-start switches node:ffi off and no policy entry allows it; use a native addon, installed as a package`);
+        continue;
       case 'egress': {
         const dest = String(use.value).replace(/ \(udp\)$/, '');
         if (LOOPBACK.test(dest)) continue; // the app's own machine: allow it by name or address if the list needs it

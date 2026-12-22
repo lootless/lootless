@@ -162,6 +162,7 @@ const needs = policy ? policyNeeds(policy) : {
   codeGeneration: on.has('--allow-code-generation'),
   proto: on.has('--allow-proto'),
   sqlite: on.has('--allow-sqlite'),
+  webStorage: true,
 };
 let flags;
 try {

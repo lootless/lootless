@@ -269,6 +269,21 @@ describe('[lockdown] audit regressions', () => {
     assert.deepEqual(out, { number: 'refused', string: 'refused', valueOf: 'refused', flipping: 'refused', pidObject: 'refused' });
   });
 
+  test('Node 26: native code through node:ffi and modules from node:vfs are refused, and Temporal cannot be polluted', async () => {
+    const out = await runScript(`
+      import { lockdown } from ${SRC('lockdown.js')};
+      lockdown({ strict: true });
+      const r = async (f) => { try { await f(); return 'ran'; } catch (e) { return e.message.includes('lockdown') ? 'refused' : e.constructor.name; } };
+      console.log(JSON.stringify({
+        ffi: await r(() => import('node:ffi')),
+        ffiBuiltin: await r(() => process.getBuiltinModule('node:ffi')),
+        vfs: await r(() => import('node:vfs')),
+        temporal: typeof Temporal === 'undefined' ? null : [Temporal, ...Object.getOwnPropertyNames(Temporal).map((k) => Temporal[k].prototype).filter(Boolean)].filter(Object.isExtensible).length,
+      }));`);
+    assert.ok(out.temporal === null || out.temporal === 0, `${out.temporal} objects of Temporal take new properties`);
+    assert.deepEqual({ ...out, temporal: 0 }, { ffi: 'refused', ffiBuiltin: 'refused', vfs: 'refused', temporal: 0 });
+  });
+
   test('strings cannot become modules: Module._compile, late module hooks, cluster, execve', async () => {
     const dir2 = mkdtempSync(path.join(tmpdir(), 'lootless-cjs-'));
     writeFileSync(path.join(dir2, 'late.cjs'), 'module.exports = 41 + 1;');

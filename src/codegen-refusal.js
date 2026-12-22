@@ -9,7 +9,7 @@ import { guardWorkers, LAUNCH, writableDirs, inWritable } from './worker-guard.j
 import { isMainThread } from 'node:worker_threads';
 import { guardWorkerEgress } from './egress.js';
 import { installGate } from './start-gate.js';
-import { sealHooks, refuseWritableLoads, refuseCodeUrls } from './module-hooks.js';
+import { registerHooks, sealHooks, refuseWritableLoads, refuseCodeUrls } from './module-hooks.js';
 import { withHint, SEE, FIX_LINE } from './hints.js';
 import {
   ArrayIsArray,
@@ -329,6 +329,8 @@ function vmMessage(kind, file) {
   );
 }
 
+const REPL_REFUSED = withHint('[lootless] vm: a REPL (node:repl) evaluates what it reads as code with all of Node; refused', 'a package that starts one on purpose goes in allow.vm: "allow": { "vm": [{ "package": "<package>", "reason": "..." }] }', SEE.codegen);
+
 // Node's own calls of vm with a fixed source: Node 22's internal/util takes another realm's global with
 // runInNewContext('this') (web streams use it). Only these, from that module, are passed; a REPL is not one of them
 const NODE_FIXED = [['node:internal/util', 'this']];
@@ -438,7 +440,7 @@ export function guardVm(decide = null, options = {}) {
       }
     }
     if (trusted) return pass;
-    if (caller.repl) throw refuse(withHint(`[lootless] vm: a REPL (node:repl) evaluates what it reads as code with all of Node; refused`, `a package that starts one on purpose goes in allow.vm: "allow": { "vm": [{ "package": "<package>", "reason": "..." }] }`, SEE.codegen), fn);
+    if (caller.repl) throw refuse(REPL_REFUSED, fn);
     // what vm would take as a cache (a Buffer, a typed array, a DataView); anything else, vm refuses with its own error
     if (ArrayBufferIsView(cachedData)) throw refuse(withHint(`[lootless] vm: ${kind} with cachedData runs the code that cache was made from, which need not be the source checked; refused`, `compile without cachedData, or name the package in allow.vm`, SEE.codegen), fn);
     let spoof = trustedName(filename);
@@ -453,6 +455,35 @@ export function guardVm(decide = null, options = {}) {
     if (why !== '') throw refuse(why, fn);
     return pass;
   };
+  // Loading node:repl is what is checked, by name: until Node 24 it called vm as it loaded, and Node 26 no longer does,
+  // so the check above sees one only when it makes a context
+  const mayRepl = (file) => typeof file === 'string' && trustedFile(file) === true;
+  const isRepl = (id) => id === 'node:repl' || id === 'repl';
+  registerHooks({
+    resolve(specifier, context, next) {
+      if (isRepl(specifier)) {
+        // require: who calls, from the stack (createRequire and Module._load take any file name as the parent). An
+        // import: the module that holds it, as the loader knows it
+        let required = false;
+        const conditions = context.conditions;
+        for (let i = 0; conditions && i < conditions.length; i++) if (conditions[i] === 'require') required = true;
+        let file = null;
+        try {
+          file = required ? vmCaller(undefined).file : FileURLToPath(context.parentURL);
+        } catch {}
+        if (!mayRepl(file)) throw refuse(REPL_REFUSED, undefined);
+      }
+      return next(specifier, context);
+    },
+  });
+  const getBuiltin = process.getBuiltinModule;
+  const getBuiltinModule_ = {
+    getBuiltinModule(id) {
+      if (isRepl(id) && !mayRepl(vmCaller(getBuiltinModule_).file)) throw refuse(REPL_REFUSED, getBuiltinModule_);
+      return ReflectApply(getBuiltin, process, [id]);
+    },
+  }.getBuiltinModule;
+  ObjectDefineProperty(process, 'getBuiltinModule', { value: getBuiltinModule_, writable: true, enumerable: true, configurable: true });
   const loose = (value) => ({ value, writable: true, enumerable: true, configurable: true });
   const text = (code) => (code === undefined ? '' : `${code}`);
   // the functions that take a string and compile it as a script; where their options are
