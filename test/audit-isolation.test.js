@@ -312,12 +312,13 @@ describe('[audit] isolation, second round', () => {
     await withPool((iso) => iso.cells({ module: HANDLERS, shards: 1, timeoutMs: 500, log: () => {} }), async (run) => {
       await run('mallory', `${fs} const b = Buffer.alloc(1 << 20); setTimeout(() => { for (;;) try { fs.readSync(3, b); } catch {} }, 50); return 1`);
       await new Promise((resolve) => setTimeout(resolve, 150));
+      // The cell and the shard race for each message: until the cell wins one, alice is served as usual. Then the shard
+      // is deaf (shard_stalled), or goes by itself over what is missing: its sessions are quarantined either way.
       let r;
       const from = Date.now();
-      do r = await run('alice', 'return 1'); while (r.status && Date.now() - from < 12_000);
-      assert.deepEqual(r, { value: 1 });
-      // deaf (shard_stalled), or gone by itself over half a message: its sessions are quarantined either way
+      do r = await run('alice', 'return 1'); while ((r.status || !events.includes('shard_crashed')) && Date.now() - from < 20_000);
       assert.ok(events.includes('shard_crashed'));
+      assert.deepEqual(r, { value: 1 });
     }, (e) => events.push(e.type));
   });
 
