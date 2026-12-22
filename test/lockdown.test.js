@@ -128,13 +128,19 @@ describe('[lockdown] the default under lootless-start refuses every attack, enfo
   let app;
   before(async () => { app = await launch('default', { underStart: true }); });
   after(() => app.close());
-  for (const name of ['new Function', 'eval', 'indirect eval', 'constructor.constructor chain', 'AsyncFunction constructor', 'import of a data: URL', 'prototype pollution', 'process.binding']) {
+  for (const name of ['new Function', 'eval', 'indirect eval', 'constructor.constructor chain', 'AsyncFunction constructor', 'import of a data: URL', 'process.binding']) {
     test(`${name}: refused`, async () => {
       const { r, ran } = await ATTACKS[name](app);
       assert.ok(!ran, 'the payload must not run');
       assert.equal(r.status, 500);
     });
   }
+  test('prototype pollution: __proto__ is a name like any other there, so a merge puts it on the object itself', async () => {
+    const { r, ran } = await ATTACKS['prototype pollution'](app);
+    assert.ok(!ran, 'the prototype must not change');
+    assert.equal(r.status, 200);
+    assert.deepEqual((await app.request('GET', '/am-i-admin')).json, { value: 'false' });
+  });
 });
 
 describe('[lockdown] development reports instead of refusing', () => {
@@ -211,7 +217,7 @@ test('[lockdown] lootless-start runs the app under the permission model and hard
       readBackAllowed: 'allowed', // a directory the app writes, it reads back (it could not)
       eval: 'ERR_LOOTLESS_CODEGEN', // refused by V8's flag, with the message of src/preload.js
       newFunction: 'ERR_LOOTLESS_CODEGEN',
-      proto: 'ERR_PROTO_ACCESS',
+      proto: 'no accessor',
       permission: true,
     });
     assert.ok(!existsSync(fileURLToPath(new URL('./fixtures/webshell.js', import.meta.url))));

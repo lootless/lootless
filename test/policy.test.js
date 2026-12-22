@@ -944,3 +944,37 @@ describe('[policy] a CommonJS app requiring an allowed CommonJS package (Node 22
     }
   });
 });
+
+describe('[policy] every process and every request of the app', () => {
+  test('a process the app forks (cluster) is held to the policy from its first line, as the first one is', async () => {
+    const dir = project({
+      'lootless.policy.json': { version: 1, allow: { childProcess: { reason: 'cluster workers' } } },
+      'app.mjs': `import cluster from 'node:cluster'; import vm from 'node:vm';
+        const run = () => { try { vm.runInThisContext('1 + 1'); return 'ran'; } catch (e) { return e.code; } };
+        if (cluster.isPrimary) { console.log('first', run()); cluster.fork().on('exit', (code) => process.exit(code)); } else { console.log('forked', run()); process.exit(0); }`,
+    });
+    try {
+      const { code, out, err } = await runStart([path.join(dir, 'app.mjs')]);
+      assert.equal(code, 0, err);
+      assert.deepEqual(out.trim().split(/\r?\n/), ['first ERR_LOOTLESS_CODEGEN', 'forked ERR_LOOTLESS_CODEGEN']);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('a request header of any name is served', async () => {
+    const dir = project({
+      'app.mjs': `import http from 'node:http';
+        const s = http.createServer((req, res) => res.end(String(req.headers.host))).listen(0, () => {
+          http.get({ port: s.address().port, headers: ['Host', 'a', '__proto__', 'x', 'constructor', 'y'] }, (res) => { console.log(res.statusCode, ({}).x === undefined); process.exit(0); });
+        });`,
+    });
+    try {
+      const { code, out, err } = await runStart([path.join(dir, 'app.mjs')]);
+      assert.equal(code, 0, err);
+      assert.equal(out.trim(), '200 true');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
