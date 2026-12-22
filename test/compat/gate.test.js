@@ -29,7 +29,10 @@ test('express, fastify, and socket.io behind the request gate', { timeout: 30_00
   const f = fastify();
   f.all('/*', async (req) => show(req));
   await f.listen({ port: 0, host: '127.0.0.1' });
-  const s = http.createServer((req, res) => res.end(JSON.stringify(show(req))));
+  const s = http.createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify(show(req)));
+  });
   const io = new Server(s);
   const servers = { express: e.listen(0), fastify: f.server, 'socket.io': s.listen(0) };
   await Promise.all(Object.values(servers).map((x) => x.listening || new Promise((r) => x.once('listening', r))));

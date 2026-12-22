@@ -22,7 +22,7 @@ async function serve(kind, { gate, allow = {}, args = [], env = {} } = {}, use) 
   writeFileSync(path.join(dir, 'package-lock.json'), '{}');
   if (gate) writeFileSync(path.join(dir, 'lootless.policy.json'), JSON.stringify({ version: 1, allow, gate }));
   const child = spawn(process.execPath, [START, ...args, path.join(dir, 'server.mjs'), kind], { stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, ...env } });
-  const gone = new Promise((r) => child.once('exit', r));
+  const gone = new Promise((r) => child.once('close', r));
   let err = '';
   child.stderr.setEncoding('utf8').on('data', (c) => { err += c; });
   try {
@@ -32,7 +32,7 @@ async function serve(kind, { gate, allow = {}, args = [], env = {} } = {}, use) 
     });
     await use(port, () => err.split('\n').filter((l) => l.includes('request gate')));
   } finally {
-    child.kill('SIGKILL');
+    child.kill(); // SIGTERM, which lootless-start passes on: killed outright, it would leave the app running
     await gone;
     rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
   }

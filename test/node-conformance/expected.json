@@ -15,6 +15,7 @@
   },
   "gate-report": {},
   "gate": {
+    "test-http-header-value-relaxed.js": "The test starts a server with httpValidation: 'insecure' and sends it Transfer-Encoding: chunked twice (its other checks pass, 'relaxed' among them). The gate in enforce mode keeps the parser strict, by design (gate.except lenient-parser lifts it).",
     "test-http-insecure-parser-per-stream.js": "The test starts a server with insecureHTTPParser: true. The gate in enforce mode keeps the parser strict, by design (gate.except lenient-parser lifts it).",
     "test-http-insecure-parser.js": "The test runs with --insecure-http-parser. The gate in enforce mode keeps a server's parser strict, by design (gate.except lenient-parser lifts it).",
     "test-http-transfer-encoding-repeated-chunked.js": "The test sends Transfer-Encoding: chunkedchunked, which Node hands to the app before it answers 400. The gate answers 400 before the app sees it, by design.",
