@@ -33,6 +33,7 @@ The project is the outermost folder above the app with a `package.json` and `nod
     "egressMetadata": { "reason": "the AWS SDK takes credentials from the instance role" }
   },
   "gate": { "mode": "enforce" },
+  "nodeAdvisories": { "mode": "enforce" },
   "check": {
     "ignore": [{ "rule": "dynamic-load", "path": "src/i18n/**", "reason": "locales from a fixed list" }]
   }
@@ -83,6 +84,30 @@ The headers taken out are `X-Original-URL`, `X-Rewrite-URL`, `X-HTTP-Method-Over
 A letter or digit that is encoded for no reason (`/%61dmin`) is said in both modes and refused in neither: the app reads `/admin`, and a rule in front of it that compares text does not.
 
 What it does not do: headers after a body (`req.trailers`) and what `shouldUpgradeCallback` is given are not checked. It reads what Node has parsed, not the bytes, so it does not replace a proxy that parses requests strictly, and it does not limit rates, sizes, or times. It checks requests; it is not a barrier against code already running in the app.
+
+## The Node version: `nodeAdvisories`
+
+Lootless stands on Node's HTTP parser, TLS, `JSON.parse`, and permission model, and cannot make up for a hole in them. `JSON.parse` in Node 26 before 26.15.1 (CVE-2026-143945) let whoever sends JSON run code on the server, with Shield in front or not: Shield parses the body too. The fix for that is another Node.
+
+`lootless-start` compares the running Node with the known vulnerabilities of its release line and says on stderr how many there are, the worst of them, and the version that has them all fixed. A production app says the same in its log when it starts listening (with the other [host checks](ISOLATION.md)), also under plain `node`. A line whose support has ended is said too.
+
+```json
+{
+  "version": 1,
+  "nodeAdvisories": {
+    "mode": "enforce",
+    "except": [{ "cve": "CVE-2026-21713", "reason": "the app verifies no HMAC with Web Crypto" }]
+  }
+}
+```
+
+| `mode` | |
+|---|---|
+| `report` (the default) | The app starts, and the vulnerabilities are said. |
+| `enforce` | `lootless-start` does not start the app on a Node with a known vulnerability that is not in `except`. A line out of support is reported only, so that no app stops starting because a day has passed. |
+| `off` | Nothing is said; needs a `reason`. |
+
+The list ([`src/node-advisories.json`](../src/node-advisories.json)) comes from the Node project's changelogs, its list of vulnerabilities, and its security announcements, and is as old as the version of Lootless you run: nothing is fetched. A vulnerability published later is not in it, so silence does not mean that a Node is safe; watch [Node's announcements](https://nodejs.org/en/blog/vulnerability) and update both. It goes by the version number: a distribution's Node with fixes added under an old number is reported all the same (name them in `except`), and every earlier version of a line counts as affected.
 
 ## Templates compiled ahead of time: `lootless-build`
 

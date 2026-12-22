@@ -21,6 +21,7 @@
 //       "egressMetadata": { "reason": "the AWS SDK takes credentials from the instance role" }
 //     },
 //     "gate": { "mode": "enforce", "except": [{ "rule": "encoded-separator", "reason": "project paths hold %2F" }] },
+//     "nodeAdvisories": { "mode": "enforce" },
 //     "check": {
 //       "ignore": [{ "rule": "dynamic-load", "path": "src/i18n/**", "reason": "locales from a fixed list" }]
 //     }
@@ -43,6 +44,7 @@ import { ConfigError, didYouMean } from './errors.js';
 import { parseEgressEntry } from './egress-entry.js';
 import { GATE_MODES, GATE_RULES } from './start-gate.js';
 import { headerKind } from './request-gate.js';
+import { ADVISORY_MODES } from './node-version.js';
 
 export const POLICY_FILE = 'lootless.policy.json';
 const PACKAGE_NAME = /^(@[a-z0-9][\w.-]*\/)?[a-z0-9][\w.-]*$/;
@@ -296,12 +298,14 @@ export function loadPolicy(file, { entry } = {}) {
     });
 
   if (guard(() => object(raw, ''), null) === null) finish();
-  only(raw, '', ['$schema', 'version', 'allow', 'gate', 'check']);
+  only(raw, '', ['$schema', 'version', 'allow', 'gate', 'nodeAdvisories', 'check']);
   if (raw.version !== 1) note('version', 'must be 1', '"version": 1');
   const allow = section(() => object(raw.allow ?? {}, 'allow')) ?? {};
   only(allow, 'allow', ['write', 'read', 'addons', 'codeGeneration', 'codeGenerationEverywhere', 'vm', 'childProcess', 'worker', 'proto', 'sqlite', 'egress', 'egressMetadata']);
   const gate = section(() => object(raw.gate ?? {}, 'gate')) ?? {};
   only(gate, 'gate', ['mode', 'except', 'reason']);
+  const advisories = section(() => object(raw.nodeAdvisories ?? {}, 'nodeAdvisories')) ?? {};
+  only(advisories, 'nodeAdvisories', ['mode', 'except', 'reason']);
   const check = section(() => object(raw.check ?? {}, 'check')) ?? {};
   only(check, 'check', ['ignore']);
 
@@ -348,6 +352,19 @@ export function loadPolicy(file, { entry } = {}) {
       });
       return { mode, except: except.filter((e) => e.rule).map((e) => e.rule), headers: except.filter((e) => e.header).map((e) => e.header) };
     }) ?? { mode: 'enforce', except: [], headers: [] },
+    // known vulnerabilities of the running Node (src/node-version.js)
+    nodeAdvisories: section(() => {
+      const mode = advisories.mode ?? 'report';
+      if (!ADVISORY_MODES.includes(mode)) fail('nodeAdvisories.mode', `must be ${ADVISORY_MODES.map((m) => `"${m}"`).join(', ')}`, '"mode": "enforce"');
+      if (mode === 'off') reason(advisories, 'nodeAdvisories');
+      const except = list(advisories.except, 'nodeAdvisories.except', (e, w) => {
+        only(e, w, ['cve', 'reason']);
+        if (typeof e.cve !== 'string' || !/^CVE-\d{4}-\d{4,}$/.test(e.cve)) fail(w, 'needs a "cve"', '"cve": "CVE-2026-12345"');
+        reason(e, w);
+        return e.cve;
+      });
+      return { mode, except };
+    }) ?? { mode: 'enforce', except: [] },
     ignore: section(() => list(check.ignore, 'check.ignore', (e, w) => {
       only(e, w, ['rule', 'path', 'reason']);
       if (typeof e.rule !== 'string' || !/^[a-z-]+$/.test(e.rule)) fail(w, 'needs a "rule" (a lootless-check rule name)', '"rule": the rule name lootless-check printed, such as "eval"');

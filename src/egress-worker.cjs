@@ -15,6 +15,7 @@ const SEE = Object.freeze({
   lockdown: `${DOCS}LOCKDOWN.md#lockdown-refuse-the-usual-steps-from-a-bug-to-code-execution`,
   policy: `${DOCS}LOCKDOWN.md#the-policy-file-lootlesspolicyjson`,
   codegen: `${DOCS}LOCKDOWN.md#code-generation-for-named-packages-lootlesscodegenlock`,
+  node: `${DOCS}LOCKDOWN.md#the-node-version-nodeadvisories`,
   gate: `${DOCS}LOCKDOWN.md#requests-checked-before-the-app-gate`,
   templates: `${DOCS}LOCKDOWN.md#templates-compiled-at-run-time-createtemplates`,
   schemas: `https://github.com/lootless/lootless#schemas-s`,

@@ -510,18 +510,18 @@ export interface AppOptions<U = unknown> {
    * unguessable one (the key or `values`) with a 500. On outside test; `false` turns it off.
    */
   secrets?: boolean | { values?: readonly (string | Buffer)[]; env?: boolean; block?: boolean };
-  /** Log host findings (root, writable code, inspector, no permission model) when listening. Default: on in production. */
+  /** Log host findings (root, writable code, inspector, no permission model, a Node with known vulnerabilities) when listening. Default: on in production. */
   hostChecks?: boolean;
 }
 
 export interface HostFinding {
-  check: 'root' | 'writable_code' | 'inspector' | 'permission_model';
+  check: 'root' | 'writable_code' | 'inspector' | 'sigusr1' | 'permission_model' | 'node_version';
   level: 'warn' | 'info';
   message: string;
 }
 
 /** What this process can do on its machine that would turn a bug in Node into a full compromise. */
-export declare function hostChecks(options?: { entry?: string | null; execArgv?: readonly string[]; nodeOptions?: string; getuid?: (() => number) | null; permission?: unknown }): HostFinding[];
+export declare function hostChecks(options?: { entry?: string | null; execArgv?: readonly string[]; nodeOptions?: string; getuid?: (() => number) | null; permission?: unknown; version?: string; advisories?: { mode?: 'report' | 'enforce' | 'off'; except?: readonly string[] } }): HostFinding[];
 
 export interface EgressOptions {
   /**
