@@ -7,6 +7,7 @@ import { validate, toSchema, ValidationError, Schema, s } from './validate.js';
 import { Cookies } from './cookies.js';
 import { applySecurityHeaders, buildCsp, PROTECTED_HEADERS } from './headers.js';
 import { Refusal, checkFraming, parseTarget, dropInternalHeaders } from './request-gate.js';
+import { GATED } from './start-gate.js';
 import { readBody, parseBody, paramsToObject } from './body.js';
 import { parseBoundary, parseMultipart, UPLOAD_TYPES } from './multipart.js';
 import { compileCors, applyCors, isAllowedOrigin } from './cors.js';
@@ -1054,6 +1055,7 @@ export class App {
       { requestTimeout: 30_000, headersTimeout: 10_000, maxHeaderSize: 16 * 1024, keepAliveTimeout: 5_000 },
       this.handle,
     );
+    Object.defineProperty(server, GATED, { value: true });
     server.maxRequestsPerSocket = 1000;
     endStalled(server);
     return new Promise((resolve, reject) => {

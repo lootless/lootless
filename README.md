@@ -150,6 +150,7 @@ Most remote code execution in Node apps passes through one of a few steps: a str
 ```sh
 npx lootless-start --learn app.js     # writes lootless.policy.proposed.json, to review
 npx lootless-start app.js             # enforced
+npx lootless-start --gate enforce app.js  # without a policy: requests with two readings get a 400 before any framework sees them
 npx lootless-check src                # in CI
 ```
 

@@ -65,6 +65,8 @@ Run the app and its tests in development, and read what lockdown reports. In the
 npx lootless-start app.js
 ```
 
+It also checks each request before the framework sees it, and says on stderr which ones have two readings or carry forged internal headers. It only reports until the policy says `"gate": { "mode": "enforce" }` ([what it checks](LOCKDOWN.md#requests-checked-before-the-app-gate)).
+
 In development, most apps meet a refusal right away. Each one names what the app needs. A template engine that compiles at run time, for example:
 
 ```

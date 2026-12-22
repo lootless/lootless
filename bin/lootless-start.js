@@ -19,6 +19,8 @@
 //   --allow-proto              the __proto__ accessor (old libraries)
 //   --allow-sqlite             node:sqlite, which the permission model does not reach: it reads and writes any file the
 //                              user may, whatever --allow-write says
+//   --gate <mode>              requests with two readings and forged internal headers, checked before the app sees them
+//                              (src/start-gate.js): report (the default: said on stderr), enforce (refused), or off
 //
 // With a policy, packages in allow.codeGeneration, and any caller of vm, compile only code recorded in
 // lootless.codegen.lock (src/codegen-lock.js); one more option:
@@ -41,6 +43,7 @@ import { fileURLToPath } from 'node:url';
 import { projectRoot, isTop } from '../src/project.js';
 import { findPolicy, loadPolicy, strayPolicy } from '../src/policy.js';
 import { LOCK_FILE, SOURCES_DIR, readLock, lockText, hashCanonical, sourceText } from '../src/codegen-lock.js';
+import { GATE_MODES } from '../src/start-gate.js';
 import { propose } from '../src/learn-proposal.js';
 
 // node-gyp-build and detect-libc read these to choose a prebuilt binary, and fail when they cannot (permission errors
@@ -51,7 +54,7 @@ const fail = (message) => {
   process.stderr.write(`[lootless-start] ${message}\n`);
   process.exit(2);
 };
-const usage = () => fail('usage: lootless-start [--learn] [--codegen record|report|enforce] [--root dir] [--allow-write dir] [--allow-read path] [--allow-child-process] [--allow-worker] [--allow-addons] [--allow-code-generation] [--allow-proto] [--allow-sqlite] app.js [args...]');
+const usage = () => fail('usage: lootless-start [--learn] [--codegen record|report|enforce] [--root dir] [--allow-write dir] [--allow-read path] [--allow-child-process] [--allow-worker] [--allow-addons] [--allow-code-generation] [--allow-proto] [--allow-sqlite] [--gate report|enforce|off] app.js [args...]');
 
 const argv = process.argv.slice(2);
 const writes = [];
@@ -60,6 +63,7 @@ const on = new Set();
 let rootOption = null;
 let codegen = null;
 let learn = false;
+let gate = null;
 let i = 0;
 for (; i < argv.length; i++) {
   const a = argv[i];
@@ -72,6 +76,9 @@ for (; i < argv.length; i++) {
   } else if (a === '--codegen') {
     codegen = argv[++i];
     if (!['record', 'report', 'enforce'].includes(codegen)) fail('--codegen: record, report, or enforce');
+  } else if (a === '--gate') {
+    gate = argv[++i];
+    if (!GATE_MODES.includes(gate)) fail(`--gate: ${GATE_MODES.join(', ')}`);
   } else if (a === '--learn') learn = true;
   else if (FLAGS.has(a)) on.add(a);
   else if (a.startsWith('--')) usage();
@@ -86,7 +93,7 @@ const mainAsGiven = realpathSync(entry);
 // --learn: the app runs without the permission model and V8's refusal, and what it uses becomes a proposed policy
 if (learn) {
   if (/^production$/i.test(String(process.env.NODE_ENV ?? '').trim())) fail('--learn runs the app unprotected, to see what it uses: not with NODE_ENV=production (learn from your tests, in development or CI)');
-  if (codegen || on.size || writes.length || reads.length) fail('--learn takes no other option but --root: it learns what the app needs');
+  if (codegen || gate || on.size || writes.length || reads.length) fail('--learn takes no other option but --root: it learns what the app needs');
 }
 
 // With a policy file, it is the only source of exceptions: the options above would widen it out of review
@@ -96,8 +103,8 @@ const stray = policyFile ? null : strayPolicy(main);
 if (stray) fail(`${stray} is not at the project root (${projectRoot(main)}), so it would be ignored; put it next to the project's lockfile, or pass --root with the folder that holds both`);
 let policy = null;
 if (policyFile) {
-  const opened = [...on, ...(writes.length ? ['--allow-write'] : []), ...(reads.length ? ['--allow-read'] : []), ...(rootOption ? ['--root'] : [])];
-  if (opened.length) fail(`${opened.join(', ')}: ${policyFile} is this app's policy; declare what it needs there (allow.*), with a reason`);
+  const opened = [...on, ...(writes.length ? ['--allow-write'] : []), ...(reads.length ? ['--allow-read'] : []), ...(rootOption ? ['--root'] : []), ...(gate ? ['--gate'] : [])];
+  if (opened.length) fail(`${opened.join(', ')}: ${policyFile} is this app's policy; declare what it needs there (allow.*, gate), with a reason`);
   try {
     policy = loadPolicy(policyFile, { entry: main });
   } catch (e) {
@@ -183,6 +190,9 @@ const env = { ...process.env, LOOTLESS_WRITABLE: forms(writes).join(path.delimit
 // lockdown() reads the policy too (native addons only from the packages it names)
 if (policy) env.LOOTLESS_POLICY = policy.file;
 else delete env.LOOTLESS_POLICY;
+// the request gate (src/start-gate.js): with a policy, from its gate section
+if (policy) delete env.LOOTLESS_GATE;
+else env.LOOTLESS_GATE = gate ?? 'report';
 env.LOOTLESS_PRELOAD = '1';
 // V8's compiled code, cached in files that Node checks against a module's source by length and checksum only: whoever
 // can write one runs code in place of that module. Off, whatever folder it would be in (module.enableCompileCache()
@@ -233,7 +243,7 @@ function nodeOptions(text) {
 if (learn) {
   flags.length = 0;
   flags.push('--disable-sigusr1', `--import=${new URL('../src/learn.js', import.meta.url).href}`);
-  for (const k of ['LOOTLESS_PRELOAD', 'LOOTLESS_POLICY', 'LOOTLESS_WRITABLE', 'LOOTLESS_CODEGEN']) delete env[k];
+  for (const k of ['LOOTLESS_PRELOAD', 'LOOTLESS_POLICY', 'LOOTLESS_WRITABLE', 'LOOTLESS_CODEGEN', 'LOOTLESS_GATE']) delete env[k];
   env.LOOTLESS_LEARN_FD = '3';
   env.LOOTLESS_LEARN_KEY = recordKey;
   env.LOOTLESS_LEARN_ROOT = realpathSync.native(root);

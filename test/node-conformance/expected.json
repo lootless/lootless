@@ -12,5 +12,12 @@
     "test-vm-codegen.js": "The test turns strings into code inside new contexts. The vm guard makes every new context refuse that, by design (its Function works from anywhere); packages in allow.vm are exempt.",
     "test-vm-createcacheddata.js": "The test compiles with cachedData. The vm guard refuses a cache from a caller that is not in allow.vm, by design: V8 checks a code cache against the source's length only, so a cache made from other code of that length would run instead of the source the lock checked.",
     "test-vm-module-cached-data.js": "The test compiles with cachedData. The vm guard refuses a cache from a caller that is not in allow.vm, by design: V8 checks a code cache against the source's length only, so a cache made from other code of that length would run instead of the source the lock checked."
+  },
+  "gate-report": {},
+  "gate": {
+    "test-http-insecure-parser-per-stream.js": "The test starts a server with insecureHTTPParser: true. The gate in enforce mode keeps the parser strict, by design (gate.except lenient-parser lifts it).",
+    "test-http-insecure-parser.js": "The test runs with --insecure-http-parser. The gate in enforce mode keeps a server's parser strict, by design (gate.except lenient-parser lifts it).",
+    "test-http-transfer-encoding-repeated-chunked.js": "The test sends Transfer-Encoding: chunkedchunked, which Node hands to the app before it answers 400. The gate answers 400 before the app sees it, by design.",
+    "test-https-insecure-parse-per-stream.js": "The test starts a server with insecureHTTPParser: true. The gate in enforce mode keeps the parser strict, by design (gate.except lenient-parser lifts it)."
   }
 }

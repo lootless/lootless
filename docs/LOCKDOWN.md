@@ -32,6 +32,7 @@ The project is the outermost folder above the app with a `package.json` and `nod
     "egress":       [{ "to": "api.stripe.com:443", "reason": "payments" }, { "to": "10.0.0.0/8:5432", "reason": "the database" }],
     "egressMetadata": { "reason": "the AWS SDK takes credentials from the instance role" }
   },
+  "gate": { "mode": "enforce" },
   "check": {
     "ignore": [{ "rule": "dynamic-load", "path": "src/i18n/**", "reason": "locales from a fixed list" }]
   }
@@ -41,6 +42,47 @@ The project is the outermost folder above the app with a `package.json` and `nod
 `node:sqlite` is switched off unless `allow.sqlite` (without a policy, `--allow-sqlite`) turns it on: Node's permission model does not reach it, so SQL (`ATTACH`, `VACUUM INTO`) reads and writes any file the app's user may, whatever `read` and `write` say. An app that uses it relies on file permissions and a read-only file system for that, and must not let input into SQL text.
 
 The policy is read from the project root only. One in a folder between the app and the project root (a workspace package, an app below the repository's lockfile) stops the app instead of being ignored: move it next to the lockfile, or pass `--root`. Unknown keys, a missing reason, and paths that do not exist stop the app before it starts, naming the field. Paths are compared by their canonical names (case and Windows short names resolved). A write path may not hold code: the project root, `package.json`, `node_modules`, the entry file or a folder above it, a module file, or a package (a folder with a `package.json` or `node_modules`, up to four levels down); and no module loads from a folder the app may write. Native addons load only from the packages under `allow.addons`, from the app's first line: the package installed for the project (`node_modules/<name>`, or pnpm's store entry for it), not a copy bundled inside another package. `allow.worker` lets the app start worker threads (`createTemplates` needs it). Their code must be a file, as for other modules: a worker from a string (`eval: true`), from a `data:` or `http:` URL, or from a directory the app may write is refused from the app's first line. A worker runs under the same flags, so `execArgv` is refused: Node starts a worker given `execArgv` of its own (even `[]`) without the permission model and without the preload, by design, since `--allow-worker` trusts the code that creates workers. A worker's `env` is the one the app passes, with lootless-start's values put back, and it is always enforced.
+
+## Requests, checked before the app: `gate`
+
+Under `lootless-start`, every HTTP request is checked before the app's own code sees it, whatever framework the app uses and without a change to it: `http`, `https`, and `http2` servers, WebSocket upgrades, and `Expect: 100-continue`. These are the checks [Shield](SHIELD.md) and `createApp` make, from the same code.
+
+```json
+{
+  "version": 1,
+  "gate": {
+    "mode": "enforce",
+    "except": [
+      { "rule": "encoded-separator", "reason": "project paths hold %2F" },
+      { "header": "x-http-method-override", "reason": "old clients can only POST" }
+    ]
+  }
+}
+```
+
+| `mode` | |
+|---|---|
+| `report` (the default) | Nothing changes for the app. What `enforce` would refuse is said on stderr: the first of a kind at once, then at most one line in ten seconds with a count, without query strings. |
+| `enforce` | A request with two readings gets a 400 and does not reach the app. Headers only a framework or a proxy sets are taken out. Node's HTTP parser stays strict. |
+| `off` | No checks; needs a `reason`. |
+
+Start with `report`, read what it says under real traffic, then set `enforce`. Without a policy file, `lootless-start --gate enforce app.js` does the same.
+
+| Rule | What it refuses |
+|---|---|
+| `framing` | `Content-Length` with `Transfer-Encoding`, or either in an unusual form. It takes no exception. |
+| `target` | A request target that is not a path (`GET http://other/`) |
+| `fragment` | `#` in a request target |
+| `encoded-separator` | `%2f`, `%5c`, `\`, or `%00` in the path. With an exception, `..` between encoded separators is still refused. |
+| `dot-segment`, `empty-segment` | `.`, `..` (encoded too), `..;x`, and `//` |
+| `encoding`, `control-character` | `%` sequences that are not UTF-8, and control characters |
+| `lenient-parser` | `insecureHTTPParser: true`, `httpValidation: 'insecure'`, and `--insecure-http-parser`: `enforce` ignores them |
+
+The headers taken out are `X-Original-URL`, `X-Rewrite-URL`, `X-HTTP-Method-Override` and its other names, `X-Middleware-*`, `X-Invoke-*`, `X-Matched-Path`, and `X-Now-*`, in any spelling read as the same name (`X_Original_URL`). If a proxy you run sets one of them for the app, name it in `except`. `X-Nextjs-*` and `X-Middleware-Prefetch` stay, since Next.js's own code in the browser sends them. `X-Forwarded-*` and the like stay too: the gate cannot know whether a proxy is in front.
+
+A letter or digit that is encoded for no reason (`/%61dmin`) is said in both modes and refused in neither: the app reads `/admin`, and a rule in front of it that compares text does not.
+
+What it does not do: it reads what Node has parsed, not the bytes, so it does not replace a proxy that parses requests strictly, and it does not limit rates, sizes, or times. It checks requests; it is not a barrier against code already running in the app.
 
 ## Templates compiled ahead of time: `lootless-build`
 

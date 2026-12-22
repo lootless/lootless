@@ -42,7 +42,7 @@ const pathResolve = path.resolve;
 const DELIMITER = path.delimiter;
 
 // what lootless-start gave this thread, before any app code ran (a worker's own copy comes from its parent's guard)
-export const LAUNCH = Object.freeze({ policy: process.env.LOOTLESS_POLICY || '', writable: process.env.LOOTLESS_WRITABLE || '', nodeOptions: process.env.NODE_OPTIONS || '', started: process.permission !== undefined });
+export const LAUNCH = Object.freeze({ policy: process.env.LOOTLESS_POLICY || '', writable: process.env.LOOTLESS_WRITABLE || '', nodeOptions: process.env.NODE_OPTIONS || '', gate: process.env.LOOTLESS_GATE || '', started: process.permission !== undefined });
 // Under lootless-start, NODE_OPTIONS too: Node reads a worker's from its env, and --import data:... or --require there
 // is code from a string, or from a folder the app may write, before the worker's first guard. And the compile cache
 // (see bin/lootless-start.js).
@@ -145,6 +145,7 @@ export function guardWorkers({ mode = 'enforce', log = null, preloaded = false }
     }
     if (LAUNCH.policy) out.LOOTLESS_POLICY = LAUNCH.policy;
     if (LAUNCH.writable) out.LOOTLESS_WRITABLE = LAUNCH.writable;
+    if (LAUNCH.gate) out.LOOTLESS_GATE = LAUNCH.gate;
     const egress = carried();
     if (egress) out.LOOTLESS_EGRESS = egress.options;
     return out;

@@ -8,6 +8,7 @@
 import { guardWorkers, LAUNCH, writableDirs, inWritable } from './worker-guard.js';
 import { isMainThread } from 'node:worker_threads';
 import { guardWorkerEgress } from './egress.js';
+import { installGate } from './start-gate.js';
 import { sealHooks, refuseWritableLoads, refuseCodeUrls } from './module-hooks.js';
 import { withHint, SEE, FIX_LINE } from './hints.js';
 import {
@@ -663,5 +664,6 @@ if (preloaded && !LAUNCH.policy) {
   if (!isMainThread) guardWorkerEgress(process.env.LOOTLESS_EGRESS || '');
   delete process.env.LOOTLESS_EGRESS;
   refuseWritableLoads(writableDirs(), inWritable, FileURLToPath);
+  installGate({ mode: LAUNCH.gate || 'report' });
   sealHooks();
 }

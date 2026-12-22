@@ -21,6 +21,7 @@ import http from 'node:http';
 import { onSocketClose, endStalled } from './socket-close.js';
 import { eventSink } from './events.js';
 import { Refusal, checkFraming, parseTarget, headerKind, isPlainName } from './request-gate.js';
+import { GATED } from './start-gate.js';
 import { ShieldRoutes } from './shield-routes.js';
 import { ValidationError } from './validate.js';
 import { RateLimiter, positiveInt, checkKeys, normalizeIp, rateKey } from './ratelimit.js';
@@ -689,6 +690,7 @@ export class Shield {
   /** Create an http.Server running this shield, with slow-client timeouts set. */
   createServer() {
     const server = http.createServer({ requestTimeout: this.#o.requestTimeout, headersTimeout: this.#o.headersTimeout }, this.handle);
+    Object.defineProperty(server, GATED, { value: true });
     endStalled(server);
     server.on('upgrade', async (req, socket) => {
       // Node has taken its own listeners off this socket: without one, a client that resets the connection ends the process
