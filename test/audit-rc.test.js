@@ -222,7 +222,9 @@ describe('[audit-rc] the policy and lootless-start', () => {
   test('permission options in NODE_OPTIONS are ignored however they are written (quotes, _)', () => {
     const dir = project({ 'app.mjs': "import { execFileSync } from 'node:child_process'; let c; try { execFileSync(process.execPath, ['-e', '0']); c = 'SPAWNED'; } catch (e) { c = e.code; } console.log(JSON.stringify({ c, addons: process.permission.has('addon') }));" });
     try {
-      const r = start(dir, ['app.mjs'], { NODE_OPTIONS: '"--allow-child-process" --allow_addons "--no-warnings"' });
+      // Node 26 itself refuses such options without --permission, for lootless-start as for any program
+      const running = process.allowedNodeEnvironmentFlags.has('--allow-net') ? '--permission "--allow-fs-read=*" ' : '';
+      const r = start(dir, ['app.mjs'], { NODE_OPTIONS: running + '"--allow-child-process" --allow_addons "--no-warnings"' });
       assert.deepEqual(lastJson(r), { c: 'ERR_ACCESS_DENIED', addons: false });
       assert.match(r.stderr, /ignoring permission options in NODE_OPTIONS/);
     } finally {

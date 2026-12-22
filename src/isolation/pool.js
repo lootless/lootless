@@ -2,7 +2,7 @@
 // - Assigns pre-warmed processes to users; a sandbox once assigned is never reused for another user.
 // - A compromised sandbox can see only that user's requests ("if breached, only its own data").
 // - Discarded after a request-count cap or idle timeout (prevents persistence).
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { HttpError } from '../errors.js';
 import { positiveInt } from '../ratelimit.js';
@@ -11,7 +11,6 @@ import { assertNoSecretsReadable, sandboxStatus, sanitizeLogText, minimalEnv } f
 import { remoteLauncher } from './remote.js';
 import { startSandbox } from './child.js';
 
-const RUNTIME = fileURLToPath(new URL('./runtime.js', import.meta.url));
 const SRC_DIR = fileURLToPath(new URL('..', import.meta.url));
 const POOL_KEYS = new Set(['module', 'allowRead', 'size', 'maxRequests', 'idleMs', 'timeoutMs', 'startTimeoutMs', 'maxMessageBytes', 'env', 'memoryLimitMb', 'logBytes', 'log', 'remote', 'unsafeLocal']);
 let sandboxSeq = 0;
@@ -125,15 +124,10 @@ export class SandboxPool {
   }
 
   #spawn() {
-    const execArgv = [
-      '--permission',
-      ...this.#opts.allowRead.map((p) => `--allow-fs-read=${p}`),
-      `--max-old-space-size=${this.#opts.memoryLimitMb}`,
-    ];
-    // remote mode: execution flags are built by the sandbox host from its own config (execArgv computed here is not used)
+    // remote mode: the sandbox host builds Node's options from its own config
     const child = this.#launch
       ? this.#launch('sandbox', this.#opts.modulePath)
-      : startSandbox('sandbox', RUNTIME, [pathToFileURL(this.#opts.modulePath).href], { env: this.#opts.env, execArgv });
+      : startSandbox('sandbox', this.#opts.modulePath, { read: this.#opts.allowRead, heapMb: this.#opts.memoryLimitMb, env: this.#opts.env });
     const sb = { id: ++sandboxSeq, child, session: null, requests: 0, lastUsed: Date.now(), pending: new Map(), waiting: 0, dead: false, logLeft: this.#opts.logBytes, strays: 0 };
     for (const stream of [child.stdout, child.stderr]) stream.on('data', (chunk) => this.#log(sb, chunk));
     let startFailed;

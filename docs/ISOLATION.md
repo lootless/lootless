@@ -209,7 +209,7 @@ app.post('/plugins/run', { body: { plugin: s.string({ max: 64 }), input: s.strin
 
 ## Production: a sandbox host without a network
 
-The Node permission model cannot block the network, and heap limits do not cover off-heap memory (`Buffer`). In production, sandboxes therefore run in a **separate container with no network**:
+Node's permission model cannot block the network on Node 22 and 24 (on Node 26 it can, and every sandbox gives that permission back before the handler file loads; it remains a layer, not the boundary), and heap limits do not cover off-heap memory (`Buffer`). In production, sandboxes therefore run in a **separate container with no network**:
 
 ```js
 // app container

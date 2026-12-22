@@ -2,7 +2,7 @@
 //
 //   [app container: network on]  ──Unix socket (shared volume)──  [sandbox host container: --network none, memory cap]
 //
-// Why: the Node permission model has no network restriction and cannot limit off-heap memory (Buffer).
+// Why: the Node permission model has no network restriction before Node 26 and cannot limit off-heap memory (Buffer).
 // Running sandboxes in a separate container with no network keeps them from reaching both the internet and internal services (localhost DB, etc.),
 // and the container memory cap + OOM score adjustment confine a memory bomb to that sandbox.
 // Relaxing seccomp to enable user namespaces is not used, since it hands the kernel attack surface to the attacker.
@@ -14,23 +14,15 @@ import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { realpathSync, writeFileSync, chmodSync, rmSync, existsSync } from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
 import { positiveInt } from '../ratelimit.js';
-import { minimalEnv, assertNoSecretsReadable, sanitizeLogText } from './util.js';
+import { assertNoSecretsReadable, sanitizeLogText } from './util.js';
 import { writeFrame as write, onFrames as read, MAX_FRAME, ENVELOPE } from './frames.js';
-import { startSandbox, READ } from './child.js';
+import { startSandbox, KINDS, READ } from './child.js';
 
 // a sandbox's message (at most MAX_FRAME), in one of the host's
 const writeFrame = (socket, obj) => write(socket, obj, MAX_FRAME + ENVELOPE);
 const onFrames = (socket, handler, options) => read(socket, handler, { ...options, max: MAX_FRAME + ENVELOPE });
 const AROUND = JSON.stringify({ t: 'm', d: 0 }).length - 1;
-const ISOLATION_DIR = fileURLToPath(new URL('.', import.meta.url));
-const SRC_DIR = fileURLToPath(new URL('..', import.meta.url));
-const RUNTIMES = {
-  sandbox: fileURLToPath(new URL('./runtime.js', import.meta.url)),
-  shard: fileURLToPath(new URL('./shard-runtime.js', import.meta.url)),
-  wasm: fileURLToPath(new URL('./wasm-runtime.js', import.meta.url)),
-};
 
 // ───────── Sandbox host (runs in a container with no network) ─────────
 
@@ -83,7 +75,7 @@ export function startSandboxHost(options) {
     onFrames(socket, (msg) => {
       if (!child) {
         // the first frame must be a spawn request
-        if (msg?.t !== 'spawn' || Object.keys(msg).some((k) => !SPAWN_KEYS.has(k)) || !Object.hasOwn(RUNTIMES, msg.kind)) return fail('bad spawn request');
+        if (msg?.t !== 'spawn' || Object.keys(msg).some((k) => !SPAWN_KEYS.has(k)) || !KINDS.includes(msg.kind)) return fail('bad spawn request');
         let modulePath;
         try {
           modulePath = realpathSync(path.resolve(String(msg.module)));
@@ -93,26 +85,19 @@ export function startSandboxHost(options) {
         if (!modulePath.startsWith(root + path.sep)) return fail('module outside appDir');
         if (children >= maxChildren) return fail('too many sandboxes');
 
-        // execution flags come from this host's config, not from the request
-        const reads = [SRC_DIR, path.dirname(modulePath), ...extra];
-        const execArgv = ['--permission', ...reads.map((p) => `--allow-fs-read=${p}`)];
-        const args = [pathToFileURL(modulePath).href];
+        // Node's options come from this host's config, not from the request
+        const read = [path.dirname(modulePath), ...extra];
+        const config = msg.config && typeof msg.config === 'object' ? msg.config : {};
         if (msg.kind === 'sandbox') {
-          execArgv.push(`--max-old-space-size=${memoryLimitMb}`);
+          child = startSandbox('sandbox', modulePath, { read, heapMb: memoryLimitMb, launcher: launcher || null });
         } else if (msg.kind === 'wasm') {
-          // Wasm runner: engines plus the JS heap; engine memories (64MB cap each) count against the container limit
-          const cfg = msg.config && typeof msg.config === 'object' ? msg.config : {};
-          if (Object.keys(cfg).some((k) => !WASM_CONFIG_KEYS.has(k)) || Object.values(cfg).some((v) => !Number.isSafeInteger(v) || v <= 0)) return fail('bad wasm config');
-          execArgv.push('--max-old-space-size=256', '--expose-gc'); // the runner frees replaced engines promptly
-          args.push(JSON.stringify(cfg));
+          // engine memories (64MB cap each) count against the container limit
+          if (Object.keys(config).some((k) => !WASM_CONFIG_KEYS.has(k)) || Object.values(config).some((v) => !Number.isSafeInteger(v) || v <= 0)) return fail('bad wasm config');
+          child = startSandbox('wasm', modulePath, { config, read, launcher: launcher || null });
         } else {
-          const cfg = msg.config && typeof msg.config === 'object' ? msg.config : {};
-          if (Object.keys(cfg).some((k) => !SHARD_CONFIG_KEYS.has(k))) return fail('bad shard config');
-          execArgv.push('--allow-worker', `--allow-fs-read=${ISOLATION_DIR}`, `--max-old-space-size=${shardMemoryMb}`,
-            '--disable-warning=SecurityWarning', '--disable-warning=ExperimentalWarning');
-          args.push(JSON.stringify(cfg));
+          if (Object.keys(config).some((k) => !SHARD_CONFIG_KEYS.has(k))) return fail('bad shard config');
+          child = startSandbox('shard', modulePath, { config, read, heapMb: shardMemoryMb, launcher: launcher || null });
         }
-        child = startSandbox(msg.kind, RUNTIMES[msg.kind], args, { env: minimalEnv(), execArgv, launcher: launcher || null });
         children++;
         // if container memory runs low, make the kernel OOM killer kill the sandbox before the host daemon (Linux)
         if (process.platform === 'linux' && child.pid) {

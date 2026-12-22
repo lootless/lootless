@@ -13,17 +13,15 @@
 // suspects that were elsewhere and splits the rest again, so the attacker keeps fewer neighbours; a quarantine shard that dies holding a single suspect points at
 // that session, which is then refused for quarantineMs. Suspects leave quarantine after quarantineMs without another crash.
 import { randomInt } from 'node:crypto';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { HttpError } from '../errors.js';
 import { positiveInt } from '../ratelimit.js';
-import { minimalEnv, sanitizeLogText, assertNoSecretsReadable, sandboxStatus } from './util.js';
+import { sanitizeLogText, assertNoSecretsReadable, sandboxStatus } from './util.js';
 import { SecureChannel } from './channel.js';
 import { remoteLauncher } from './remote.js';
 import { startSandbox } from './child.js';
 
-const SHARD_RUNTIME = fileURLToPath(new URL('./shard-runtime.js', import.meta.url));
-const ISOLATION_DIR = fileURLToPath(new URL('.', import.meta.url));
 const SRC_DIR = fileURLToPath(new URL('..', import.meta.url));
 const KEYS = new Set([
   'module', 'allowRead', 'shards', 'cellMemoryMb', 'externalMemoryMb', 'maxCellsPerShard', 'shardMemoryMb',
@@ -155,19 +153,8 @@ export class CellPool {
       cellMemoryMb: o.cellMemoryMb, externalMemoryMb: o.externalMemoryMb, maxCells: o.maxCellsPerShard,
       idleMs: o.idleMs, maxRequests: o.maxRequests, logBytes: o.logBytes, watchdogMs: o.watchdogMs, wasm: o.wasm, warmCells: o.warmCells,
     };
-    // remote mode: execution flags are built by the sandbox host from its own config
-    const child = this.#launch ? this.#launch('shard', o.modulePath, shardConfig) : startSandbox('shard', SHARD_RUNTIME, [pathToFileURL(o.modulePath).href, JSON.stringify(shardConfig)], {
-      env: minimalEnv(),
-      execArgv: [
-        '--permission',
-        '--allow-worker',
-        ...o.allowRead.map((p) => `--allow-fs-read=${p}`),
-        `--allow-fs-read=${ISOLATION_DIR}`,
-        `--max-old-space-size=${o.shardMemoryMb}`,
-        '--disable-warning=SecurityWarning',
-        '--disable-warning=ExperimentalWarning', // suppress the warning (which includes the PID) when sealing node:wasi
-      ],
-    });
+    // remote mode: the sandbox host builds Node's options from its own config
+    const child = this.#launch ? this.#launch('shard', o.modulePath, shardConfig) : startSandbox('shard', o.modulePath, { config: shardConfig, read: o.allowRead, heapMb: o.shardMemoryMb });
     const shard = { index, quarantined, child, sessions: new Set(), seen: new Map(), pending: new Map(), dead: false, retired: false, tampered: false, logWindow: 0, logLeft: 0, logNotice: false, asking: null, askedAt: 0, heardAt: 0, channel: new SecureChannel('app') };
     for (const s of [child.stdout, child.stderr]) {
       s.on('data', (c) => {

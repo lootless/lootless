@@ -3,6 +3,9 @@
 import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { nodeFlags } from '../node-flags.js';
+import { minimalEnv } from './util.js';
 import { onFrames, writeFrame, MAX_FRAME } from './frames.js';
 
 /**
@@ -88,13 +91,38 @@ class SandboxProcess extends EventEmitter {
   }
 }
 
+const RUNTIMES = Object.freeze({
+  sandbox: fileURLToPath(new URL('./runtime.js', import.meta.url)),
+  shard: fileURLToPath(new URL('./shard-runtime.js', import.meta.url)),
+  wasm: fileURLToPath(new URL('./wasm-runtime.js', import.meta.url)),
+});
+export const KINDS = Object.freeze(Object.keys(RUNTIMES));
+const SRC_DIR = fileURLToPath(new URL('..', import.meta.url));
+
 /**
- * Starts a sandbox runtime. The permission model does not reach node:sqlite, which reads and writes any file the
- * user may, so it is switched off here; the runtimes seal it as well (seal.js).
+ * The options of Node for a sandbox: the same for the app's own and the sandbox host's, and never more than reading its
+ * code, whatever the app's policy grants the app. The network is for the pipe to the parent alone: link.js opens it and
+ * gives the permission back, where Node has one (26).
+ */
+export function sandboxFlags(kind, { read, heapMb }) {
+  const reads = [SRC_DIR, ...read];
+  // the warning for --allow-net would be a line of every sandbox's log
+  const quiet = '--disable-warning=ExperimentalWarning';
+  if (kind === 'sandbox') return [...nodeFlags({ read: reads, net: true, codeGeneration: true, proto: true }), `--max-old-space-size=${heapMb}`, ...(process.allowedNodeEnvironmentFlags.has('--allow-net') ? [quiet] : [])];
+  // the warnings name the process id
+  if (kind === 'shard') return [...nodeFlags({ read: reads, net: true, worker: true, codeGeneration: true, proto: true }), `--max-old-space-size=${heapMb}`, '--disable-warning=SecurityWarning', quiet];
+  // a wasm runner runs no one's JavaScript but Lootless's; it frees replaced engines promptly (gc)
+  return [...nodeFlags({ read: reads, net: true }), '--max-old-space-size=256', '--expose-gc', quiet];
+}
+
+/**
+ * Starts a sandbox runtime for a handler file.
  * kind: 'sandbox', 'shard', or 'wasm' (READ)
+ * config: what the runtime takes as its second argument (shard, wasm)
+ * read: folders it may read, besides Lootless's code; heapMb: its V8 heap (sandbox, shard)
  * launcher: a program that starts Node for the sandbox (deploy/sandbox/nosocket.c)
  */
-export function startSandbox(kind, runtime, args, { env, execArgv, launcher = null }) {
-  const node = [...(process.allowedNodeEnvironmentFlags.has('--experimental-sqlite') ? ['--no-experimental-sqlite'] : []), ...execArgv, runtime, ...args];
+export function startSandbox(kind, modulePath, { config, read = [], heapMb, env = minimalEnv(), launcher = null }) {
+  const node = [...sandboxFlags(kind, { read, heapMb }), RUNTIMES[kind], pathToFileURL(modulePath).href, ...(config === undefined ? [] : [JSON.stringify(config)])];
   return launcher ? new SandboxProcess(launcher, [process.execPath, ...node], env, READ[kind]) : new SandboxProcess(process.execPath, node, env, READ[kind]);
 }

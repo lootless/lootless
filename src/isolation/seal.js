@@ -97,7 +97,19 @@ export function sealProcess() {
   process.getBuiltinModule('node:module').syncBuiltinESMExports();
 }
 
+/**
+ * Gives the network permission back, for good: sockets, pipes, and DNS are then refused by Node itself, and the pipe
+ * already open to the parent goes on. Node 26 has that permission; 22 and 24 do not (there the sandbox host's container
+ * refuses the network). Each thread has its own copy, so the shard and every cell do this.
+ */
+export function leaveNetwork() {
+  if (!process.permission?.has('net')) return;
+  process.permission.drop('net');
+  if (process.permission.has('net')) throw new Error('[lootless] the network permission could not be given back');
+}
+
 export function sealCell({ wasm = false } = {}) {
+  leaveNetwork();
   // WebAssembly memory is outside the V8 heap, so the heap cap does not apply (1GB allocation measured). Disabled by default.
   if (!wasm) {
     lock(globalThis, 'WebAssembly', undefined);
