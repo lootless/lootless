@@ -1,5 +1,5 @@
 {
-  "reviewed": "2026-12-22",
+  "reviewed": "2026-12-25",
   "lines": {"22":{"end":"2027-04-30","latest":"22.24.0"},"24":{"end":"2028-04-30","latest":"24.24.0"},"25":{"end":"2026-06-01","latest":"25.9.0"},"26":{"end":"2029-04-30","latest":"26.15.1"}},
   "vulnerabilities": [
     {"cve":"CVE-2026-143945","severity":"critical","title":"JSON.parse: memory corruption on malformed input, remote code execution","fixed":{"26":"26.15.1"}},
