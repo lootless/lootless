@@ -7,7 +7,12 @@ import { createIsolation } from '../src/isolation/index.js';
 import { s } from '../src/validate.js';
 
 const HANDLERS = new URL('./fixtures/handlers.js', import.meta.url);
-const FILE = JSON.stringify(fileURLToPath(HANDLERS).replaceAll('\\', '/'));
+// what the code in a cell reads as ctx.body.paths
+const PATHS = {
+  file: fileURLToPath(HANDLERS).replaceAll('\\', '/'),
+  template: new URL('./fixtures/template-handlers.js', import.meta.url).href,
+  node: process.execPath,
+};
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const FS = `const g = process.getBuiltinModule; const fs = g('node:fs');`;
 
@@ -16,7 +21,7 @@ async function withCells(options, fn, define = () => {}, kind = 'cells') {
   const iso = createIsolation({ env: 'test', capability: { maxUses: 2_000 }, onEvent: (e) => events.push(e) });
   define(iso.broker);
   const cells = iso[kind]({ module: HANDLERS, ...(kind === 'cells' ? { shards: 1 } : {}), log: () => {}, ...options });
-  const run = (user, code, ops = []) => cells.run({ user: { id: user }, session: user, handler: 'rce', ops, request: { body: { code } } }).then((value) => value, (e) => `ERR ${e.status}`);
+  const run = (user, code, ops = []) => cells.run({ user: { id: user }, session: user, handler: 'rce', ops, request: { body: { code, paths: PATHS } } }).then((value) => value, (e) => `ERR ${e.status}`);
   try {
     await cells.warm();
     await fn(run, events, cells);
@@ -36,7 +41,7 @@ describe('descriptors', () => {
     await withCells({}, async (run) => {
       const got = await run('a', `${FS}
         const out = {}; const t = async (k, f) => { try { await f(); out[k] = 'open'; } catch (e) { out[k] = e.code ?? e.name; } };
-        const file = ${FILE}; const { createRequire } = g('node:module'); const req = createRequire(file);
+        const file = ctx.body.paths.file; const { createRequire } = g('node:module'); const req = createRequire(file);
         await t('openSync', () => fs.openSync(file)); await t('open', () => new Promise((r, j) => fs.open(file, (e, fd) => e ? j(e) : r(fd))));
         await t('import', async () => (await import('node:fs')).openSync(file)); await t('require', () => req('fs').openSync(file));
         await t('promises', () => fs.promises.open(file)); await t('fs/promises', async () => (await import('node:fs/promises')).open(file));
@@ -56,8 +61,8 @@ describe('descriptors', () => {
     await withCells({}, async (run) => {
       const made = await run('a', `${FS}
         const types = []; g('node:async_hooks').createHook({ init(id, type) { types.push(type); } }).enable();
-        await fs.promises.readFile(${FILE}); await new Promise((r) => fs.readFile(${FILE}, r)); fs.readFileSync(${FILE});
-        await import(${JSON.stringify(new URL('./fixtures/template-handlers.js', import.meta.url).href)}).catch(() => {});
+        await fs.promises.readFile(ctx.body.paths.file); await new Promise((r) => fs.readFile(ctx.body.paths.file, r)); fs.readFileSync(ctx.body.paths.file);
+        await import(ctx.body.paths.template).catch(() => {});
         await import('data:text/javascript,export default 1');
         return types.filter((t) => /FILEHANDLE|WRAP/.test(t));`);
       assert.deepEqual(made, []);
@@ -66,7 +71,7 @@ describe('descriptors', () => {
 
   test('files are read by path as before', async () => {
     await withCells({}, async (run) => {
-      const got = await run('a', `${FS} const file = ${FILE}; const { promisify } = g('util');
+      const got = await run('a', `${FS} const file = ctx.body.paths.file; const { promisify } = g('util');
         const text = fs.readFileSync(file, 'utf8'); const fail = async (f) => { try { await f(); return 'none'; } catch (e) { return e.code; } };
         return [text.length > 100, fs.readFileSync(file).toString() === text, fs.readFileSync(file, { encoding: 'base64' }) === Buffer.from(text).toString('base64'),
           await fs.promises.readFile(file, 'utf8') === text, (await promisify(fs.readFile)(file)).toString() === text, (await import('fs/promises')).readFile === fs.promises.readFile,
@@ -273,7 +278,7 @@ describe('the thread pool', () => {
         for (let i = 0; i < 24; i++) crypto.subtle.deriveBits({ name: 'PBKDF2', salt: new Uint8Array(8), iterations: 5e6, hash: 'SHA-512' }, k, 512).catch(() => {});
         await new Promise((r) => setTimeout(r, 100)); for (let n = 0; n < 30; n++) for (const j of jobs) try { j.ondone(null, new ArrayBuffer(64)); } catch {} return jobs.length`);
       assert.equal(got, 24);
-      assert.equal(await run('alice', `const from = Date.now(); await process.getBuiltinModule('node:fs').promises.stat(${FILE}); return Date.now() - from < 1000`), true);
+      assert.equal(await run('alice', `const from = Date.now(); await process.getBuiltinModule('node:fs').promises.stat(ctx.body.paths.file); return Date.now() - from < 1000`), true);
       assert.deepEqual(events.filter((e) => /^shard_/.test(e.type)), []);
     });
   });
@@ -458,7 +463,7 @@ describe('the channel to the app', () => {
 test('whether a file outside the readable folders exists is not answered, in the cell and process tiers', async () => {
   for (const kind of ['cells', 'pool']) {
     await withCells({}, async (run) => {
-      const got = await run('a', `const m = process.getBuiltinModule('node:module'); const t = (f) => { try { return f(); } catch (e) { return e.code; } }; const x = ${JSON.stringify(process.execPath)}; return [t(() => m._stat(x)), t(() => m.findPackageJSON ? m.findPackageJSON(x) ?? 'none' : 'ERR_ACCESS_DENIED')]`);
+      const got = await run('a', `const m = process.getBuiltinModule('node:module'); const t = (f) => { try { return f(); } catch (e) { return e.code; } }; const x = ctx.body.paths.node; return [t(() => m._stat(x)), t(() => m.findPackageJSON ? m.findPackageJSON(x) ?? 'none' : 'ERR_ACCESS_DENIED')]`);
       assert.deepEqual(got, ['ERR_ACCESS_DENIED', 'ERR_ACCESS_DENIED'], kind);
     }, undefined, kind);
   }
