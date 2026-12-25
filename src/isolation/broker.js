@@ -8,6 +8,11 @@ import { defineResource } from './resource.js';
 const OP_NAME = /^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*){0,3}$/;
 const DEFINE_KEYS = new Set(['access', 'owner', 'shared', 'args']);
 
+/** Refusals reported per session and minute: a sandbox can be refused thousands of times a second. */
+const DENIALS = 20;
+const MINUTE = 60_000;
+const MAX_SESSIONS = 10_000;
+
 export class BrokerError extends Error {
   constructor(reason, status = 403) {
     super(`broker: ${reason}`);
@@ -22,6 +27,7 @@ export class Broker {
   #audience;
   #onEvent;
   #vault;
+  #denials = new Map(); // session → { at, n }
 
   constructor({ verifier, audience = 'data-broker', onEvent = () => {}, vault = null }) {
     this.#verifier = verifier;
@@ -107,14 +113,14 @@ export class Broker {
    */
   async call(token, op, rawArgs, { expectSid } = {}) {
     const def = typeof op === 'string' ? this.#ops.get(op) : undefined;
-    if (!def) throw this.#deny('unknown_op', { op: String(op).slice(0, 64) });
+    if (!def) throw this.#deny('unknown_op', { op: String(op).slice(0, 64) }, expectSid);
     let cap;
     try {
       cap = this.#verifier.verify(token, { aud: this.#audience, op });
     } catch (e) {
-      throw this.#deny(e instanceof CapabilityError ? e.reason : 'invalid', { op });
+      throw this.#deny(e instanceof CapabilityError ? e.reason : 'invalid', { op }, expectSid);
     }
-    if (expectSid !== undefined && cap.sid !== expectSid) throw this.#deny('session_mismatch', { op, sub: cap.sub });
+    if (expectSid !== undefined && cap.sid !== expectSid) throw this.#deny('session_mismatch', { op, sub: cap.sub }, expectSid);
     const args = validate(def.args, rawArgs ?? {});
     const vault = this.#vault;
     let scoped;
@@ -143,8 +149,22 @@ export class Broker {
     }
   }
 
-  #deny(reason, detail) {
-    this.#onEvent({ type: 'broker_denied', reason, ...detail });
+  #deny(reason, detail, session) {
+    if (session === undefined) this.#onEvent({ type: 'broker_denied', reason, ...detail });
+    else {
+      const now = Date.now();
+      let d = this.#denials.get(session);
+      const before = d && now - d.at >= MINUTE ? d.n - DENIALS : 0;
+      if (!d || now - d.at >= MINUTE) {
+        this.#denials.delete(session);
+        this.#denials.set(session, (d = { at: now, n: 0 }));
+        if (this.#denials.size > MAX_SESSIONS) this.#denials.delete(this.#denials.keys().next().value);
+      }
+      if (++d.n <= DENIALS) {
+        const more = before > 0 ? { suppressed: before } : d.n === DENIALS ? { more: 'not reported for a minute' } : {};
+        this.#onEvent({ type: 'broker_denied', reason, ...detail, ...more });
+      }
+    }
     return new BrokerError(reason);
   }
 }

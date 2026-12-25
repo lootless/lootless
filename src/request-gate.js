@@ -122,8 +122,23 @@ const FORWARDING = new RegExp(`^(${[
   // as a CDN or cloud load balancer names it: an app that reads one trusts that only that service sets it
   'cf-connecting-ip(v6)?', 'cf-pseudo-ipv4', 'fastly-client-ip', 'fly-client-ip', 'x-envoy-external-address', 'x-azure-(clientip|socketip)', 'x-appengine-user-ip', 'x-nf-client-connection-ip', 'x-vercel-.*', 'cloudfront-viewer-address',
 ].join('|')})$`);
-/** Who a login proxy says the user is. */
-const PROXY_USER = /^(x-)?(remote|webauth|auth-request)-(user|name|email|groups?)$/;
+/**
+ * What a login proxy says about the user, and what a proxy in front says about the request: an app behind such a proxy
+ * reads them, so they pass when Shield is told that one is there. Not the signed ones (Cf-Access-Jwt-Assertion,
+ * X-Goog-Iap-Jwt-Assertion, X-Amzn-Oidc-Data), which an app checks by their signature, whoever sent them.
+ */
+const PROXY_USER = new RegExp(`^(${[
+  '(x-)?(remote|webauth|auth-request)-(user|name|email|groups?|roles?|preferred-username|access-token)',
+  'x-forwarded-(user|email|groups?|preferred-username|access-token)', 'x-authenticated-(user|userid|email|groups?)',
+  'x-goog-authenticated-user-(email|id)', 'cf-access-authenticated-user-email', 'x-ms-client-principal(-.*)?', 'x-ms-token-.*', 'x-amzn-oidc-(identity|accesstoken)',
+  'tailscale-.*', 'x-authentik-.*', 'x-vouch-(user|idp-.*)', 'x-consumer-(id|custom-id|username|groups)', 'x-credential-identifier', 'x-pomerium-claim-.*',
+  '(x-)?ssl-client-.*', 'x-(ssl|client)-cert(-.*)?', 'x-arr-clientcert', 'x-amzn-mtls-.*', 'x-forwarded-client-cert(-.*)?', 'x-original-(uri|method)', 'x-(url-)?scheme', 'x-script-name',
+].join('|')})$`);
+/**
+ * What no client and no proxy has a reason to send an app: Proxy, which CGI-style apps get as HTTP_PROXY and take for
+ * their own setting (httpoxy), and what steers a web server's file sending (Rack::Sendfile, nginx).
+ */
+const STEERING = /^(proxy|x-sendfile-type|x-accel-.*)$/;
 
 /** Letters, digits, and dashes: PHP, WSGI, and Rack read X_Real_IP and X-Real-IP, and some x.real.ip, as one name. */
 export const isPlainName = (name) => matches(/^[a-z0-9-]+$/, name);
@@ -139,12 +154,13 @@ export function dashed(name) {
   return out;
 }
 
-/** What a header (its name in lower case) is, in any spelling that is read as its name: 'internal', 'forwarding', 'user', or null. */
+/** What a header (its name in lower case) is, in any spelling that is read as its name: 'internal', 'steering', 'user', 'forwarding', or null. */
 export function headerKind(name) {
   const plain = dashed(name);
   if (matches(INTERNAL, plain)) return 'internal';
+  if (matches(STEERING, plain)) return 'steering';
+  if (matches(PROXY_USER, plain)) return 'user'; // before the forwarding ones, which X-Forwarded-User looks like
   if (matches(FORWARDING, plain)) return 'forwarding';
-  if (matches(PROXY_USER, plain)) return 'user';
   return null;
 }
 

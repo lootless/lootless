@@ -22,5 +22,15 @@
     "test-http-transfer-encoding-repeated-chunked.js": "The test sends Transfer-Encoding: chunkedchunked, which Node hands to the app before it answers 400. The gate answers 400 before the app sees it, by design.",
     "test-https-insecure-parse-per-stream.js": "The test starts a server with insecureHTTPParser: true. The gate in enforce mode keeps the parser strict, by design (gate.except lenient-parser lifts it).",
     "test-https-max-headers-count.js": "The test sets maxHeadersCount: 50 and sends exactly 50 headers. The gate in enforce mode refuses a request with as many headers as Node reads, by design: some Node versions drop the ones past the limit without a word, while the parser goes by them."
+  },
+  "internals": {
+    "test-worker-message-port-transfer-fake-js-transferable-internal.js": "The test checks the text of Node's error for an object that names a class Node does not have. Lootless refuses it too, from a list and with its own text.",
+    "test-worker-message-port-transfer-fake-js-transferable.js": "The test checks the text of Node's error for an object that names a class Node does not have. Lootless refuses it too, from a list and with its own text."
+  },
+  "jobs": {
+    "test-zlib-reset-during-write.js": "The test expects reset() to be refused while a write is in the thread pool. In a cell the write is over when write() returns, so there is nothing to refuse.",
+    "test-crypto-randomint-cache.js": "The test puts its own run() on a job's prototype to look into it. That method is fixed in a cell, by design.",
+    "test-zlib-convenience-async-round-trip.js": "The test counts how often the thread pool calls back into a zlib handle. In a cell zlib does not use the pool; results and errors are the same.",
+    "test-async-hooks-asyncresource-constructor.js": "The test expects an empty type to be refused while a hook is enabled. Node 22 does that together with the check of async_hooks' stack, which ends the process and is off in a cell."
   }
 }

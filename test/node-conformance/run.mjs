@@ -21,6 +21,10 @@ const version = process.version;
 const cache = process.env.LOOTLESS_NODE_SRC || path.join(tmpdir(), 'lootless-node-src');
 const root = path.join(cache, `node-${version}`);
 
+// Closing the road to Node's internal modules uses message ports, and Node tells async_hooks when each has closed, a turn
+// later. Tests that count such calls start after that.
+const PORTS_CLOSED = 'await new Promise((resolve) => { setImmediate(() => setImmediate(resolve)); });\n';
+
 // what is checked: a preload that installs a wrapper, and the tests of the modules it wraps (LOOTLESS_SUITE: one suite)
 const SUITES = [
   {
@@ -40,6 +44,18 @@ const SUITES = [
     name: 'vm',
     preload: `import { guardVm } from ${JSON.stringify(pathToFileURL(path.join(HERE, '..', '..', 'src', 'codegen-refusal.js')).href)};\nguardVm(() => '');\n`,
     tests: /^test-vm-/,
+  },
+  {
+    // what an app under lootless-start may still clone and transfer, with Node's internal modules out of reach
+    name: 'internals',
+    preload: `import { closeInternals } from ${JSON.stringify(pathToFileURL(path.join(HERE, '..', '..', 'src', 'isolation', 'seal-internals.js')).href)};\ncloseInternals();\n`,
+    tests: /^test-(worker|structuredClone|messagechannel|messageport|messageevent|blob|file|blocklist|abortcontroller|whatwg-webstreams|webstreams|broadcastchannel|perf-hooks-histogram)/,
+  },
+  {
+    // a cell's crypto jobs one at a time, and its zlib streams on its own thread
+    name: 'jobs',
+    preload: `import { compressHere, forgiveScopes, queueJobs, sealInternals } from ${JSON.stringify(pathToFileURL(path.join(HERE, '..', '..', 'src', 'isolation', 'seal-internals.js')).href)};\nconst binding = sealInternals({ clones: 'node' });\nqueueJobs(binding);\nforgiveScopes(binding, process.getBuiltinModule('node:async_hooks'));\ncompressHere(binding);\n${PORTS_CLOSED}`,
+    tests: /^test-(crypto|webcrypto|zlib|async-(hooks|local|wrap))/,
   },
   {
     // the request gate wraps net.Server's emit and two of its options (src/start-gate.js): Node's server tests with it.

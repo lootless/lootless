@@ -6,19 +6,77 @@
 // (the host checks that a session the shard claims is actually assigned to that shard).
 import './link.js';
 import { Worker } from 'node:worker_threads';
+import { randomBytes } from 'node:crypto';
 import { sanitizeLogText } from './util.js';
 import { SecureChannel } from './channel.js';
+import { sealInternals } from './seal-internals.js';
 
 const KEEP_ENV = new Set(['SystemRoot', 'SYSTEMROOT', 'windir']);
 for (const k of Object.keys(process.env)) if (!KEEP_ENV.has(k)) delete process.env[k];
+
+// cells send plain data: an object that names a class of Node's to be made here is none
+sealInternals({ clones: 'none' });
+// A cell has the port on which its thread talks to the Worker object here. What Node does not expect on it, it answers
+// with an assertion in this thread, which every cell of the shard would share.
+const internalMessage = Object.getOwnPropertySymbols(Worker.prototype).find((s) => s.description === 'kOnMessage');
+if (!internalMessage) throw new Error('[lootless] failed to seal the port of a cell');
+const onInternalMessage = Worker.prototype[internalMessage];
+Worker.prototype[internalMessage] = function (m) {
+  const cell = byWorker.get(this);
+  if (cell?.dead) return;
+  try {
+    if (cell && !expected(cell, m)) return destroy(cell, 'flood');
+    return onInternalMessage.call(this, m);
+  } catch {
+    if (cell) destroy(cell, 'flood');
+  }
+};
+/**
+ * Whether a message on that port is one that Node's own side of the thread sends. Output past what is logged is cut
+ * here (each piece is work for this thread), and a cell that sends more pieces than a program writes is ended.
+ */
+function expected(cell, m) {
+  if (m.type !== 'stdioPayload') return ++cell.internal <= MAX_JUNK;
+  const { chunks } = m;
+  if (Object.keys(m).length !== 3 || !Array.isArray(chunks)) return false;
+  const now = performance.now();
+  if (now - cell.outputFrom > 1_000) {
+    cell.outputFrom = now;
+    cell.output = 0;
+  }
+  cell.output += chunks.length + 1;
+  if (cell.output > MAX_OUTPUT) return false;
+  for (const c of chunks) if (typeof c?.chunk !== 'string' && !(c?.chunk instanceof Uint8Array) || (typeof c.encoding !== 'string' && c.encoding !== undefined && c.encoding !== null)) return false;
+  // one goes on, so that the cell's stream does
+  chunks.length = Math.min(chunks.length, Math.max(1, cell.logLeft));
+  return true;
+}
 
 const handlerUrl = process.argv[2];
 const cfg = JSON.parse(process.argv[3]);
 const CELL_RUNTIME = new URL('./cell-runtime.js', import.meta.url);
 const MB = 2 ** 20;
+/** A cell that was ended and is still there after this long is held by one native call (pbkdf2Sync), which nothing interrupts. */
+const STUCK_MS = 3_000;
+/** A small job given to the thread pool that all cells share comes back in no time, unless the pool is held. */
+const POOL_MS = 5_000;
+/** Broker calls of one cell passed on at once and per second; more wait here. A cell that has more waiting than WAITING, or sends what is no message, is ended. */
+const CALLS = Object.freeze({ burst: 1_000, perSecond: 1_000, bytesPerSecond: 32 * MB });
+const WAITING = Object.freeze({ calls: 10_000, bytes: 64 * MB });
+const MAX_JUNK = 100;
+/** Pieces of output of one cell in a second. */
+const MAX_OUTPUT = 1_000_000;
+/** Results longer than this leave one after another: together they would be more than the app is given time to read. */
+const LONG = 1 * MB;
+/** The longest result, as JSON text: what the channel takes at most. */
+const MOST_RESULT = 12 * MB;
+/** What the process holds without any cell, and what each cell takes besides what its own figures say. */
+const BASE_BYTES = 128 * MB;
+const CELL_BYTES = 10 * MB;
 
 /** session → cell (assigned cell) */
 const cells = new Map();
+const byWorker = new WeakMap();
 /** Pre-warmed unassigned cells: already sealed with handlers loaded. Once assigned, never reused for another user. */
 const warm = [];
 let cellSeq = 0;
@@ -27,8 +85,24 @@ let cellSeq = 0;
 // and authenticated. The handshake completes before any cell exists. See channel.js.
 const channel = new SecureChannel('shard');
 
-function send(m) {
-  if (channel.established) process.send(channel.seal(m));
+function send(m, written) {
+  if (channel.established) process.send(channel.seal(m), written);
+}
+
+let lane = Promise.resolve();
+/** A result, at once or, when it is long, after the long ones before it have left. */
+function sendResult(cell, m, length) {
+  if (length < LONG) return send(m);
+  if (cell.long + length > WAITING.bytes) return send({ t: 'res', id: m.id, ok: false, status: 503 });
+  cell.long += length;
+  lane = lane.then(() => new Promise((resolve) => {
+    try {
+      send(m, resolve);
+    } catch {
+      send({ t: 'res', id: m.id, ok: false, status: 500 });
+      resolve();
+    }
+  })).then(() => { cell.long -= length; });
 }
 
 /** What a cell threw, as text: its message may be an object that does not become a string, which would throw here. */
@@ -44,18 +118,31 @@ function log(cell, chunk) {
 
 function createCell() {
   const worker = new Worker(CELL_RUNTIME, {
-    workerData: { handlerUrl, wasm: cfg.wasm === true },
+    workerData: { handlerUrl, wasm: cfg.wasm === true, memoryMb: cfg.externalMemoryMb },
     env: {},
     resourceLimits: { maxOldGenerationSizeMb: cfg.cellMemoryMb, maxYoungGenerationSizeMb: 8, stackSizeMb: 4 },
     stdout: true,
     stderr: true,
   });
-  const cell = { id: ++cellSeq, session: null, worker, pending: new Set(), requests: 0, lastUsed: Date.now(), logLeft: cfg.logBytes, dead: false };
-  worker.stdout.on('data', (c) => log(cell, c));
-  worker.stderr.on('data', (c) => log(cell, c));
+  const cell = {
+    id: ++cellSeq, session: null, worker, pending: new Set(), requests: 0, lastUsed: Date.now(), logLeft: cfg.logBytes, dead: false,
+    first: Infinity, // the first request it was given: answers to earlier ones are another cell's
+    calls: [], callBytes: 0, room: CALLS.burst, roomBytes: CALLS.bytesPerSecond, filled: performance.now(), timer: null, junk: 0, long: 0, internal: 0, output: 0, outputFrom: 0, failed: false,
+    memory: 0, measuring: false,
+  };
+  byWorker.set(worker, cell);
+  for (const stream of [worker.stdout, worker.stderr]) {
+    stream.on('data', (c) => log(cell, c));
+    stream.on('error', () => destroy(cell, 'flood')); // not text: written by hand
+  }
+  worker.on('messageerror', () => destroy(cell, 'flood')); // an object that is not plain data
   worker.on('message', (m) => onCellMessage(cell, m));
   // uncaught exception/OOM -> 'exit' follows. Keep the reason for diagnostics (attacker-controlled string, so sanitize and limit length)
-  worker.on('error', (e) => send({ t: 'log', line: `[cell#${cell.id}] crashed: ${sanitizeLogText(`${text(e?.code)} ${text(e?.message ?? e)}`).slice(0, 300)}` }));
+  worker.on('error', (e) => {
+    if (cell.failed) return destroy(cell, 'flood'); // a thread fails once
+    cell.failed = true;
+    send({ t: 'log', line: `[cell#${cell.id}] crashed: ${sanitizeLogText(`${text(e?.code)} ${text(e?.message ?? e)}`).slice(0, 300)}` });
+  });
   worker.on('exit', () => destroy(cell, 'exited'));
   return cell;
 }
@@ -81,37 +168,86 @@ function destroy(cell, reason) {
   const w = warm.indexOf(cell);
   if (w !== -1) warm.splice(w, 1);
   if (cell.session !== null && cells.get(cell.session) === cell) cells.delete(cell.session);
-  cell.worker.terminate().catch(() => {});
+  clearTimeout(cell.timer);
+  cell.calls = [];
+  const { session } = cell;
+  // the app stops giving this session cells, and work to this shard
+  let gone = false;
+  let stuck = null;
+  // this thread may have been busy itself: then the news that it is gone is read first
+  if (session !== null) stuck = setTimeout(() => setTimeout(() => { if (!gone) send({ t: 'stuck', session }); }, 200), STUCK_MS);
+  cell.worker.terminate().catch(() => {}).finally(() => {
+    gone = true;
+    clearTimeout(stuck);
+  });
   for (const id of cell.pending) send({ t: 'res', id, ok: false, status: 503 });
   cell.pending.clear();
   if (cell.session !== null) send({ t: 'cell-exit', session: cell.session, reason });
 }
 
 function onCellMessage(cell, m) {
-  if (!m || typeof m !== 'object') return;
+  if (cell.dead) return;
+  const call = m?.t === 'call';
   // sent back to the cell below: anything but a number (a port that came with the message) could not be, and thrown
   // here it ends the shard
-  if (m.t === 'call' && !Number.isSafeInteger(m.id)) return;
+  const known = call ? Number.isSafeInteger(m.id) && Number.isSafeInteger(m.req) && typeof m.op === 'string' && typeof m.json === 'string'
+    : m?.t === 'res' && cell.pending.has(m.id) && (m.ok !== true || typeof m.json === 'string');
+  if (!known) {
+    if (++cell.junk > MAX_JUNK) destroy(cell, 'flood');
+    return;
+  }
   if (m.t === 'res' && cell.pending.has(m.id)) {
     cell.pending.delete(m.id);
-    // postMessage carries what JSON does not (a BigInt): thrown here, it ended the shard and every user's requests on it
+    // the value comes as text, made by the cell: an object is not walked here. A small message can hold one that is large
+    // as JSON (a Buffer), or that takes this thread, which all cells share, minutes to go through. Nor is the text read:
+    // it may be nested deeper than this thread's stack, or be many times its length as objects. The app reads it
     try {
-      send({ t: 'res', id: m.id, ok: m.ok === true, value: m.value, status: m.status, error: m.error });
+      const { json } = m;
+      const status = Number.isInteger(m.status) ? m.status : undefined;
+      const error = typeof m.error === 'string' ? m.error.slice(0, 200) : undefined;
+      if (m.ok !== true) send({ t: 'res', id: m.id, ok: false, status, error });
+      else if (json.length > MOST_RESULT) send({ t: 'res', id: m.id, ok: false, status: 500, error: 'the result is too large' });
+      else sendResult(cell, { t: 'res', id: m.id, ok: true, json }, json.length);
     } catch {
       send({ t: 'res', id: m.id, ok: false, status: 500 });
     }
     if (cell.requests >= cfg.maxRequests && cell.pending.size === 0) destroy(cell, 'max_requests');
-  } else if (m.t === 'call' && cell.pending.has(m.req)) {
-    // attach the session from the shard's own assignment info, not from a value the cell claims; the app attaches the
+  } else if (call) queueCall(cell, m);
+}
+
+const answer = (cell, m, status, error) => cell.worker.postMessage({ t: 'ret', id: m.id, req: m.req, ok: false, status, error });
+
+/** One cell's calls take their share of the app's time and of this thread's, whatever it sends. */
+function queueCall(cell, m) {
+  const { length } = m.json;
+  if (length > cfg.maxMessageBytes) return answer(cell, m, 413, 'denied');
+  if (m.op.length > 256) return answer(cell, m, 403, 'unknown_op');
+  cell.calls.push({ m: { id: m.id, req: m.req, op: m.op, json: m.json }, length });
+  cell.callBytes += length;
+  if (cell.calls.length > WAITING.calls || cell.callBytes > WAITING.bytes) return destroy(cell, 'flood');
+  if (!cell.timer) passCalls(cell);
+}
+
+function passCalls(cell) {
+  cell.timer = null;
+  const now = performance.now();
+  const s = (now - cell.filled) / 1_000;
+  cell.filled = now;
+  cell.room = Math.min(CALLS.burst, cell.room + s * CALLS.perSecond);
+  cell.roomBytes = Math.min(CALLS.bytesPerSecond, cell.roomBytes + s * CALLS.bytesPerSecond);
+  let n = 0;
+  while (n < cell.calls.length && cell.room >= 1 && cell.roomBytes > 0) {
+    const { m, length } = cell.calls[n++];
+    cell.room--;
+    cell.roomBytes -= length;
+    cell.callBytes -= length;
+    // the session comes from the shard's own assignment info, not from a value the cell claims; the app attaches the
     // capability for that request (capabilities never enter the shard)
-    try {
-      send({ t: 'call', id: m.id, req: m.req, session: cell.session, op: m.op, args: m.args });
-    } catch {
-      cell.worker.postMessage({ t: 'ret', id: m.id, ok: false, status: 400, error: 'arguments are not JSON' });
-    }
-  } else if (m.t === 'call') {
-    cell.worker.postMessage({ t: 'ret', id: m.id, ok: false, status: 403, error: 'request_not_pending' });
+    if (cell.pending.has(m.req)) send({ t: 'call', id: m.id, req: m.req, session: cell.session, op: m.op, json: m.json });
+    else answer(cell, m, 403, 'request_not_pending');
   }
+  cell.calls.splice(0, n);
+  if (cell.calls.length > 0) cell.timer = setTimeout(passCalls, 20, cell);
 }
 
 function evictIdle() {
@@ -146,11 +282,14 @@ process.on('message', (frame) => {
       cell = assign(m.session);
     }
     cell.pending.add(m.id);
+    if (cell.first === Infinity) cell.first = m.id;
     cell.requests++;
     cell.lastUsed = Date.now();
     cell.worker.postMessage({ t: 'req', id: m.id, payload: m.payload });
   } else if (m.t === 'ret') {
-    cells.get(m.session)?.worker.postMessage({ t: 'ret', id: m.id, ok: m.ok, value: m.value, status: m.status, error: m.error });
+    // an answer for a cell that is gone is not one for the cell that took its place, whose calls have the same numbers
+    const cell = cells.get(m.session);
+    if (cell && m.req >= cell.first) cell.worker.postMessage({ t: 'ret', id: m.id, req: m.req, ok: m.ok, value: m.value, status: m.status, error: m.error });
   } else if (m.t === 'kill') {
     const cell = cells.get(m.session);
     if (cell) destroy(cell, m.reason ?? 'killed');
@@ -158,22 +297,60 @@ process.on('message', (frame) => {
 });
 
 // Watchdog: measures per-cell off-heap memory (Buffer/ArrayBuffer) that the heap cap (resourceLimits) misses, and terminates only cells over the limit.
-// Cells cannot disable this watchdog (it runs on the shard main thread).
-const watchdog = setInterval(async () => {
+// Cells cannot disable this watchdog (it runs on the shard main thread). Each cell is asked on its own: one that is
+// inside a native call answers late, and holds up no other's.
+async function measure(cell) {
+  if (cell.measuring || cell.dead) return;
+  cell.measuring = true;
+  try {
+    const s = await cell.worker.getHeapStatistics();
+    cell.memory = s.total_heap_size + s.external_memory + s.malloced_memory;
+    if (s.external_memory > cfg.externalMemoryMb * MB) destroy(cell, 'external_memory');
+  } catch {
+    /* already terminated */
+  }
+  cell.measuring = false;
+}
+
+/**
+ * What the cells hold together and no figure names: messages waiting in a port, Blobs, keys, a thread of the pool. It
+ * cannot be laid at one cell's door from here, so the shard says that it is held; the app ends it and splits its
+ * sessions up, as after a crash, until the one is found.
+ */
+let asked = 0; // when the pool was given its job
+let heavy = 0; // checks in a row over the limit
+let told = false;
+function watchProcess() {
+  if (cells.size === 0 || told) return;
+  const now = performance.now();
+  if (asked === 0) {
+    asked = now;
+    randomBytes(1, () => { asked = 0; });
+  } else if (now - asked > POOL_MS) {
+    // this thread may have been busy itself: the answer, if there is one, is read first
+    const since = asked;
+    setTimeout(() => { if (asked === since) held('thread_pool'); }, 200);
+  }
+  let known = BASE_BYTES + (cells.size + warm.length) * CELL_BYTES;
+  for (const cell of cells.values()) known += cell.memory;
+  for (const cell of warm) known += cell.memory;
+  heavy = process.memoryUsage.rss() - known > cfg.nativeMemoryMb * MB ? heavy + 1 : 0;
+  if (heavy >= 3) held('memory');
+}
+function held(what) {
+  if (told) return;
+  told = true;
+  send({ t: 'held', what });
+}
+
+const watchdog = setInterval(() => {
   const now = Date.now();
   for (const cell of cells.values()) {
-    if (cell.pending.size === 0 && now - cell.lastUsed > cfg.idleMs) {
-      destroy(cell, 'idle');
-      continue;
-    }
-    try {
-      const s = await cell.worker.getHeapStatistics();
-      if (s.external_memory > cfg.externalMemoryMb * MB) destroy(cell, 'external_memory');
-    } catch {
-      /* already terminated */
-    }
+    if (cell.pending.size === 0 && now - cell.lastUsed > cfg.idleMs) destroy(cell, 'idle');
+    else measure(cell);
   }
 }, cfg.watchdogMs);
 watchdog.unref();
+setInterval(watchProcess, 500).unref();
 
 process.send({ t: 'hello', pub: channel.publicKey });

@@ -80,6 +80,7 @@ export class WasmPool {
       cpuMs: positiveInt('wasm.cpuMs', options.cpuMs ?? 100),
       timeoutMs: positiveInt('wasm.timeoutMs', options.timeoutMs ?? 5_000),
       recycleAfter: positiveInt('wasm.recycleAfter', options.recycleAfter ?? 1_000),
+      maxMessageBytes: this.#o.maxMessageBytes,
     };
     // Two budgets: console output from sandboxes (attacker-controlled volume) cannot use up the one for the framework's
     // own lines (failures, limits, runner output), which stay visible while a payload floods its console
@@ -127,6 +128,8 @@ export class WasmPool {
       this.#onMessage(runner, m).catch(() => child.kill('SIGKILL'));
     });
     child.on('exit', () => {
+      // stopped by this side, it is marked dead already
+      if (!runner.dead && !this.#closed && runner.pending.size > 0) this.#onEvent({ type: 'wasm_runner_exited', sessions: [...new Set([...runner.pending.values()].map((p) => p.session))].slice(0, 100) });
       runner.dead = true;
       clearTimeout(startTimer);
       clearTimeout(runner.watch);

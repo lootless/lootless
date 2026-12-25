@@ -26,7 +26,7 @@ const SRC_DIR = fileURLToPath(new URL('..', import.meta.url));
 const KEYS = new Set([
   'module', 'allowRead', 'shards', 'cellMemoryMb', 'externalMemoryMb', 'maxCellsPerShard', 'shardMemoryMb',
   'idleMs', 'maxRequests', 'timeoutMs', 'maxMessageBytes', 'logBytes', 'log', 'wasm', 'watchdogMs', 'warmCells', 'remote', 'unsafeLocal',
-  'quarantineShards', 'quarantineMs',
+  'quarantineShards', 'quarantineMs', 'nativeMemoryMb',
 ]);
 /** How long a shard may take to start. */
 const START_MS = 60_000;
@@ -69,6 +69,8 @@ export class CellPool {
   /** recent shard deaths: { shard, sessions, at } */
   #crashes = [];
   #seq = 0;
+  /** shards that get no more work and end when what they have is done (a killed cell keeps a thread there) */
+  #leaving = new Set();
   #closed = false;
   #launch;
 
@@ -86,6 +88,7 @@ export class CellPool {
       shards: positiveInt('cells.shards', options.shards ?? 2),
       cellMemoryMb: positiveInt('cells.cellMemoryMb', options.cellMemoryMb ?? 32),
       externalMemoryMb: positiveInt('cells.externalMemoryMb', options.externalMemoryMb ?? 64),
+      nativeMemoryMb: positiveInt('cells.nativeMemoryMb', options.nativeMemoryMb ?? 512),
       maxCellsPerShard: positiveInt('cells.maxCellsPerShard', options.maxCellsPerShard ?? 1_000),
       shardMemoryMb: positiveInt('cells.shardMemoryMb', options.shardMemoryMb ?? 256),
       idleMs: positiveInt('cells.idleMs', options.idleMs ?? 300_000),
@@ -143,7 +146,7 @@ export class CellPool {
   }
 
   get stats() {
-    const live = [...this.#shards, ...this.#quarantine].filter(Boolean);
+    const live = [...new Set([...this.#shards, ...this.#quarantine, ...this.#leaving])].filter(Boolean);
     return { shards: this.#shards.length, cells: live.reduce((n, s) => n + s.sessions.size, 0), suspects: this.#suspects.size, refused: this.#refused.size };
   }
 
@@ -152,6 +155,7 @@ export class CellPool {
     const shardConfig = {
       cellMemoryMb: o.cellMemoryMb, externalMemoryMb: o.externalMemoryMb, maxCells: o.maxCellsPerShard,
       idleMs: o.idleMs, maxRequests: o.maxRequests, logBytes: o.logBytes, watchdogMs: o.watchdogMs, wasm: o.wasm, warmCells: o.warmCells,
+      maxMessageBytes: o.maxMessageBytes, nativeMemoryMb: o.nativeMemoryMb,
     };
     // remote mode: the sandbox host builds Node's options from its own config
     const child = this.#launch ? this.#launch('shard', o.modulePath, shardConfig) : startSandbox('shard', o.modulePath, { config: shardConfig, read: o.allowRead, heapMb: o.shardMemoryMb });
@@ -209,11 +213,11 @@ export class CellPool {
     this.#placed(session);
     const s = this.#suspects.get(session);
     if (s) {
-      if (!this.#quarantine[s.q] || this.#quarantine[s.q].dead) this.#quarantine[s.q] = this.#spawn(`q${s.q}`, true);
+      if (!this.#quarantine[s.q] || this.#quarantine[s.q].dead || this.#quarantine[s.q].retired) this.#quarantine[s.q] = this.#spawn(`q${s.q}`, true);
       return this.#quarantine[s.q];
     }
     const i = hash(session) % this.#shards.length;
-    if (this.#shards[i].dead) this.#shards[i] = this.#spawn(i);
+    if (this.#shards[i].dead || this.#shards[i].retired) this.#shards[i] = this.#spawn(i);
     return this.#shards[i];
   }
 
@@ -318,6 +322,7 @@ export class CellPool {
         this.#onEvent({ type: 'cell_timeout', session });
         this.#send(shard, { t: 'kill', session, reason: 'timeout' });
         reject(new HttpError(503, 'Service unavailable'));
+        if (shard.retired) this.#leave(shard);
       }, this.#o.timeoutMs);
       shard.pending.set(id, { resolve, reject, timer, cap, session });
       if (!this.#send(shard, { t: 'req', id, session, payload: { handler, user: { id: user.id }, ...request } })) {
@@ -350,9 +355,31 @@ export class CellPool {
     }, ASK_MS);
   }
 
-  #stalled(shard) {
+  /**
+   * A cell that was ended is still there: one native call holds its thread, and a part of the machine, for as long as it
+   * takes. Its session is refused, and the shard ends when the others' requests on it are done.
+   */
+  #stuck(shard, session) {
+    // named by the shard, checked against this side's own record
+    if (typeof session !== 'string' || !shard.seen.has(session) || this.#refused.has(session)) return;
+    this.#dropSuspect(session);
+    this.#refuse(session, Date.now() + this.#o.quarantineMs);
+    this.#onEvent({ type: 'cell_stuck', session, shard: shard.index });
+    if (shard.dead || shard.retired) return;
+    shard.retired = true;
+    this.#leaving.add(shard);
+    setTimeout(() => shard.child.kill('SIGKILL'), this.#o.timeoutMs + 1_000).unref();
+    this.#leave(shard);
+  }
+
+  #leave(shard) {
+    if (this.#leaving.has(shard) && shard.pending.size === 0 && !shard.dead) shard.child.kill('SIGKILL');
+  }
+
+  /** what: 'thread_pool' or 'memory', from a shard that says so itself; undefined for one that does not answer. */
+  #stalled(shard, what) {
     if (shard.dead) return;
-    this.#onEvent({ type: 'shard_stalled', shard: shard.index });
+    this.#onEvent({ type: 'shard_stalled', shard: shard.index, ...(what ? { what } : {}) });
     shard.tampered = true;
     shard.dead = true;
     shard.child.kill('SIGKILL');
@@ -403,8 +430,17 @@ export class CellPool {
       if (!p) return;
       shard.pending.delete(m.id);
       clearTimeout(p.timer);
-      if (m.ok === true) p.resolve(m.value ?? null);
-      else {
+      if (shard.retired) this.#leave(shard);
+      if (m.ok === true) {
+        // text of the cell's own, which the shard passes on unread
+        let value;
+        try {
+          value = JSON.parse(m.json);
+        } catch {
+          return p.reject(new HttpError(500));
+        }
+        p.resolve(value);
+      } else {
         const status = sandboxStatus(m.status);
         p.reject(new HttpError(status, status < 500 ? 'Request failed' : undefined));
       }
@@ -416,22 +452,33 @@ export class CellPool {
         // the capability comes from the app's own record of that request, never from the shard
         const req = shard.pending.get(m.req);
         if (!req || req.session !== m.session) throw Object.assign(new Error('request'), { status: 403, reason: 'request_not_pending' });
-        if (JSON.stringify(m.args ?? null).length > this.#o.maxMessageBytes) throw Object.assign(new Error('too large'), { status: 413 });
-        const value = await this.#broker.call(req.cap, m.op, m.args, { expectSid: m.session });
-        reply = { t: 'ret', id: m.id, session: m.session, ok: true, value: value === undefined ? null : value };
+        if (typeof m.json !== 'string') throw Object.assign(new Error('not JSON'), { status: 400 });
+        if (m.json.length > this.#o.maxMessageBytes) throw Object.assign(new Error('too large'), { status: 413 });
+        let args;
+        try {
+          args = JSON.parse(m.json);
+        } catch {
+          throw Object.assign(new Error('not JSON'), { status: 400, reason: 'arguments are not JSON' });
+        }
+        const value = await this.#broker.call(req.cap, m.op, args, { expectSid: m.session });
+        reply = { t: 'ret', id: m.id, req: m.req, session: m.session, ok: true, value: value === undefined ? null : value };
       } catch (e) {
         const status = Number.isInteger(e?.status) ? e.status : 500;
-        reply = { t: 'ret', id: m.id, session: m.session, ok: false, status, error: status < 500 ? e.reason ?? 'denied' : 'internal error' };
+        reply = { t: 'ret', id: m.id, req: m.req, session: m.session, ok: false, status, error: status < 500 ? e.reason ?? 'denied' : 'internal error' };
       }
       if (!this.#send(shard, reply) && !shard.dead && shard.child.connected) {
         // what the op returned does not become JSON (a BigInt from a database driver, a cycle)
         this.#o.log(`[lootless] broker op ${sanitizeLogText(String(m.op)).slice(0, 100)}: its result cannot be sent to the sandbox (not JSON: a BigInt, a cycle)`);
-        this.#send(shard, { t: 'ret', id: m.id, session: m.session, ok: false, status: 500, error: 'internal error' });
+        this.#send(shard, { t: 'ret', id: m.id, req: m.req, session: m.session, ok: false, status: 500, error: 'internal error' });
       }
     } else if (m.t === 'cell-exit') {
-      shard.sessions.delete(m.session);
+      // a request may be on its way to the session's next cell already
+      if (![...shard.pending.values()].some((p) => p.session === m.session)) shard.sessions.delete(m.session);
+      if (m.reason === 'flood') this.#onEvent({ type: 'cell_flood', session: m.session });
       if (m.reason === 'external_memory') this.#onEvent({ type: 'cell_memory_exceeded', session: m.session });
-    } else if (m.t === 'log' && typeof m.line === 'string') {
+    } else if (m.t === 'stuck') this.#stuck(shard, m.session);
+    else if (m.t === 'held') this.#stalled(shard, m.what === 'memory' ? 'memory' : 'thread_pool');
+    else if (m.t === 'log' && typeof m.line === 'string') {
       // the shard already sanitized and limited this, but do it again in case the shard is compromised (sanitize + per-shard per-minute limit)
       if (this.#allowLog(shard, m.line.length)) this.#o.log(sanitizeLogText(m.line.slice(0, 2000)));
     }
@@ -439,6 +486,7 @@ export class CellPool {
 
   #onExit(shard, code, signal) {
     shard.dead = true;
+    this.#leaving.delete(shard);
     clearTimeout(shard.asking);
     if (!this.#closed && !shard.retired) {
       // Who could have caused it: sessions the app sent work to recently (their cells may still be alive) and those
@@ -465,6 +513,6 @@ export class CellPool {
 
   async close() {
     this.#closed = true;
-    await Promise.all([...this.#shards, ...this.#quarantine].filter(Boolean).map((s) => (s.dead ? null : new Promise((r) => { s.child.once('exit', r); s.child.kill('SIGKILL'); }))));
+    await Promise.all([...new Set([...this.#shards, ...this.#quarantine, ...this.#leaving])].filter(Boolean).map((s) => (s.dead ? null : new Promise((r) => { s.child.once('exit', r); s.child.kill('SIGKILL'); }))));
   }
 }

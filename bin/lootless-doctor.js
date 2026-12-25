@@ -13,7 +13,7 @@
 // Exit codes: 0 nothing that fails, 1 at least one failure (or, with --strict, warning), 2 wrong options.
 import { existsSync } from 'node:fs';
 import { examine } from '../src/doctor.js';
-import { visible } from '../src/policy-diff.js';
+import { visible, visibleJson } from '../src/project-file.js';
 
 const usage = (why) => {
   process.stderr.write(`[lootless-doctor] ${why}\nusage: lootless-doctor [--json] [--strict] [--connect] [--sandbox-host <socket>] [app.js | folder]\n`);
@@ -43,7 +43,7 @@ if (!existsSync(target)) usage(`${visible(target)} does not exist`);
 const report = await examine({ target, connect, sandboxHost });
 const count = (level) => report.findings.filter((f) => f.level === level).length;
 const failed = count('fail') > 0 || (strict && count('warn') > 0);
-if (json) process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+if (json) process.stdout.write(`${visibleJson(JSON.stringify(report, null, 2))}\n`);
 else {
   process.stdout.write(`[lootless-doctor] ${visible(report.project)}\n`);
   const worst = ['fail', 'warn', 'info', 'ok'].flatMap((l) => report.findings.filter((f) => f.level === l));

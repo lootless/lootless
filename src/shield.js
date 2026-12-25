@@ -34,8 +34,10 @@ const MAX_UPSTREAM = 256; // connections to the upstream
 const QUEUE_MS = 10_000; // how long a request waits for one of them
 /** Bodies up to this size are read before a connection to the upstream is taken, so a slow client holds none. */
 const READ_FIRST = 64 * 1024;
-const MAX_WAITING = 64 * 1024 * 1024; // bytes of bodies read and waiting for their turn
+const MAX_STREAMS = MAX_UPSTREAM / 2; // connections that bodies sent on as they arrive may hold: a slow upload holds one for as long as it takes
+const MAX_WAITING = 64 * 1024 * 1024; // bytes of bodies being read, or read and waiting for their turn
 const MAX_CLIENT_WAITING = MAX_WAITING / 4; // of them, one client's
+const MAX_LOOKED_AT = 32; // clients that wait, looked at when a place is free
 const PATH_KEYS = new Set(['allowSemicolon']);
 const HEADER_KEYS = new Set(['frameOptions', 'hsts', 'referrerPolicy', 'csp', 'cspReportOnly']);
 const COOKIE_KEYS = new Set(['secure', 'sameSite']);
@@ -86,11 +88,12 @@ function parseUpstream(u) {
 // A body is checked as UTF-8 text, so it must be what the app will read: in UTF-7, "+AF8AXw-proto+AF8AXw-" is
 // __proto__ to an app that honours the charset. The charsets accepted are those where an ASCII name, quote, or
 // backslash is the same bytes as in UTF-8 (so not UTF-7, UTF-16, or Shift_JIS).
-const CHARSETS = /^(utf-?8|(us-)?ascii|iso-8859-\d{1,2}|latin1|windows-125\d|euc-kr)$/i;
+const CHARSETS = /^(utf-?8|(us-)?ascii|iso-8859-\d{1,2}|latin1|windows-125\d|koi8-[ru]|euc-(kr|jp)|binary)$/i;
 
 /** Every charset the Content-Type mentions must be one of these, written plainly. */
 function checkCharset(type) {
-  const mentioned = type.match(/charset/gi)?.length ?? 0;
+  // (a longer word is not one: boundary=charset1)
+  const mentioned = type.match(/charset(?![\w-])/gi)?.length ?? 0;
   if (mentioned === 0) return;
   let plain = 0;
   for (const part of type.split(';').slice(1)) {
@@ -105,10 +108,21 @@ const hasBody = (req) => (req.headers['content-length'] !== undefined ? req.head
 /** qs-style keys: a[__proto__][x], a.constructor.prototype, __proto__; after ";" too, which some read as "&" */
 function checkParams(search, maxParams, where) {
   let n = 0;
-  for (const key of new URLSearchParams(search).keys()) {
-    if (++n > maxParams) throw new Reject(400, 'Too many parameters', 'too_many_params', where);
+  const checkKey = (key) => {
     for (const token of key.split(/[[\].;]+/)) {
       if (POLLUTION_KEYS.has(token)) throw new Reject(400, 'Bad request', 'pollution_rejected', `${where} key`);
+    }
+  };
+  for (const key of new URLSearchParams(search).keys()) {
+    if (++n > maxParams) throw new Reject(400, 'Too many parameters', 'too_many_params', where);
+    checkKey(key);
+  }
+  // qs (Express) ends the name at "]=" when there is one, after it reads %5B and %5D as brackets: a[x=1][b]=2 is a, "x=1", b
+  if (search.includes('=') && /(\]|%5D)=/i.test(search)) {
+    for (const part of search.split('&')) {
+      const plain = part.replace(/%5B/gi, '[').replace(/%5D/gi, ']');
+      const end = plain.indexOf(']=');
+      if (end !== -1 && plain.indexOf('=') < end) checkKey(new URLSearchParams(`x=${plain.slice(0, end + 1)}`).get('x'));
     }
   }
   if (search.includes(';')) checkLoosePairs(search.replaceAll(';', '&'), where);
@@ -167,7 +181,13 @@ export class Shield {
   #limiter;
   #concurrent;
   #waitingBytes = 0;
-  #clients = new Map(); // rate key → { active: its requests at the upstream, waiting: those that wait for one to end }
+  // rate key → { active: its requests at the upstream, streams: those of them whose body is sent on as it arrives,
+  // waiting: what starts each that waits, bytes: of its bodies in memory }
+  #clients = new Map();
+  #active = 0;
+  #streams = 0;
+  #queue = new Set(); // the clients that wait
+  #fair;
   #routes = null;
   #hosts;
   #origins;
@@ -242,6 +262,7 @@ export class Shield {
     // Requests one client may have at the upstream at once: without it, one client held every connection to it. Without
     // a rate limit there is no per-client accounting (all clients may share an address), so this is off too unless set.
     this.#concurrent = limits.concurrent === undefined ? (this.#limiter ? MAX_UPSTREAM / 4 : Infinity) : positiveInt('shield.limits.concurrent', limits.concurrent);
+    this.#fair = limits.concurrent === undefined && this.#limiter !== null;
     this.#agent = new http.Agent({ keepAlive: true, maxSockets: MAX_UPSTREAM });
   }
 
@@ -297,11 +318,11 @@ export class Shield {
       // Upstreams with CGI-style header names (PHP, WSGI, Rack) read X_Real_IP and X-Real-IP as the same HTTP_X_REAL_IP:
       // names with other characters than letters, digits, and dashes are dropped, as nginx does by default.
       if (!isPlainName(k)) {
-        if (kind === 'internal' || kind === 'forwarding') suspicious.push(k);
+        if (kind !== null) suspicious.push(k);
         continue;
       }
       if (HOP_BY_HOP.has(k) || listed.has(k) || kind === 'forwarding') continue;
-      if (kind === 'internal' || (kind === 'user' && !this.#o.trustProxy)) {
+      if (kind === 'internal' || kind === 'steering' || (kind === 'user' && !this.#o.trustProxy)) {
         suspicious.push(k);
         continue;
       }
@@ -327,22 +348,71 @@ export class Shield {
     return out;
   }
 
+  #client(req) {
+    const key = rateKey(this.#clientIp(req));
+    let client = this.#clients.get(key);
+    if (!client) this.#clients.set(key, (client = { key, active: 0, streams: 0, waiting: new Set(), bytes: 0, reading: 0 }));
+    return client;
+  }
+
+  /** Forget a client that has nothing here any more. */
+  #forget(client) {
+    // reading: a body of its may be on its way with no byte here yet. A record removed while in use would be counted beside a new one
+    if (client.active === 0 && client.bytes === 0 && client.reading === 0 && client.waiting.size === 0 && this.#clients.get(client.key) === client) this.#clients.delete(client.key);
+  }
+
+  /**
+   * Counts bytes of a body kept in memory for a client; false when they are more than it, or all together, may have.
+   * What one may have shrinks as the memory fills, so that a few clients do not take it all from the others.
+   */
+  #keep(client, n) {
+    const most = Math.max(MAX_WAITING, 4 * this.#o.maxBody);
+    const share = this.#concurrent !== Infinity ? Math.max(READ_FIRST, Math.min(Math.max(MAX_CLIENT_WAITING, this.#o.maxBody), (most - this.#waitingBytes) / 2)) : most;
+    if (client.bytes + n > share || this.#waitingBytes + n > most) return false;
+    client.bytes += n;
+    this.#waitingBytes += n;
+    return true;
+  }
+
+  #drop(client, n) {
+    client.bytes -= n;
+    this.#waitingBytes -= n;
+    this.#forget(client);
+  }
+
   #readBody(req) {
+    const client = this.#client(req);
+    client.reading++;
     return new Promise((resolve, reject) => {
       const chunks = [];
       let size = 0;
+      let over = false;
+      const done = (settle, value) => {
+        if (over) return;
+        over = true;
+        client.reading--;
+        this.#drop(client, size);
+        settle(value);
+      };
       req.on('data', (c) => {
-        size += c.length;
-        if (size > this.#o.maxBody) {
-          reject(new Reject(413, 'Payload too large', 'too_large'));
+        if (over) return;
+        if (size + c.length > this.#o.maxBody) {
+          done(reject, new Reject(413, 'Payload too large', 'too_large'));
           req.destroy();
           return;
         }
+        if (!this.#keep(client, c.length)) {
+          done(reject, new Reject(429, 'Too many requests at once', 'too_many_concurrent', 'bodies'));
+          return;
+        }
+        size += c.length;
         chunks.push(c);
       });
-      req.on('end', () => resolve(Buffer.concat(chunks)));
+      req.on('end', () => done(resolve, Buffer.concat(chunks)));
       // a client that left while sending: not an error of Shield's
-      req.on('error', () => reject(new Reject(400, 'Bad request', 'client_aborted')));
+      const left = () => done(reject, new Reject(400, 'Bad request', 'client_aborted'));
+      req.on('error', left);
+      req.on('close', left);
     });
   }
 
@@ -351,15 +421,20 @@ export class Shield {
    * ends without one: { body }.
    */
   #firstChar(req) {
+    const client = this.#client(req);
+    client.reading++;
     return new Promise((resolve, reject) => {
       const read = [];
       let size = 0;
       const done = (settle, value) => {
         for (const [name, fn] of listeners) req.off(name, fn);
+        client.reading--;
+        this.#drop(client, size);
         settle(value);
       };
       const look = () => {
         for (let chunk; (chunk = req.read()) !== null; ) {
+          if (!this.#keep(client, chunk.length)) return done(reject, new Reject(429, 'Too many requests at once', 'too_many_concurrent', 'bodies'));
           read.push(chunk);
           size += chunk.length;
           const at = chunk.findIndex((c) => c !== 32 && c !== 9 && c !== 10 && c !== 13 && c !== 0xef && c !== 0xbb && c !== 0xbf);
@@ -458,46 +533,86 @@ export class Shield {
     }
   }
 
+  /** Whether this client may take one more connection to the upstream, for a body sent on as it arrives (stream) or not. */
+  #mayStart(client, stream) {
+    if (this.#active >= MAX_UPSTREAM || client.active >= this.#concurrent) return false;
+    if (!this.#fair) return true; // a share set by hand, or none: it is what one client may have
+    // half of what is free, at most: the more are taken, the less one client may add, and a new one finds a place
+    if (client.active > 0 && client.active >= (MAX_UPSTREAM - this.#active) / 2) return false;
+    if (!stream) return true;
+    return this.#streams < MAX_STREAMS && (client.streams === 0 || client.streams < (MAX_STREAMS - this.#streams) / 2);
+  }
+
+  /** A place is free: to the clients that wait, each in its turn. */
+  #next() {
+    let looked = 0;
+    for (const client of this.#queue) {
+      if (this.#active >= MAX_UPSTREAM || ++looked > MAX_LOOKED_AT) return;
+      // behind the others, for its next
+      this.#queue.delete(client);
+      for (const go of client.waiting) {
+        if (!this.#mayStart(client, go.stream)) continue;
+        go();
+        break;
+      }
+      if (client.waiting.size) this.#queue.add(client);
+    }
+  }
+
   /**
    * Wait until this client has fewer than its share of requests at the upstream. Its others wait behind each other, not
    * in front of other clients. Returns what gives the place to the next one.
    */
-  #turn(req, size) {
-    const key = rateKey(this.#clientIp(req));
-    let client = this.#clients.get(key);
-    if (!client) this.#clients.set(key, (client = { active: 0, waiting: new Set(), bytes: 0 }));
-    const release = () => {
-      const [next] = client.waiting;
-      if (next) next();
-      else if (--client.active === 0) this.#clients.delete(key);
-    };
-    if (client.active < this.#concurrent) {
+  #turn(req, size, stream) {
+    const client = this.#client(req);
+    const start = () => {
       client.active++;
-      return release;
+      this.#active++;
+      if (stream) {
+        client.streams++;
+        this.#streams++;
+      }
+      return () => {
+        client.active--;
+        this.#active--;
+        if (stream) {
+          client.streams--;
+          this.#streams--;
+        }
+        this.#forget(client);
+        this.#next();
+      };
+    };
+    this.#next(); // those that wait come first, where there is a place for them
+    if (this.#mayStart(client, stream)) return start();
+    // bodies already read wait in memory, within the same limits as while they are read
+    if (!this.#keep(client, size)) {
+      this.#forget(client);
+      return Promise.reject(new Reject(429, 'Too many requests at once', 'too_many_concurrent'));
     }
-    // bodies already read wait in memory: together, up to MAX_WAITING bytes
-    if (client.bytes + size > MAX_CLIENT_WAITING || this.#waitingBytes + size > MAX_WAITING) return Promise.reject(new Reject(429, 'Too many requests at once', 'too_many_concurrent'));
-    this.#waitingBytes += size;
-    client.bytes += size;
     return new Promise((resolve, reject) => {
       const stop = () => {
-        if (client.waiting.delete(go)) {
-          this.#waitingBytes -= size;
-          client.bytes -= size;
-        }
         clearTimeout(timer);
         unwatch();
+        if (!client.waiting.delete(go)) return;
+        if (!client.waiting.size) this.#queue.delete(client);
+        this.#drop(client, size);
       };
       const go = () => {
+        const release = start(); // first: a client with nothing here is forgotten
         stop();
         resolve(release);
       };
+      go.stream = stream;
       const timer = setTimeout(() => {
+        const own = client.active > 0;
         stop();
-        reject(new Reject(429, 'Too many requests at once', 'too_many_concurrent'));
+        // its own requests are in the way, or everybody's
+        reject(own ? new Reject(429, 'Too many requests at once', 'too_many_concurrent') : new Reject(503, 'Service unavailable', 'upstream_busy'));
       }, QUEUE_MS);
       let unwatch = () => {};
       client.waiting.add(go);
+      this.#queue.add(client);
       unwatch = onSocketClose(req.socket, () => {
         stop();
         reject(new Reject(400, 'Bad request', 'client_aborted'));
@@ -534,7 +649,8 @@ export class Shield {
       const declared = this.#routes ? this.#declared(req, withBody) : null;
       const wanted = declared !== null && this.#schema(req, declared, () => this.#routes.needsBody(declared, { hasBody: withBody, type, encoding })) === true;
       let body;
-      if (inspect) checkCharset(type);
+      // whatever the type says it is: a parser set to every type decodes by the charset too
+      if (this.#o.pollutionGuard && withBody) checkCharset(type);
       const small = Number(req.headers['content-length'] ?? Infinity) <= READ_FIRST;
       // nothing says what it is, or only "text": to some apps a form
       const untyped = this.#o.pollutionGuard && withBody && !inspect;
@@ -557,7 +673,7 @@ export class Shield {
         }
       }
       if (wanted) this.#schema(req, declared, () => this.#routes.checkBody(declared, body ?? null, type));
-      const release = await this.#turn(req, body?.length ?? 0);
+      const release = await this.#turn(req, body?.length ?? 0, withBody && body === undefined);
       try {
         await this.#proxy(req, res, body);
       } finally {
@@ -689,7 +805,7 @@ export class Shield {
 
   /** Create an http.Server running this shield, with slow-client timeouts set. */
   createServer() {
-    const server = http.createServer({ requestTimeout: this.#o.requestTimeout, headersTimeout: this.#o.headersTimeout }, this.handle);
+    const server = http.createServer({ requestTimeout: this.#o.requestTimeout, headersTimeout: this.#o.headersTimeout, connectionsCheckingInterval: 5_000 }, this.handle);
     endStalled(server);
     markGated(server);
     server.on('upgrade', async (req, socket) => {

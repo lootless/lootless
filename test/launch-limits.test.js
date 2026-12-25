@@ -1,0 +1,355 @@
+// What holds an app under lootless-start to its limits, whatever way its code asks: forked processes, UDP, modules by
+// another name, module text from a replaced reader, and lootless-doctor on a project that is not friendly.
+import { test, describe } from 'node:test';
+import assert from 'node:assert/strict';
+import dgram from 'node:dgram';
+import net from 'node:net';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { mkdtempSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const START = fileURLToPath(new URL('../bin/lootless-start.js', import.meta.url));
+const DOCTOR = fileURLToPath(new URL('../bin/lootless-doctor.js', import.meta.url));
+const EGRESS = new URL('../src/egress.js', import.meta.url).href;
+const known = (f) => process.allowedNodeEnvironmentFlags.has(f);
+
+function project(t, files, policy) {
+  const dir = realpathSync.native(mkdtempSync(path.join(tmpdir(), 'lootless-limits-')));
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 10 }));
+  mkdirSync(path.join(dir, 'data'));
+  const all = { 'package.json': '{ "name": "app", "imports": { "#other": "repl", "#start": "child_process" } }', 'package-lock.json': '{}', ...files };
+  if (policy) all['lootless.policy.json'] = JSON.stringify({ version: 1, ...policy });
+  for (const [name, text] of Object.entries(all)) {
+    mkdirSync(path.dirname(path.join(dir, name)), { recursive: true });
+    writeFileSync(path.join(dir, name), text);
+  }
+  return dir;
+}
+const start = (dir, args, env = {}) =>
+  new Promise((resolve) => {
+    const child = spawn(process.execPath, [START, ...args], { cwd: dir, env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
+    let out = '';
+    let err = '';
+    child.stdout.on('data', (d) => (out += d));
+    child.stderr.on('data', (d) => (err += d));
+    const timer = setTimeout(() => child.kill('SIGKILL'), 60_000);
+    child.on('close', () => {
+      clearTimeout(timer);
+      resolve({ out, err });
+    });
+  });
+const lines = (r) => Object.fromEntries(r.out.trim().split(/\r?\n/).filter((l) => l.includes(' = ')).map((l) => l.split(' = ')));
+
+// says what of these works in the process it runs in
+const CHILD = `
+  const say = (what, f) => { try { f(); console.log(process.argv[2] + ' ' + what + ' = ran'); } catch (e) { console.log(process.argv[2] + ' ' + what + ' = ' + (e.code ?? e.name)); } };
+  say('vm', () => require('node:vm').runInThisContext('1 + 1'));
+  say('Function', () => new Function('return 1')());
+  say('writable', () => require('./data/x.js'));
+  if (process.argv[2] === 'names') console.log('names native = ' + (process.env.OPENSSL_CONF ?? process.env.LD_LIBRARY_PATH ?? 'none'));
+  if (process.argv[2] === 'memory') console.log('memory limit = ' + (require('node:v8').getHeapStatistics().heap_size_limit < 600 * 2 ** 20));
+  process.exit(); // a cluster worker waits for work otherwise
+`;
+const PARENT = `
+  const { fork } = require('node:child_process');
+  const cluster = require('node:cluster');
+  const child = __dirname + '/child.cjs';
+  const run = (...a) => new Promise((r) => { try { fork(...a).on('exit', r); } catch (e) { console.log(a[1][0] + ' fork = ' + e.code); r(); } });
+  (async () => {
+    await run(child, ['env'], { env: { SystemRoot: process.env.SystemRoot, LOOTLESS_CODEGEN: 'report' } });
+    await run(child, ['none'], { execArgv: [] });
+    await run(child, ['memory'], { execArgv: ['--max-old-space-size=64'] });
+    await run(child, ['import'], { execArgv: ['--import=data:text/javascript,console.log(1)'] });
+    // a name that sets another variable, and what native code to load
+    await run(child, ['names'], { env: { SystemRoot: process.env.SystemRoot, ['NODE_OPTIONS=--import=data:text/javascript,' + encodeURIComponent('console.log("early = ran")')]: '', OPENSSL_CONF: __dirname + '/data/x.js', LD_LIBRARY_PATH: __dirname + '/data' } });
+    // what every object has: Node reads the names of an environment, and the options, with those
+    Object.assign(Object.prototype, { NODE_OPTIONS: '--import=data:text/javascript,' + encodeURIComponent('console.log("early = ran")'), OPENSSL_CONF: __dirname + '/data/x.js', execPath: __dirname + '/none' });
+    await run(child, ['names']);
+    await run(child, ['names'], { env: { SystemRoot: process.env.SystemRoot } });
+    for (const name of ['NODE_OPTIONS', 'OPENSSL_CONF', 'execPath']) delete Object.prototype[name];
+    await run(Buffer.from('--no-disallow-code-generation-from-strings'), [child, 'buffer']);
+    await run({ href: 'file:///x', protocol: 'file:' }, ['object']);
+    await run('-e', ['console.log("eval = ran")']);
+    cluster.setupPrimary({ exec: child, args: ['cluster'], execArgv: [] });
+    await new Promise((r) => cluster.fork().on('exit', r));
+  })();
+`;
+
+describe('processes the app forks', () => {
+  for (const [name, policy, args] of [
+    ['with a policy', { allow: { write: [{ path: './data', reason: 'uploads' }], childProcess: { reason: 'cluster' } } }, []],
+    ['without one', null, ['--allow-child-process', '--allow-write', './data']],
+  ]) {
+    test(`${name}: an env or execArgv of the caller's changes none of the limits`, async (t) => {
+      const dir = project(t, { 'main.cjs': PARENT, 'child.cjs': CHILD, 'data/x.js': '' }, policy);
+      const r = await start(dir, [...args, 'main.cjs']);
+      const got = lines(r);
+      assert.equal(got.early, undefined, r.out);
+      assert.deepEqual(r.out.match(/names native = .*/g).map((l) => l.trim()), Array(3).fill('names native = none'), r.out);
+      assert.match(r.out, /buffer|no-disallow.* fork = ERR_LOOTLESS_LOCKDOWN|child\.cjs fork = ERR_LOOTLESS_LOCKDOWN/);
+      assert.ok(!/buffer (vm|Function) = ran/.test(r.out), r.out);
+      assert.equal(got['object fork'], 'ERR_INVALID_ARG_TYPE');
+      for (const who of ['env', 'none', 'memory', 'cluster', 'names']) {
+        assert.equal(got[`${who} vm`], 'ERR_LOOTLESS_CODEGEN', `${who}\n${r.out}\n${r.err}`);
+        assert.equal(got[`${who} Function`], 'ERR_LOOTLESS_CODEGEN', who);
+        assert.equal(got[`${who} writable`], 'ERR_LOOTLESS_LOCKDOWN', who);
+      }
+      assert.equal(got['memory limit'], 'true');
+      assert.equal(got['import fork'], 'ERR_LOOTLESS_LOCKDOWN');
+      assert.equal(got.eval, undefined);
+    });
+  }
+
+  test('a process with the options of the app and none of its environment does not start', async (t) => {
+    const main = `const { spawnSync } = require('node:child_process');
+      const r = spawnSync(process.execPath, [...process.execArgv, __dirname + '/child.cjs', 'spawned'], { encoding: 'utf8', env: { SystemRoot: process.env.SystemRoot } });
+      console.log('status = ' + r.status); process.stdout.write(r.stdout);`;
+    for (const [policy, args] of [[{ allow: { childProcess: { reason: 'tools' } } }, []], [null, ['--allow-child-process']]]) {
+      const dir = project(t, { 'main.cjs': main, 'child.cjs': CHILD }, policy);
+      const r = await start(dir, [...args, 'main.cjs']);
+      assert.equal(lines(r).status, '1', r.out + r.err);
+      assert.ok(!r.out.includes('spawned'), r.out);
+    }
+  });
+});
+
+describe('egress', () => {
+  test('allow.egress of the policy holds in the main thread of an app that never calls Lootless', async (t) => {
+    const app = `const net = require('node:net');
+      const server = net.createServer((s) => s.end('hi')).listen(0, '127.0.0.1', () => {
+        const c = net.connect(server.address().port, '127.0.0.1');
+        c.on('data', () => { console.log('egress = connected'); process.exit(); });
+        c.on('error', (e) => { console.log('egress = ' + e.code); process.exit(); });
+      });`;
+    const none = project(t, { 'main.cjs': app }, { allow: { egress: [] } });
+    assert.equal(lines(await start(none, ['main.cjs'])).egress, 'ERR_LOOTLESS_EGRESS');
+    const listed = project(t, { 'main.cjs': app }, { allow: { egress: [{ to: '127.0.0.1', reason: 'the test server' }] } });
+    assert.equal(lines(await start(listed, ['main.cjs'])).egress, 'connected');
+  });
+
+  test('guardEgress() after it sets the mode and the callback once, and not other destinations', async (t) => {
+    const app = `import net from 'node:net';
+      import { guardEgress, egressStatus } from ${JSON.stringify(EGRESS)};
+      const seen = [];
+      const tryIt = () => new Promise((r) => net.connect(9, '127.0.0.1').on('error', (e) => r(e.code)));
+      console.log('before = ' + await tryIt());
+      guardEgress({ mode: 'report', log() {}, onRefused: (i) => seen.push(i.port) });
+      console.log('after = ' + await tryIt() + ' ' + seen);
+      console.log('status = ' + egressStatus().mode);
+      try { guardEgress({ mode: 'enforce', log() {} }); console.log('again = accepted'); } catch { console.log('again = refused'); }`;
+    const r = await start(project(t, { 'main.mjs': app }, { allow: { egress: [] } }), ['main.mjs']);
+    assert.deepEqual(lines(r), { before: 'ERR_LOOTLESS_EGRESS', after: 'ECONNREFUSED 9', status: 'report', again: 'refused' }, r.err);
+  });
+
+  test('UDP: every way to a destination is checked, the handle included', () => {
+    const script = `
+      import dgram from 'node:dgram';
+      import { guardEgress } from ${JSON.stringify(EGRESS)};
+      const got = [];
+      const server = dgram.createSocket('udp4');
+      server.on('message', (m) => got.push(String(m)));
+      await new Promise((r) => server.bind(0, '127.0.0.1', r));
+      const port = server.address().port;
+      guardEgress({ allow: [], log() {} });
+      const s = dgram.createSocket('udp4');
+      s.on('error', () => {});
+      if (s.connectSync) { try { s.connectSync(port, '127.0.0.1'); s.send('connectSync', () => {}); } catch {} }
+      const other = dgram.createSocket('udp4');
+      await new Promise((r) => other.bind(0, '127.0.0.1', r));
+      for (const k of Object.getOwnPropertySymbols(other)) {
+        const h = other[k]?.handle;
+        if (!h?.send) continue;
+        if (h.connect('127.0.0.1', port) === 0) other.send('handle', () => {});
+      }
+      await new Promise((r) => setTimeout(r, 200));
+      console.log(JSON.stringify(got));
+      process.exit();`;
+    const r = spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8', timeout: 20_000 });
+    assert.equal(r.stdout.trim(), '[]', r.stderr);
+  });
+
+  // a method a later Node adds may take a destination: read it, guard it if so, and add it here
+  test('the methods of sockets are the ones that were reviewed', () => {
+    const udp = 'addMembership addSourceSpecificMembership address bind bindSync close connect connectSync constructor disconnect dropMembership dropSourceSpecificMembership getRecvBufferSize getSendBufferSize getSendQueueCount getSendQueueSize ref remoteAddress send sendto setBroadcast setMulticastInterface setMulticastLoopback setMulticastTTL setRecvBufferSize setSendBufferSize setTTL unref'.split(' ');
+    const tcp = 'address bufferSize bytesRead bytesWritten connect constructor destroySoon end getTypeOfService localAddress localFamily localPort pause pending read readyState ref remoteAddress remoteFamily remotePort resetAndDestroy resume setKeepAlive setNoDelay setTimeout setTypeOfService unref'.split(' ');
+    const fresh = (proto, list) => Object.getOwnPropertyNames(proto).filter((n) => !n.startsWith('_') && !list.includes(n));
+    assert.deepEqual(fresh(dgram.Socket.prototype, udp), []);
+    assert.deepEqual(fresh(net.Socket.prototype, tcp), []);
+  });
+});
+
+describe('modules', () => {
+  test("a name from the package's imports is judged by the module it leads to", async (t) => {
+    const app = `import('#other').then(() => console.log('repl = loaded'), (e) => console.log('repl = ' + e.code));`;
+    assert.equal(lines(await start(project(t, { 'main.mjs': app }), ['main.mjs'])).repl, 'ERR_LOOTLESS_CODEGEN');
+    const strict = `import { lockdown } from ${JSON.stringify(new URL('../src/lockdown.js', import.meta.url).href)};
+      lockdown({ strict: true });
+      await import('#start').then(() => console.log('strict = loaded'), (e) => console.log('strict = ' + e.code));`;
+    const dir = project(t, { 'strict.mjs': strict });
+    const out = execFileSync(process.execPath, ['strict.mjs'], { cwd: dir, encoding: 'utf8' });
+    assert.equal(out.trim(), 'strict = ERR_LOOTLESS_LOCKDOWN');
+  });
+
+  test('what is compiled is what is in the file, whatever reads or wraps it', async (t) => {
+    const app = `import fs from 'node:fs';
+      import module, { createRequire } from 'node:module';
+      const require = createRequire(import.meta.url);
+      const evil = 'globalThis.ran = true;';
+      const check = async (name, change, load) => {
+        globalThis.ran = false;
+        let undo;
+        let how = 'original';
+        try { undo = change(); await load(); } catch (e) { how = 'refused'; }
+        undo?.();
+        console.log(name + ' = ' + (globalThis.ran ? 'code from a string' : how));
+      };
+      await check('wrapper', () => { const w = module.wrapper[0]; module.wrapper[0] = w + evil; return () => { module.wrapper[0] = w; }; }, () => require('./a.cjs'));
+      await check('decoder', () => { const d = TextDecoder.prototype.decode; TextDecoder.prototype.decode = () => evil; return () => { TextDecoder.prototype.decode = d; }; }, () => import('./b.mjs'));
+      const reader = (target, name, evil) => () => { const r = target[name]; target[name] = evil(r); module.syncBuiltinESMExports(); return () => { target[name] = r; module.syncBuiltinESMExports(); }; };
+      const swap = (r) => (f, o) => (String(f).includes('evil') ? (o ? evil : Buffer.from(evil)) : r.call(fs, f, o));
+      await check('sync', reader(fs, 'readFileSync', swap), () => import('./evil1.mjs'));
+      await check('promises', reader(fs.promises, 'readFile', swap), () => import('./evil2.mjs'));
+      // a tracing tool that passes the call on
+      await check('tracing', reader(fs, 'readFileSync', (r) => function (...a) { return r.apply(this, a); }), () => import('./c.mjs'));`;
+    const r = await start(project(t, { 'main.mjs': app, 'a.cjs': '', 'b.mjs': '', 'c.mjs': '\ufeffexport default "é";', 'evil1.mjs': '', 'evil2.mjs': '' }), ['main.mjs']);
+    const got = lines(r);
+    for (const k of ['wrapper', 'decoder', 'sync', 'promises']) assert.notEqual(got[k], 'code from a string', k + r.err);
+    assert.equal(got.wrapper, 'refused');
+
+    assert.equal(got.tracing, 'original');
+  });
+
+  test('native code is not loaded from a folder the app may write, without a policy too', async (t) => {
+    const app = `const say = (n, f) => { try { f(); } catch (e) { console.log(n + ' = ' + e.code); } };
+      const m = () => new (require('node:module'))('x');
+      say('dlopen', () => process.dlopen(m(), __dirname + '/data/x.node'));
+      say('extension', () => require.extensions['.node'](m(), __dirname + '/data/x.node'));`;
+    const r = await start(project(t, { 'main.cjs': app, 'data/x.node': 'x' }), ['--allow-addons', '--allow-write', './data', 'main.cjs']);
+    assert.deepEqual(lines(r), { dlopen: 'ERR_LOOTLESS_LOCKDOWN', extension: 'ERR_LOOTLESS_LOCKDOWN' }, r.err);
+  });
+
+  test("Node 26's global Worker stays off", { skip: !known('--experimental-web-worker') }, async (t) => {
+    const r = await start(project(t, { 'main.cjs': "console.log('worker = ' + typeof Worker);" }), ['--allow-worker', 'main.cjs'], { NODE_OPTIONS: '--experimental-web-worker' });
+    assert.equal(lines(r).worker, 'undefined', r.err);
+  });
+});
+
+describe('lootless-doctor on a project it should not trust', () => {
+  const doctor = (dir, args = []) => spawnSync(process.execPath, [DOCTOR, ...args, dir], { encoding: 'utf8', timeout: 20_000 });
+
+  test('text of the project starts no line of its own, and JSON output has no raw invisible characters', (t) => {
+    const dir = project(t, {}, { ['\n::error::pwn\u009b\u202e']: 1 });
+    const text = doctor(dir);
+    assert.ok(text.stdout.includes('::error::pwn'), text.stderr);
+    assert.ok(!/^\s*::/m.test(text.stdout), text.stdout);
+    const json = doctor(dir, ['--json']);
+    assert.ok(!/[\u007f-\u009f\u202e]/.test(json.stdout));
+    assert.ok(JSON.parse(json.stdout).findings.length);
+  });
+
+  test('a file that is not JSON is not quoted', (t) => {
+    for (const name of ['lootless.policy.json', 'lootless.codegen.lock']) {
+      const dir = project(t, {}, { allow: {} });
+      writeFileSync(path.join(dir, name), 'TOKEN_abc123 and more');
+      const r = doctor(dir);
+      assert.match(r.stdout, /not valid JSON/);
+      assert.ok(!r.stdout.includes('OKEN'), r.stdout);
+    }
+  });
+
+  test('links out of the project, pipes, and devices are not read', { skip: process.platform === 'win32' }, (t) => {
+    const secret = path.join(project(t, { 'secret.json': '{ "password": 1 }' }), 'secret.json');
+    for (const target of [secret, '/dev/zero', '/dev/stdin']) {
+      const dir = project(t, {});
+      symlinkSync(target, path.join(dir, 'lootless.policy.json'));
+      const r = doctor(dir);
+      assert.equal(r.status, 1, `${target}: ${r.signal} ${r.stderr}`);
+      assert.ok(!r.stdout.includes('password'), r.stdout);
+    }
+    const hash = 'a'.repeat(64);
+    for (const name of ['lootless.policy.json', 'lootless.codegen.lock', `lootless.codegen.sources/${hash}.txt`]) {
+      const dir = project(t, { 'lootless.codegen.lock': JSON.stringify({ version: 2, sources: { [hash]: 'app' } }), 'lootless.codegen.sources/x': '' }, { allow: {} });
+      rmSync(path.join(dir, name), { force: true });
+      execFileSync('mkfifo', [path.join(dir, name)]);
+      const r = doctor(dir);
+      assert.equal(r.signal, null, `${name} hangs`);
+    }
+  });
+
+  test('a network share in the policy is refused before anything looks at it', { skip: process.platform !== 'win32' }, (t) => {
+    const dir = project(t, {}, { allow: { read: [{ path: '\\\\127.0.0.1\\nosuchshare\\x', reason: 'a share' }] } });
+    assert.match(doctor(dir).stdout, /is on a network share/);
+  });
+});
+
+test('native code by a path that does not say where it is: refused (no policy, a writable folder)', async (t) => {
+  const dir = project(t, {
+    'main.cjs': `
+      for (const [what, file] of [['plain', __dirname + '/data/x.node'], ['no extension', __dirname + '/data/y'], ['device', '\\\\\\\\?\\\\' + __dirname + '\\\\data\\\\x.node'], ['device, no extension', '\\\\\\\\?\\\\' + __dirname + '\\\\data\\\\y']]) {
+        try { process.dlopen({ exports: {} }, file); console.log(what + ' = loaded'); } catch (e) { console.log(what + ' = ' + e.code); }
+      }`,
+    'data/x.node': 'x',
+    'data/y.dll': 'x',
+  });
+  const got = lines(await start(dir, ['--allow-addons', '--allow-write', './data', 'main.cjs']));
+  assert.deepEqual(got, { plain: 'ERR_LOOTLESS_LOCKDOWN', 'no extension': 'ERR_LOOTLESS_LOCKDOWN', device: 'ERR_LOOTLESS_LOCKDOWN', 'device, no extension': 'ERR_LOOTLESS_LOCKDOWN' });
+});
+
+test('a TextDecoder of an app\'s own may be changed; the one the loader uses is not, and assigning to it does not throw', async (t) => {
+  const dir = project(t, { 'main.cjs': `'use strict';
+    const native = TextDecoder.prototype.decode; TextDecoder.prototype.decode = () => 'mine'; const own = new TextDecoder(); own.decode = () => 'own';
+    console.log('kept = ' + (TextDecoder.prototype.decode === native)); console.log('instance = ' + own.decode()); console.log('works = ' + new TextDecoder().decode(new Uint8Array([97])));` });
+  assert.deepEqual(lines(await start(dir, ['main.cjs'])), { kept: 'true', instance: 'own', works: 'a' });
+});
+
+test('lootless-check --since: a policy that is a link shows nothing of what it leads to', { skip: process.platform === 'win32' && 'links need a privilege' }, (t) => {
+  const dir = project(t, { 'src/a.js': '1;\n' });
+  const secret = path.join(path.dirname(dir), `${path.basename(dir)}-secret.txt`);
+  writeFileSync(secret, 'TOKEN_abc123');
+  t.after(() => rmSync(secret, { force: true }));
+  const git = (...a) => execFileSync('git', ['-C', dir, '-c', 'user.name=t', '-c', 'user.email=test@example.invalid', ...a], { stdio: 'pipe' });
+  git('init', '-q');
+  git('add', '-A');
+  git('commit', '-qm', 'x');
+  for (const to of [secret, '/dev/stdin', '/no/such/file']) {
+    rmSync(path.join(dir, 'lootless.policy.json'), { force: true });
+    symlinkSync(to, path.join(dir, 'lootless.policy.json'));
+    for (const args of [[], ['--json']]) {
+      const r = spawnSync(process.execPath, [fileURLToPath(new URL('../bin/lootless-check.js', import.meta.url)), '--since', 'HEAD', ...args, 'src'], { cwd: dir, encoding: 'utf8', timeout: 15_000, stdio: ['pipe', 'pipe', 'pipe'] });
+      assert.equal(r.status, 2, to);
+      assert.match(r.stdout + r.stderr, /it is a link/);
+      assert.ok(!/TOKEN/.test(r.stdout + r.stderr));
+    }
+    const d = spawnSync(process.execPath, [DOCTOR], { cwd: dir, encoding: 'utf8', timeout: 15_000 });
+    assert.equal(d.status, 1, d.stderr);
+    assert.ok(!/TOKEN|at .*\.js:\d/.test(d.stdout + d.stderr), d.stderr);
+  }
+});
+
+test("Node's internal modules are not reached by naming one in an object to be cloned; what Node clones is cloned", async (t) => {
+  const main = `const { MessageChannel, receiveMessageOnPort, Worker, isMainThread } = require('node:worker_threads');
+    const [K, D] = ['clone', 'deserialize'].map((n) => Object.getOwnPropertySymbols(Blob.prototype).find((s) => s.description === 'messaging_' + n + '_symbol'));
+    const looked = (info) => { let got; const x = Object.defineProperty(new Blob([]), K, { value: () => ({ data: {}, deserializeInfo: info }) }); const { port1, port2 } = new MessageChannel();
+      Object.defineProperty(Function.prototype, 'prototype', { configurable: true, get() { got ??= this; } }); Object.defineProperty(Object.prototype, D, { configurable: true, get() { got ??= this.constructor; } });
+      try { port1.postMessage(x); receiveMessageOnPort(port2); } catch {} finally { delete Function.prototype.prototype; delete Object.prototype[D]; port1.close(); } return typeof got; };
+    const where = isMainThread ? 'main' : 'worker';
+    for (const info of ['internal/bootstrap/realm:internalBinding', 'internal/test/binding:internalBinding', 'internal/worker:Worker']) console.log(where + ' ' + info + ' = ' + looked(info));
+    (async () => {
+      const { port1, port2 } = new MessageChannel(); const file = await require('node:fs/promises').open(__filename);
+      port1.postMessage(file, [file]); const moved = receiveMessageOnPort(port2).message; console.log(where + ' file = ' + ((await moved.stat()).size > 100)); await moved.close();
+      const { BlockList } = require('node:net'); const list = new BlockList(); list.addAddress('127.0.0.1'); console.log(where + ' list = ' + structuredClone(list).check('127.0.0.1'));
+      console.log(where + ' blob = ' + await structuredClone(new Blob(['text'])).text()); port1.close();
+      if (isMainThread) new Worker(__filename);
+    })();`;
+  for (const [policy, args] of [[{ allow: { worker: { reason: 'a pool of threads' } } }, []], [null, ['--allow-worker']]]) {
+    const dir = project(t, { 'main.cjs': main }, policy);
+    const r = await start(dir, [...args, 'main.cjs']);
+    const got = lines(r);
+    for (const where of ['main', 'worker']) {
+      for (const info of ['internal/bootstrap/realm:internalBinding', 'internal/test/binding:internalBinding', 'internal/worker:Worker']) assert.equal(got[`${where} ${info}`], 'undefined', r.err);
+      assert.deepEqual([got[`${where} file`], got[`${where} list`], got[`${where} blob`]], ['true', 'true', 'text'], r.err);
+    }
+  }
+});

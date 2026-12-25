@@ -78,3 +78,28 @@ test('vault: connections cannot take the memory of the key server together', asy
     await server.close();
   }
 });
+
+test('vault: what a client of the key server sends as a name is logged neither as it came nor as often as it comes', async () => {
+  const id = randomUUID();
+  const socketPath = process.platform === 'win32' ? `\\\\.\\pipe\\lootless-keyd-${id}` : path.join(tmpdir(), `lk-${id.slice(0, 12)}.sock`);
+  const token = generateVaultKey();
+  const events = [];
+  const server = await startKeyServer({ socketPath, token, keys: [{ id: 'k1', key: generateVaultKey() }], indexKey: generateVaultKey(), fields: { 'notes.text': {} }, onEvent: (e) => events.push(e), logger: { info() {}, warn() {}, error() {} } });
+  const store = memoryKeyStore();
+  const vault = createVault({ remote: { socketPath, token }, store });
+  try {
+    const mine = vault.for('alice');
+    await mine.seal('notes.text', 'r', 'x');
+    for (let i = 0; i < 150; i++) await mine.open('notes.text', 'r', `lv1.${'A'.repeat(60)}`).catch(() => {});
+    // and of a client without the token
+    for (let i = 0; i < 150; i++) await createVault({ remote: { socketPath, token: generateVaultKey() }, store: memoryKeyStore() }).for('eve').seal('notes.text', 'r', 'x').catch(() => {});
+    const refused = events.filter((e) => e.type === 'vault_keyd_auth_failed').length;
+    assert.ok(refused > 0 && refused <= 100, `${refused}`);
+    const failed = events.filter((e) => e.type === 'vault_open_failed');
+    assert.ok(failed.length > 0 && failed.length <= 100, `${failed.length}`);
+    assert.deepEqual([failed[0].sub, failed[0].field], ['alice', 'notes.text']);
+  } finally {
+    await vault.close();
+    await server.close();
+  }
+});

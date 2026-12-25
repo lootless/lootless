@@ -35,19 +35,21 @@
 // allow.egress is the other way round: without it the app may connect anywhere but cloud metadata; with it, only to
 // the destinations listed (src/egress.js). createApp and guardEgress take it from here when a policy exists.
 import { leaves } from './paths.js';
-import { readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { lstatSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { projectRoot, isTop } from './project.js';
 import { StringPrototypeSplit, StringPrototypeStartsWith, FsRealpathSyncNative } from './primordials.js';
 import { LOCK_FILE } from './codegen-lock.js';
 import { ConfigError, didYouMean } from './errors.js';
 import { parseEgressEntry } from './egress-entry.js';
+import { readText, jsonProblem, onOtherHost, visible } from './project-file.js';
 import { GATE_MODES, GATE_RULES } from './start-gate.js';
 import { headerKind } from './request-gate.js';
 import { ADVISORY_MODES } from './node-version.js';
 
 export const POLICY_FILE = 'lootless.policy.json';
 const PACKAGE_NAME = /^(@[a-z0-9][\w.-]*\/)?[a-z0-9][\w.-]*$/;
+const MAX_POLICY = 4 * 2 ** 20;
 const MIN_REASON = 4;
 const MAX_GLOB = 200;
 const MAX_GLOB_STARS = 8;
@@ -61,6 +63,13 @@ export const inside = (p, d) => {
   return rel === '' || !leaves(rel);
 };
 
+const isLink = (p) => {
+  try {
+    return lstatSync(p).isSymbolicLink();
+  } catch {
+    return false;
+  }
+};
 const exists = (p) => {
   try {
     statSync(p);
@@ -101,7 +110,9 @@ export function findPolicy(from) {
   const root = projectRoot(file);
   if (isTop(root)) return null;
   const candidate = path.join(root, POLICY_FILE);
-  return exists(candidate) ? candidate : null;
+  // (one that leads to another machine is there, and refused when it is loaded: to look at it would be to sign in there)
+  // as is a link that leads nowhere: an app that has a policy does not start without it
+  return onOtherHost(candidate, root) || exists(candidate) || isLink(candidate) ? candidate : null;
 }
 
 /**
@@ -191,7 +202,7 @@ export function loadPolicy(file, { entry } = {}) {
   const name = path.basename(file);
   // Problems are collected: a field that fails is skipped (SKIP) and the rest of the file is still checked
   const found = [];
-  const note = (where, message, fix) => found.push({ message: `${where ? `${where}: ` : ''}${message}`, fix });
+  const note = (where, message, fix) => found.push({ message: visible(`${where ? `${where}: ` : ''}${message}`), fix }); // names in it are the file's
   const fail = (where, message, fix) => {
     note(where, message, fix);
     throw SKIP;
@@ -208,10 +219,14 @@ export function loadPolicy(file, { entry } = {}) {
     if (found.length) throw new PolicyError(name, found);
   };
   let raw;
+  if (onOtherHost(file, path.dirname(file))) {
+    note('', 'it is a link to another machine', 'keep the file itself in the project');
+    finish();
+  }
   try {
-    raw = JSON.parse(readFileSync(file, 'utf8'));
+    raw = JSON.parse(readText(file, MAX_POLICY));
   } catch (e) {
-    note('', `not valid JSON (${e.message})`);
+    note('', e instanceof SyntaxError ? `not valid JSON (${jsonProblem(e)})` : `cannot be read (${e.code?.startsWith('LOOTLESS_') ? e.message : e.code})`);
     finish();
   }
   const dir = path.dirname(canonical(file));
@@ -283,6 +298,7 @@ export function loadPolicy(file, { entry } = {}) {
       only(e, w, ['path', 'reason']);
       if (typeof e.path !== 'string' || !e.path) fail(w, 'needs a "path"', '"path": "./data"   (relative to the policy file)');
       const resolved = path.resolve(dir, e.path);
+      if (onOtherHost(resolved, dir)) fail(w, `${e.path} is on a network share`, 'give it a drive letter (net use), and name that');
       if (!exists(resolved)) fail(w, `${e.path} does not exist`, 'create it first, or fix the path (relative to the policy file)');
       const p = canonical(resolved);
       // code the app can write is code an attacker can plant: no write path may hold the project's code

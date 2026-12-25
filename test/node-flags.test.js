@@ -130,10 +130,10 @@ describe('[node flags] the app, from its policy', () => {
 });
 
 describe('[node flags] the key server', () => {
-  const start = (dir, socketPath, config = path.join(dir, 'keyd.json')) => {
+  const start = (dir, socketPath, config = path.join(dir, 'keyd.json'), options = []) => {
     writeFileSync(path.join(dir, 'keyd.json'), JSON.stringify({ socketPath, fields: { 'n.t': {} } }));
     const token = generateVaultKey();
-    const child = spawn(process.execPath, ['--import', new URL('./fixtures/keyd-probe.mjs', import.meta.url).href, path.join(ROOT, 'bin', 'lootless-keyd.js'), config], {
+    const child = spawn(process.execPath, [...options, '--import', new URL('./fixtures/keyd-probe.mjs', import.meta.url).href, path.join(ROOT, 'bin', 'lootless-keyd.js'), config], {
       cwd: dir,
       env: { ...process.env, NODE_OPTIONS: NET ? '' : '--allow-child-process', LOOTLESS_VAULT_KEYS: `k1:${generateVaultKey()}`, LOOTLESS_VAULT_TOKEN: token, PROBE_SOCKET: path.resolve(dir, socketPath), PROBE_SECRET: path.join(dir, '.env') },
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -188,7 +188,28 @@ describe('[node flags] the key server', () => {
     } finally {
       vault.close();
       child.kill('SIGKILL');
-      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+    }
+  });
+
+  test("under the caller's own, wider permissions: its own replace them", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'nf-'));
+    const socketPath = windows ? `\\\\.\\pipe\\nf-wide-${process.pid}` : path.join(dir, 'keyd.sock');
+    writeFileSync(path.join(dir, '.env'), 'SECRET=1');
+    const wide = ['--permission', '--allow-fs-read', '*', '--allow-fs-write=*', '--allow-child-process', '--allow-worker', ...(NET ? ['--allow-net'] : [])];
+    const { child, probe, out } = start(dir, socketPath, undefined, wide);
+    try {
+      let p = await probe;
+      // on Windows the first process stays, and answers too
+      for (let i = 0; i < 100 && p.child; i++) {
+        await new Promise((r) => setTimeout(r, 50));
+        p = JSON.parse([...out().matchAll(/^PROBE (.*)$/gm)].at(-1)[1]);
+      }
+      assert.deepEqual([p.child, p.worker, p.readSecret, p.writeBeside], [false, false, false, false], out());
+    } finally {
+      child.kill('SIGKILL');
+      await new Promise((r) => setTimeout(r, 300));
+      rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
   });
 

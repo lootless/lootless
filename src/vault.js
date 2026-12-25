@@ -647,6 +647,8 @@ class Limits {
   }
 }
 
+/** Failures to open a value that the key server reports in a minute. */
+const MAX_REPORTS = 100;
 const str = (v, max) => typeof v === 'string' && v.length > 0 && v.length <= max;
 
 /**
@@ -682,6 +684,23 @@ export async function startKeyServer(options) {
     }
   };
 
+  // an event that a client can cause is not logged as often as it comes; and what one that holds the token sends as a
+  // name is not logged as it came
+  const windows = new Map(); // type → { since, count }
+  const report = (event) => {
+    const now = Date.now();
+    let w = windows.get(event.type);
+    if (!w) windows.set(event.type, (w = { since: now, count: 0 }));
+    if (now - w.since >= 60_000) {
+      if (w.count > MAX_REPORTS) onEvent({ type: event.type, reason: 'not_reported', count: w.count - MAX_REPORTS });
+      w.since = now;
+      w.count = 0;
+    }
+    if (++w.count <= MAX_REPORTS) onEvent(event);
+  };
+  const name = (v) => (str(v, 256) ? v : typeof v === 'number' ? v : undefined);
+  const reportFailure = (reason, req) => report({ type: 'vault_open_failed', reason, sub: name(req.sub), field: name(req.field) });
+
   let preauth = 0;
   const sockets = new Set();
   const partial = new Map(); // socket → bytes of a frame that is not complete
@@ -711,7 +730,7 @@ export async function startKeyServer(options) {
     readFrames(socket, () => (lanes ? MAX_FRAME : PREAUTH_FRAME), (m) => {
       if (!lanes) {
         if (m?.t !== 'auth' || !str(m.mac, 64) || !str(m.nonce, 64) || !safeEqual(m.mac, proof(token, 'client', ns, m.nonce))) {
-          onEvent({ type: 'vault_keyd_auth_failed' });
+          report({ type: 'vault_keyd_auth_failed' });
           return socket.destroy();
         }
         leavePreauth();
@@ -724,7 +743,7 @@ export async function startKeyServer(options) {
       try {
         req = lanes.in.open(m);
       } catch {
-        onEvent({ type: 'vault_keyd_frame_rejected' });
+        report({ type: 'vault_keyd_frame_rejected' });
         return socket.destroy();
       }
       if (!req || typeof req !== 'object' || !Number.isSafeInteger(req.id)) return socket.destroy();
@@ -733,7 +752,7 @@ export async function startKeyServer(options) {
         reply = { id: req.id, ok: true, ...handle(req) };
       } catch (e) {
         if (e instanceof VaultError) {
-          if (OPEN_FAILURES.has(e.reason)) onEvent({ type: 'vault_open_failed', reason: e.reason, sub: req.sub, field: req.field });
+          if (OPEN_FAILURES.has(e.reason)) reportFailure(e.reason, req);
           reply = { id: req.id, ok: false, reason: e.reason, status: e.status, detail: e.message.slice(7) };
         } else reply = { id: req.id, ok: false, reason: 'bad_request', status: 400, detail: String(e?.message ?? e).slice(0, 200) };
       }
@@ -752,7 +771,7 @@ export async function startKeyServer(options) {
       return false;
     });
     function tooMuch() {
-      onEvent({ type: 'vault_keyd_overloaded' });
+      report({ type: 'vault_keyd_overloaded' });
       socket.destroy();
     }
   });
