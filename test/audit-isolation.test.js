@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createIsolation } from '../src/isolation/index.js';
 import { startSandboxHost } from '../src/isolation/remote.js';
+import { unsealed } from './unsealed.js';
 
 const HANDLERS = new URL('./fixtures/handlers.js', import.meta.url);
 const WASM_HANDLERS = new URL('./fixtures/wasm-handlers.js', import.meta.url);
@@ -17,8 +18,8 @@ const socketName = (name) => (process.platform === 'win32' ? `\\\\.\\pipe\\lootl
 function runner(pool) {
   return (user, code, handler = 'rce') => pool.run({ user: { id: user }, session: user, handler, ops: [], request: { body: { code } } }).then((value) => ({ value }), (e) => ({ status: e.status }));
 }
-async function withPool(make, fn, onEvent = () => {}) {
-  const iso = createIsolation({ env: 'test', onEvent });
+async function withPool(make, fn, onEvent = () => {}, create = createIsolation) {
+  const iso = create({ env: 'test', onEvent });
   try {
     const pool = make(iso);
     await fn(runner(pool), pool);
@@ -205,7 +206,7 @@ describe('[audit] isolation, second round', () => {
       do r = await run('alice', 'return 1'); while (r.status && Date.now() - from < 8_000);
       assert.deepEqual(r, { value: 1 });
       assert.ok(events.includes('shard_crashed'));
-    }, (e) => events.push(e.type));
+    }, (e) => events.push(e.type), (await unsealed()).createIsolation);
   });
 
   test('cell tier: no way to a new realm, and no message that ends the shard', async () => {
@@ -213,7 +214,7 @@ describe('[audit] isolation, second round', () => {
       assert.deepEqual(await run('alice', 'globalThis.mine = 1; return 1'), { value: 1 });
       const realm = await run('mallory', "const vm = process.getBuiltinModule('node:vm'); return typeof vm.createScript('globalThis').runInNewContext().WebAssembly");
       assert.deepEqual(realm, { status: 500 });
-      await run('mallory', "const { parentPort, MessageChannel } = process.getBuiltinModule('node:worker_threads'); const { port1 } = new MessageChannel(); parentPort.postMessage({ t: 'call', id: port1, req: -1 }, [port1]); await new Promise((r) => setTimeout(r, 300)); return 1");
+      await run('mallory', "const { parentPort, MessageChannel } = process.getBuiltinModule('node:worker_threads'); const { port1 } = new MessageChannel(); parentPort.postMessage({ t: 'call', id: port1, req: -1, json: 'null' }, [port1]); await new Promise((r) => setTimeout(r, 300)); return 1");
       assert.deepEqual(await run('alice', 'return globalThis.mine'), { value: 1 });
     });
   });
@@ -319,7 +320,7 @@ describe('[audit] isolation, second round', () => {
       do r = await run('alice', 'return 1'); while ((r.status || !events.includes('shard_crashed')) && Date.now() - from < 20_000);
       assert.ok(events.includes('shard_crashed'));
       assert.deepEqual(r, { value: 1 });
-    }, (e) => events.push(e.type));
+    }, (e) => events.push(e.type), (await unsealed()).createIsolation);
   });
 
   test('a long frame that keeps coming is waited for, one that stops is not', async () => {
@@ -345,6 +346,7 @@ describe('[audit] isolation, second round', () => {
   });
 
   test('output without end costs the app no more than a little, in the process tier and for a cell', async () => {
+    const open = await unsealed();
     const flood = `${fs} const f = Buffer.alloc(1 << 20, 120); setTimeout(() => { for (;;) try { fs.writeSync(1, f); } catch {} }, 20); return 1`;
     for (const make of [(iso) => iso.pool({ module: HANDLERS, size: 1, log: () => {} }), (iso) => iso.cells({ module: HANDLERS, shards: 1, log: () => {} })]) {
       await withPool(make, async (run) => {
@@ -355,7 +357,7 @@ describe('[audit] isolation, second round', () => {
         const { user, system } = process.cpuUsage(before);
         assert.ok(user + system < 500_000, `${user + system} us in 1.5 s`);
         assert.deepEqual(await run('alice', 'return 1'), { value: 1 });
-      });
+      }, undefined, open.createIsolation);
     }
   });
 

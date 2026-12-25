@@ -23,7 +23,7 @@ import { spawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { nodeFlags, pathForms, dropPermissionOptions } from '../src/node-flags.js';
+import { nodeFlags, pathForms, dropPermissionOptions, withoutPermissions } from '../src/node-flags.js';
 import { startKeyServer } from '../src/vault.js';
 import { lockdown } from '../src/lockdown.js';
 
@@ -33,7 +33,15 @@ if (!file || process.argv.length > 3) {
   process.exit(2);
 }
 const config = JSON.parse(readFileSync(file, 'utf8'));
-if (!process.permission) await restart();
+// A permission model that is on may be the caller's, and wider: what counts is what this process may not do.
+// Files: asked about one that nobody would name. Asked about none, or about the root folder, Node 22 says yes when some are allowed.
+const elsewhere = path.join(path.parse(process.execPath).root, 'lootless-keyd-asks', 'about-any-file');
+const held = () => process.permission && ['child', 'worker', 'addon'].every((p) => !process.permission.has(p)) && ['fs.read', 'fs.write'].every((p) => !process.permission.has(p, elsewhere));
+if (!held()) {
+  // started again, and still not held: options of the caller's that this program did not see
+  if (process.env.LOOTLESS_KEYD_CHILD !== undefined) throw new Error('[lootless] keyd: could not be started with its permissions');
+  await restart();
+}
 
 /** This program again, held to what a key server needs. Returns only in a process that is (never here). */
 async function restart() {
@@ -42,13 +50,13 @@ async function restart() {
   const files = socket ? pathForms([path.dirname(socket)]).map((dir) => path.join(dir, path.basename(socket))) : [];
   const self = fileURLToPath(import.meta.url);
   const flags = nodeFlags({ read: [fileURLToPath(new URL('..', import.meta.url)), path.resolve(file)], write: files, net: true });
-  const args = [...process.execArgv, ...flags, self, file];
-  const env = { ...process.env };
+  const args = [...withoutPermissions(process.execArgv), ...flags, self, file];
+  const env = { ...process.env, LOOTLESS_KEYD_CHILD: '1' };
   if (dropPermissionOptions(env)) process.stderr.write('[lootless] keyd: ignoring permission options in NODE_OPTIONS\n');
   // in place: the same process, so a supervisor's signals reach the key server, and no second one holds the keys
   if (process.platform !== 'win32') process.execve(process.execPath, [process.execPath, ...args], env);
   // Windows cannot: a child, which ends when this process does (its 'disconnect')
-  const child = spawn(process.execPath, args, { env: { ...env, LOOTLESS_KEYD_CHILD: '1' }, stdio: ['inherit', 'inherit', 'inherit', 'ipc'], windowsHide: true });
+  const child = spawn(process.execPath, args, { env, stdio: ['inherit', 'inherit', 'inherit', 'ipc'], windowsHide: true });
   for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => {}); // the console sends Ctrl+C to both
   process.exit(await new Promise((resolve) => child.once('exit', (code) => resolve(code ?? 1))));
 }

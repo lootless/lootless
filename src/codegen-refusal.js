@@ -7,9 +7,11 @@
 // this, src/primordials.js, and src/hints.js before it starts (and every worker does too).
 import { guardWorkers, LAUNCH, writableDirs, inWritable } from './worker-guard.js';
 import { isMainThread } from 'node:worker_threads';
+import { guardFork } from './fork-guard.js';
 import { guardWorkerEgress } from './egress.js';
 import { installGate } from './start-gate.js';
 import { registerHooks, sealHooks, refuseWritableLoads, refuseCodeUrls } from './module-hooks.js';
+import { closeInternals } from './isolation/seal-internals.js';
 import { withHint, SEE, FIX_LINE } from './hints.js';
 import {
   ArrayIsArray,
@@ -28,6 +30,7 @@ import {
   ObjectSetPrototypeOf,
   ErrorCaptureStackTrace,
   MainError,
+  StringPrototypeCharCodeAt,
   StringPrototypeIncludes,
   StringPrototypeReplaceAll,
   StringPrototypeSlice,
@@ -35,6 +38,8 @@ import {
   StringPrototypeStartsWith,
   RegExpPrototypeExec,
   SetPrototypeHas,
+  SafeTextDecoder,
+  TextDecoderPrototypeDecode,
 } from './primordials-core.js';
 
 const SELF = import.meta.url;
@@ -461,7 +466,9 @@ export function guardVm(decide = null, options = {}) {
   const isRepl = (id) => id === 'node:repl' || id === 'repl';
   registerHooks({
     resolve(specifier, context, next) {
-      if (isRepl(specifier)) {
+      // the name as written, or what it leads to: a package's "imports" can call it #anything
+      const resolved = isRepl(specifier) ? null : next(specifier, context);
+      if (resolved === null || isRepl(resolved?.url)) {
         // require: who calls, from the stack (createRequire and Module._load take any file name as the parent). An
         // import: the module that holds it, as the loader knows it
         let required = false;
@@ -473,7 +480,7 @@ export function guardVm(decide = null, options = {}) {
         } catch {}
         if (!mayRepl(file)) throw refuse(REPL_REFUSED, undefined);
       }
-      return next(specifier, context);
+      return resolved ?? next(specifier, context);
     },
   });
   const getBuiltin = process.getBuiltinModule;
@@ -599,6 +606,12 @@ export function guardModuleCompile() {
   const originalLoad = Module.prototype.load;
   const wrap = Module.wrap;
   const wrapper = Module.wrapper;
+  // its two texts as well: they can be set in place, which leaves the array the same (a proxy of Node's, so read as
+  // descriptors: an accessor put there could answer the check with one text and the compiler with another)
+  const wrapperText = (i) => ReflectGetOwnPropertyDescriptor(wrapper, i)?.value;
+  const before = wrapperText(0);
+  const after = wrapperText(1);
+  const wrapped = () => Module.wrap !== wrap || Module.wrapper !== wrapper || wrapperText(0) !== before || wrapperText(1) !== after;
   // the realm's registry, as the preload defined it (non-configurable) before any other code ran; without a policy
   // there is none, and a registry app code plants later is not looked up
   const rewritten = LAUNCH.policy ? ReflectGetOwnPropertyDescriptor(globalThis, SymbolFor('lootless.rewritten'))?.value : undefined;
@@ -616,17 +629,40 @@ export function guardModuleCompile() {
   const fromWritable = (file, fn) => {
     if (dirs.length && typeof file === 'string' && inWritable(file, dirs)) throw refused('from a directory the app may write', fn);
   };
-  const js = Module._extensions['.js'];
-  if (dirs.length && typeof js === 'function') {
-    const js_ = function (mod, filename) {
-      fromWritable(filename, js_);
-      return ReflectApply(js, this, arguments);
+  for (const ext of ['.js', '.node']) {
+    const original = Module._extensions[ext];
+    if (!dirs.length || typeof original !== 'function') continue;
+    const guarded = function (mod, filename) {
+      fromWritable(filename, guarded);
+      return ReflectApply(original, this, arguments);
     };
-    Module._extensions['.js'] = js_;
+    Module._extensions[ext] = guarded;
+  }
+  // native code: under a policy limitAddons (src/lockdown.js) names the packages; without one, not from these folders
+  if (dirs.length && !LAUNCH.policy && typeof process.dlopen === 'function') {
+    const dlopen = process.dlopen;
+    const dlopen_ = function (mod, filename) {
+      let file = `${filename}`; // read once
+      // what cannot be resolved (a name without its extension, which Windows adds) is not known to be elsewhere
+      try {
+        file = FsRealpathSyncNative(file);
+      } catch {
+        throw refused('from a native library whose path does not resolve', dlopen_);
+      }
+      fromWritable(file, dlopen_);
+      const args = [mod, file];
+      for (let i = 2; i < arguments.length; i++) args[i] = arguments[i];
+      return ReflectApply(dlopen, process, args);
+    };
+    ObjectDefineProperty(process, 'dlopen', { value: dlopen_, writable: true, enumerable: true, configurable: true });
   }
   // the loader reads files with fs.readFileSync, as it is then: replaced, it can say anything is in the file
   const nodeFs = process.getBuiltinModule('node:fs');
   const readsFiles = () => ReflectGetOwnPropertyDescriptor(nodeFs, 'readFileSync')?.value === FsReadFileSync;
+  // import reads with either
+  const promises = nodeFs.promises;
+  const readFile = ReflectGetOwnPropertyDescriptor(promises, 'readFile')?.value;
+  guardImports(() => readsFiles() && ReflectGetOwnPropertyDescriptor(promises, 'readFile')?.value === readFile, rewritten);
   let read = true; // whether it was Node's own when the load began
   const load_ = function load(filename) {
     fromWritable(filename, load_);
@@ -649,7 +685,7 @@ export function guardModuleCompile() {
     return ObjectDefineProperty(e, 'code', { value: 'ERR_LOOTLESS_LOCKDOWN', writable: true, enumerable: false, configurable: true });
   };
   const _compile = function _compile(content, filename) {
-    if (Module.wrap !== wrap || Module.wrapper !== wrapper) throw refused('inside a replaced Module.wrap', _compile);
+    if (wrapped()) throw refused('inside a replaced Module.wrap', _compile);
     fromWritable(filename, _compile);
     if (loading !== null && this === loading && read && readsFiles()) {
       loading = null; // once: the module's own code may not compile another string as itself
@@ -667,6 +703,53 @@ export function guardModuleCompile() {
   ObjectDefineProperty(Module.prototype, '_compile', { value: _compile, writable: true, enumerable: false, configurable: true });
 }
 
+/**
+ * import compiles what the loader read: with fs.readFileSync replaced, what that said, decoded by TextDecoder. The
+ * decoder's method is fixed in place. Once readFileSync is not Node's (tracing tools wrap it), each file imported is
+ * compared with what is on disk, as Module.prototype._compile does for require: a load hook, added when first needed,
+ * since any load hook makes Node load CommonJS another way.
+ */
+function guardImports(readsFiles, rewritten) {
+  const decode = ReflectGetOwnPropertyDescriptor(TextDecoder.prototype, 'decode');
+  if (decode?.configurable) {
+    // an accessor: an instance may still be given its own; to assign to the prototype does nothing, and does not throw
+    const proto = TextDecoder.prototype;
+    ObjectDefineProperty(proto, 'decode', {
+      get() { return decode.value; },
+      set(value) { if (this !== proto) ObjectDefineProperty(this, 'decode', { value, writable: true, enumerable: true, configurable: true }); },
+      enumerable: decode.enumerable,
+      configurable: false,
+    });
+  }
+  // a loader registered before the app (NODE_OPTIONS) may change sources, which then differ from the file by design
+  const loaders = RegExpPrototypeExec(/--(?:import|require|loader|experimental-loader)\b|(?:^|\s)-r\b/, LAUNCH.nodeOptions) !== null;
+  let hooked = false;
+  const load = (url, context, next) => {
+    const r = next(url, context);
+    if (r?.source === null || r?.source === undefined || typeof url !== 'string' || !StringPrototypeStartsWith(url, 'file:')) return r;
+    if (r.format === 'wasm' || r.format === 'addon') return r;
+    const file = FileURLToPath(url);
+    const noBom = (s) => (StringPrototypeCharCodeAt(s, 0) === 0xfeff ? StringPrototypeSlice(s, 1) : s);
+    const text = noBom(typeof r.source === 'string' ? r.source : TextDecoderPrototypeDecode(new SafeTextDecoder(), r.source));
+    let same = false;
+    try {
+      same = noBom(FsReadFileSync(file, 'utf8')) === text || (rewritten !== undefined && rewritten.has(file, text) === true);
+    } catch {}
+    if (same) return { ...r, source: text };
+    if (loaders) return r;
+    throw ObjectDefineProperty(new NativeEvalError(withHint(`[lootless] lootless-start: ${file} was not loaded: fs.readFileSync was replaced, and what it gave is not what is in the file`, 'load the module from its file; a loader that changes sources goes in NODE_OPTIONS="--import your-loader", before the app', SEE.inProcess)), 'code', { value: 'ERR_LOOTLESS_LOCKDOWN' });
+  };
+  registerHooks({
+    resolve(specifier, context, next) {
+      if (!hooked && !readsFiles()) {
+        hooked = true;
+        registerHooks({ load });
+      }
+      return next(specifier, context);
+    },
+  });
+}
+
 /** Whether V8 refuses strings as code in this process (lootless-start's flag, unless the policy lifted it). */
 export function stringsRefused() {
   try {
@@ -681,8 +764,12 @@ export function stringsRefused() {
 // a policy, and calls refuseCodeGeneration itself). A worker runs the same --import, without the marker. A module is
 // evaluated once per thread, so with that --import this evaluation is the one lootless-start asked for.
 const preloaded = process.env.LOOTLESS_PRELOAD === '1' || process.execArgv.includes(`--import=${SELF}`);
+// lootless-start always says how the gate runs: without it, this process was started with the app's options and an
+// environment of its own, and would not know the folders the app may write
+if (process.execArgv.includes(`--import=${SELF}`) && !LAUNCH.policy && !LAUNCH.gate) throw new Error(withHint('[lootless] lootless-start: this process was started with the options of an app under lootless-start, without the LOOTLESS_ variables of its environment', 'start it with child_process.fork, which passes both, or keep process.env in the env option', SEE.inProcess));
 if (preloaded && !LAUNCH.policy) {
   delete process.env.LOOTLESS_PRELOAD;
+  closeInternals();
   if (stringsRefused()) {
     refuseCodeGeneration(null);
     guardVm(null);
@@ -691,6 +778,7 @@ if (preloaded && !LAUNCH.policy) {
   refuseCodeUrls();
   // --allow-worker: workers under the same flags, from the first line (src/worker-guard.js)
   if (process.execArgv.includes('--allow-worker')) guardWorkers({ preloaded: true });
+  if (process.execArgv.includes('--allow-child-process')) guardFork();
   // in a worker created after the main thread's egress guard: the same guard, before the worker's first line
   if (!isMainThread) guardWorkerEgress(process.env.LOOTLESS_EGRESS || '');
   delete process.env.LOOTLESS_EGRESS;

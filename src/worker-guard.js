@@ -27,6 +27,7 @@ import {
   ReflectApply,
   ReflectConstruct,
   ReflectOwnKeys,
+  StringPrototypeSlice,
   StringPrototypeSplit,
   RegExpPrototypeExec,
 } from './primordials-core.js';
@@ -47,12 +48,18 @@ export const LAUNCH = Object.freeze({ policy: process.env.LOOTLESS_POLICY || '',
 // is code from a string, or from a folder the app may write, before the worker's first guard. And the compile cache
 // (see bin/lootless-start.js).
 const FIXED_ENV = LAUNCH.started ? /^(LOOTLESS_|NODE_OPTIONS$|NODE_(DISABLE_)?COMPILE_CACHE$)/i : /^LOOTLESS_/i;
+// Names that say what native code the process starts with, taken from the launch as well: a file in a folder the app may
+// write is one of them.
+const NATIVE_ENV = /^(LD_|DYLD_|OPENSSL_(CONF|MODULES|ENGINES)$|GCONV_PATH$)/i;
+const NATIVE = [];
+if (LAUNCH.started) for (const k of ReflectOwnKeys(process.env)) if (RegExpPrototypeExec(NATIVE_ENV, k)) NATIVE[NATIVE.length] = [k, process.env[k]];
 
 const canonical = (p) => {
   try {
     return FsRealpathSyncNative(p);
   } catch {
-    return pathResolve(p);
+    // Windows' other ways to write the same path
+    return pathResolve(process.platform === 'win32' && RegExpPrototypeExec(/^[\\/]{2}[?.][\\/][a-z]:/i, p) ? StringPrototypeSlice(p, 4) : p);
   }
 };
 const inside = (p, d) => {
@@ -81,6 +88,7 @@ export const workersGuarded = () => workerThreads.Worker[TAMED] === true;
 // set, on globalThis so that every copy of this module sees the same.
 export function carryEgress(options, withEntry) {
   if (ReflectGetOwnPropertyDescriptor(globalThis, CARRY)) return;
+  // options: a function, since listen() may still set the mode of a guard lootless-start installed
   ObjectDefineProperty(globalThis, CARRY, { value: ObjectFreeze({ options, withEntry }), writable: false, configurable: false, enumerable: false });
 }
 const carried = () => {
@@ -89,6 +97,30 @@ const carried = () => {
 };
 const refusal = (what, fix, see) => Object.assign(new Error(withHint(`[lootless] lockdown: ${what} is refused`, fix, see)), { code: 'ERR_LOOTLESS_LOCKDOWN' });
 const define = (obj, name, value) => ObjectDefineProperty(obj, name, { value, writable: false, configurable: false, enumerable: false });
+
+/**
+ * The environment a worker, or a process the app forks (src/fork-guard.js), starts with: the one given, with
+ * lootless-start's values put back.
+ */
+export function launchEnvironment(source) {
+  // no prototype: Node reads inherited names too, and one on Object.prototype would come after this
+  const out = ObjectSetPrototypeOf({}, null);
+  for (const k of ReflectOwnKeys(source)) {
+    // the environment is a list of name=value: a name that holds "=" sets another one. And __proto__ would give out names of its own
+    if (typeof k !== 'string' || RegExpPrototypeExec(/[=\0]|^__proto__$/, k) || RegExpPrototypeExec(FIXED_ENV, k)) continue;
+    if (LAUNCH.started && RegExpPrototypeExec(NATIVE_ENV, k)) continue;
+    out[k] = source[k];
+  }
+  if (LAUNCH.started) {
+    for (let i = 0; i < NATIVE.length; i++) out[NATIVE[i][0]] = NATIVE[i][1];
+    if (LAUNCH.nodeOptions) out.NODE_OPTIONS = LAUNCH.nodeOptions;
+    out.NODE_DISABLE_COMPILE_CACHE = '1';
+  }
+  if (LAUNCH.policy) out.LOOTLESS_POLICY = LAUNCH.policy;
+  if (LAUNCH.writable) out.LOOTLESS_WRITABLE = LAUNCH.writable;
+  if (LAUNCH.gate) out.LOOTLESS_GATE = LAUNCH.gate;
+  return out;
+}
 
 /**
  * Guard new Worker(...). mode 'report' logs what would be refused (log(line)); the flags and the environment are
@@ -134,20 +166,10 @@ export function guardWorkers({ mode = 'enforce', log = null, preloaded = false }
     const file = url ? FileURLToPath(url) : pathResolve(String(filename));
     if (inWritable(file, writable)) refuse(`a worker from a writable directory (${canonical(file)})`, 'move the worker file out of the folders in allow.write: the app may not run code it can write', SEE.policy);
   };
-  // the environment the worker starts with: the app's (or the one it passed), with lootless-start's values put back
   const environment = (env) => {
-    const source = env === undefined || env === null ? process.env : env;
-    const out = {};
-    for (const k of ReflectOwnKeys(source)) if (typeof k === 'string' && !RegExpPrototypeExec(FIXED_ENV, k)) out[k] = source[k];
-    if (LAUNCH.started) {
-      if (LAUNCH.nodeOptions) out.NODE_OPTIONS = LAUNCH.nodeOptions;
-      out.NODE_DISABLE_COMPILE_CACHE = '1';
-    }
-    if (LAUNCH.policy) out.LOOTLESS_POLICY = LAUNCH.policy;
-    if (LAUNCH.writable) out.LOOTLESS_WRITABLE = LAUNCH.writable;
-    if (LAUNCH.gate) out.LOOTLESS_GATE = LAUNCH.gate;
+    const out = launchEnvironment(env === undefined || env === null ? process.env : env);
     const egress = carried();
-    if (egress) out.LOOTLESS_EGRESS = egress.options;
+    if (egress) out.LOOTLESS_EGRESS = typeof egress.options === 'function' ? egress.options() : egress.options;
     return out;
   };
   const Worker = replaceWorker((filename, options) => {

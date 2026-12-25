@@ -8,6 +8,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createIsolation } from '../src/isolation/index.js';
 import { defineAttackSuite, HANDLERS } from './attack-suite.js';
+import { unsealed } from './unsealed.js';
+
+const open = await unsealed();
 
 defineAttackSuite({
   tier: 'cell',
@@ -220,7 +223,7 @@ describe('startup safety check: configurations where the sandbox can read secret
 describe('[cell] shard IPC channel', () => {
   test('a cell reading and writing the IPC descriptor sees only ciphertext and cannot act as another user', async () => {
     const events = [];
-    const iso = createIsolation({ env: 'test', onEvent: (e) => events.push(e) });
+    const iso = open.createIsolation({ env: 'test', onEvent: (e) => events.push(e) });
     const notes = [{ id: 2, owner: '2', text: 'VICTIM PRIVATE DIARY' }];
     iso.broker.define('notes.list', { access: 'read', owner: (r) => r.owner }, (cap) => notes.filter((n) => n.owner === cap.sub));
     const cells = iso.cells({ module: HANDLERS, shards: 1, timeoutMs: 8_000, log: () => {} });
@@ -263,7 +266,7 @@ describe('[cell] shard IPC channel', () => {
 describe('[cell] crash quarantine', () => {
   test('a user who keeps crashing shards ends up alone and refused; other users keep working', async () => {
     const events = [];
-    const iso = createIsolation({ env: 'test', onEvent: (e) => events.push(e) });
+    const iso = open.createIsolation({ env: 'test', onEvent: (e) => events.push(e) });
     const cells = iso.cells({ module: HANDLERS, shards: 1, quarantineShards: 4, timeoutMs: 5_000, log: () => {} });
     const crash = `process.getBuiltinModule('node:fs').writeSync(3, JSON.stringify({ t: 'x', c: 'AAAA' }) + '\\n'); await new Promise((r) => setTimeout(r, 3000)); return 'survived'`;
     const run = (user, code = 'return ctx.user.id') =>

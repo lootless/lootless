@@ -15,12 +15,13 @@
 // hashing, and so are the separators of the path below it as JSON.stringify writes it (C:\\app\\views\\a.ejs on Windows,
 // /app/views/a.ejs elsewhere), so the file is the same on every machine and every OS. Version 1 hashed the separators
 // as they were: such a lock is recorded again.
-import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { readText, jsonProblem, onOtherHost, visible } from './project-file.js';
 import { CryptoHash, JSONParse, JSONStringify, ObjectGetPrototypeOf, ObjectSetPrototypeOf, ReflectOwnKeys, StringPrototypeCharCodeAt, StringPrototypeIncludes, StringPrototypeIndexOf, StringPrototypeReplaceAll, StringPrototypeSlice, StringPrototypeStartsWith } from './primordials.js';
 
 export const LOCK_FILE = 'lootless.codegen.lock';
+const MAX_LOCK = 64 * 2 ** 20; // a hash and a name a line: hundreds of thousands of sources
 export const LOCK_VERSION = 2;
 const HASH = /^[0-9a-f]{64}$/;
 // what a project root becomes in a hashed source, one marker per form (each holds NUL, which a recorded source would
@@ -211,10 +212,12 @@ export function sourceMatches(text, hash, pkg) {
 export function readLock(dir, options) {
   const file = path.join(dir, LOCK_FILE);
   let text;
+  if (onOtherHost(file, dir)) throw new Error(`[lootless] ${LOCK_FILE}: it is a link to another machine`);
   try {
-    text = readFileSync(file, 'utf8');
+    text = readText(file, MAX_LOCK);
   } catch (e) {
     if (e.code === 'ENOENT') return null;
+    if (e.code?.startsWith('LOOTLESS_')) throw new Error(`[lootless] ${LOCK_FILE}: ${e.message}`);
     throw e;
   }
   return parseLock(text, options);
@@ -226,7 +229,7 @@ export function parseLock(text, { anyVersion = false } = {}) {
   try {
     raw = JSONParse(text);
   } catch (e) {
-    throw new Error(`[lootless] ${LOCK_FILE}: not valid JSON (${e.message})`);
+    throw new Error(`[lootless] ${LOCK_FILE}: not valid JSON (${jsonProblem(e)})`);
   }
   if (raw === null || typeof raw !== 'object' || (raw.version !== LOCK_VERSION && raw.version !== 1) || raw.sources === null || typeof raw.sources !== 'object' || Array.isArray(raw.sources)) {
     throw new Error(`[lootless] ${LOCK_FILE}: expected { "version": ${LOCK_VERSION}, "sources": { "<sha256>": "<package>" } }`);
@@ -240,7 +243,7 @@ export function parseLock(text, { anyVersion = false } = {}) {
   const keys = ReflectOwnKeys(raw.sources);
   for (let i = 0; i < keys.length; i++) {
     const k = keys[i];
-    if (typeof k !== 'string' || !HASH.test(k) || typeof raw.sources[k] !== 'string') throw new Error(`[lootless] ${LOCK_FILE}: sources: "${String(k)}" is not a sha256 naming a package`);
+    if (typeof k !== 'string' || !HASH.test(k) || typeof raw.sources[k] !== 'string') throw new Error(`[lootless] ${LOCK_FILE}: sources: "${visible(k)}" is not a sha256 naming a package`);
     sources.set(k, raw.sources[k]);
   }
   return sources;

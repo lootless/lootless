@@ -60,6 +60,8 @@ export function nodeFlags({ read = [], write = [], net = false, childProcess = f
   if (!sqlite && sqliteSwitch()) flags.push('--no-experimental-sqlite');
   // the permission model refuses node:ffi as well; without the module, what looks for it finds that it is not there
   if (ffiSwitch()) flags.push('--no-experimental-ffi');
+  // the global Worker of Node 26, off unless asked for (NODE_OPTIONS): it takes data: URLs, past the worker guard
+  if (known('--experimental-web-worker')) flags.push('--no-experimental-web-worker');
   if (!webStorage && known('--experimental-webstorage')) flags.push('--no-experimental-webstorage');
   return flags;
 }
@@ -96,6 +98,18 @@ function split(text) {
   return out;
 }
 
+const isPermission = (option) => /^--(permission|experimental-permission|allow-)/.test(option.replace(/^(--[^=]*)/, (n) => n.replace(/_/g, '-')));
+
+/** execArgv without the options of the permission model, and without the paths that follow one as an argument of their own. */
+export function withoutPermissions(execArgv) {
+  const out = [];
+  for (let i = 0; i < execArgv.length; i++) {
+    if (!isPermission(execArgv[i])) out.push(execArgv[i]);
+    else if (/^--allow[-_]fs[-_](read|write)$/.test(execArgv[i])) i++;
+  }
+  return out;
+}
+
 /**
  * Takes permission options out of env.NODE_OPTIONS, which would add to what nodeFlags() grants. As Node reads them:
  * quotes removed, and _ in an option's name the same as -. Returns whether there were any.
@@ -103,7 +117,7 @@ function split(text) {
 export function dropPermissionOptions(env) {
   if (!env.NODE_OPTIONS) return false;
   const all = split(env.NODE_OPTIONS);
-  const kept = all.filter((o) => !/^--(permission|experimental-permission|allow-)/.test(o.replace(/^(--[^=]*)/, (n) => n.replace(/_/g, '-'))));
+  const kept = all.filter((o) => !isPermission(o));
   if (kept.length) env.NODE_OPTIONS = kept.map((o) => (/[\s"\\]/.test(o) ? `"${o.replace(/(["\\])/g, '\\$1')}"` : o)).join(' ');
   else delete env.NODE_OPTIONS;
   return kept.length !== all.length;

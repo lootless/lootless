@@ -147,21 +147,28 @@ export interface ResourceOptions {
 }
 
 export type IsolationEvent =
-  | { type: 'broker_denied'; reason: string; op?: string; sub?: string }
+  /** At most 20 per session and minute: `more` on the last of them, `suppressed` (how many were not reported) on the next */
+  | { type: 'broker_denied'; reason: string; op?: string; sub?: string; more?: string; suppressed?: number }
   | { type: 'broker_cross_user_result'; op: string; sub: string }
   | { type: 'sandbox_timeout'; session: string }
   | { type: 'cell_timeout'; session: string }
   | { type: 'cell_memory_exceeded'; session: string }
+  /** One native call holds a cell that was ended: the session is refused for quarantineMs, and the shard is replaced */
+  | { type: 'cell_stuck'; session: string; shard: number | string }
+  /** A cell sent broker calls, or what is no message, without end, and was ended */
+  | { type: 'cell_flood'; session: string }
   | { type: 'cell_session_refused'; session: string; shard: number }
   | { type: 'cell_session_refusal_lifted'; session: string; reason: string }
   | { type: 'shard_crashed'; shard: number; quarantined: number }
   | { type: 'shard_channel_tampered'; shard: number }
-  /** The shard no longer hears the app (a cell may be reading its pipe): stopped, as after a crash */
-  | { type: 'shard_stalled'; shard: number }
+  /** The shard no longer hears the app, or its cells hold its thread pool or memory no cell's figures show (`what`): stopped, as after a crash */
+  | { type: 'shard_stalled'; shard: number; what?: 'thread_pool' | 'memory' }
   | { type: 'shard_lost'; shard: number }
   | { type: 'wasm_limit'; session: string; reason: string }
   /** A runner that did not answer (one long native call) was stopped; the session is refused for a minute */
-  | { type: 'wasm_runner_stalled'; session: string | undefined };
+  | { type: 'wasm_runner_stalled'; session: string | undefined }
+  /** A runner ended by itself with requests in flight, which failed: whose they were */
+  | { type: 'wasm_runner_exited'; sessions: string[] };
 
 /** The data broker: the only path from a sandbox to data. Scope comes from the signed capability's `sub`. */
 export declare class Broker {
@@ -269,6 +276,8 @@ export interface CellPoolOptions {
   cellMemoryMb?: number;
   /** Per-cell external (ArrayBuffer) memory. Default 64. */
   externalMemoryMb?: number;
+  /** Memory of a shard that no cell's figures show (messages, Blobs), before it is stopped and its sessions are split up. Default 512. */
+  nativeMemoryMb?: number;
   /** Default 1000. */
   maxCellsPerShard?: number;
   /** Default 256. */

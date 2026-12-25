@@ -48,7 +48,16 @@ let callSeq = 0;
 let engines = null; // set once the file has loaded
 let snapshot = null;
 
-const send = (m) => process.send(m);
+const send = (m, written) => process.send(m, written);
+
+let lane = Promise.resolve();
+/** Long messages leave one after another: together they would be more than the app is given time to read. */
+function sendLong(m, length) {
+  if (length < 64 * 1024) return send(m);
+  const sent = lane.then(() => new Promise((resolve) => send(m, resolve)));
+  lane = sent.catch(() => {});
+  return sent;
+}
 
 // one request at a time from its { t: 'run' } to the end of that run: what the app heard last is who holds the runner
 let turn = Promise.resolve();
@@ -92,9 +101,9 @@ async function handle(m) {
     const { value, logs } = await execute(engine, snapshot, input, cfg, (op, args) => new Promise((resolve) => {
       const callId = ++callSeq;
       pendingCalls.set(`${m.id}:${callId}`, resolve);
-      send({ t: 'call', id: m.id, callId, op, args });
+      sendLong({ t: 'call', id: m.id, callId, op, args }, args.length);
     }), (run) => inTurn(m.id, deadline, run));
-    send({ t: 'res', id: m.id, ok: true, value, logs, over: engine.over });
+    await sendLong({ t: 'res', id: m.id, ok: true, value, logs, over: engine.over }, JSON.stringify(value ?? null).length);
   } catch (e) {
     healthy = false;
     send({ t: 'res', id: m.id, ok: false, status: e?.status === 503 ? 503 : 500, limit: e?.limit, error: e?.detail, logs: e?.logs, over: engine.over });

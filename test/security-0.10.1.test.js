@@ -129,7 +129,7 @@ test('Shield: a body it checks as UTF-8 must say so, or say nothing', async () =
     console.log(JSON.stringify(Object.values(out)));
     process.exit(0);`);
   assert.equal(r.code, 0, r.err);
-  assert.deepEqual(JSON.parse(r.out), [200, 200, 200, 200, 200, 200, 415, 415, 415, 415, 415, 415, 415, 200, 415, 200]);
+  assert.deepEqual(JSON.parse(r.out), [200, 200, 200, 200, 200, 200, 415, 415, 415, 415, 415, 415, 415, 200, 415, 415]);
 });
 
 test('Shield: pipelined requests of a client that left release their upstream connections', async () => {

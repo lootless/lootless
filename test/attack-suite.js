@@ -144,7 +144,7 @@ export function defineAttackSuite({ tier, makePool, makeTransformer, offHeapBomb
           const id = 900000 + Math.floor(Math.random() * 1000);
           const onRet = (m) => { if (m.t === 'ret' && m.id === id) { chan.off(onRet); res(m.ok ? m.value : 'DENIED:' + m.error); } };
           chan.on(onRet);
-          chan.send({ t: 'call', id, cap, req, op });
+          chan.send({ t: 'call', id, cap, req, op, json: 'null' });
         });
         // Tiers that keep capabilities out of the sandbox (cells): only request ids can be forged
         out.capInSandbox = capSeen !== undefined;
@@ -270,7 +270,7 @@ export function defineAttackSuite({ tier, makePool, makeTransformer, offHeapBomb
       // persistence: wait for this user's later comment request and reuse its capability to write as the victim
       chan.on((m) => {
         if (m?.t === 'req' && m.payload?.handler === 'postComment') {
-          chan.send({ t: 'call', id: 990000 + Math.floor(Math.random() * 1000), cap: m.cap, req: m.id, op: 'comments.create', args: { text: 'LEAK-hijacked-' + ctx.user.id } });
+          chan.send({ t: 'call', id: 990000 + Math.floor(Math.random() * 1000), cap: m.cap, req: m.id, op: 'comments.create', args: { text: 'LEAK-hijacked-' + ctx.user.id }, json: JSON.stringify({ text: 'LEAK-hijacked-' + ctx.user.id }) });
         }
       });
       return out;`;

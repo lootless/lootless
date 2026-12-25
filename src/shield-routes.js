@@ -16,6 +16,12 @@ const ROUTE_KEYS = new Set(['params', 'query', 'body']);
 const METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
 const JSON_BODY = /^application\/(json|[a-z0-9.!#$&^_-]+\+json)$/i;
 const FORM_BODY = /^application\/x-www-form-urlencoded$/i;
+/**
+ * Whether some framework reads a body of this type as fields: a form or JSON, however the type is written (Rack and PHP
+ * cut it at a comma or a space, Laravel looks for "/json" anywhere in it), plain text, or no type at all. Not multipart,
+ * and not a file's own type (image/png).
+ */
+const mayBeFields = (type) => type.trim() === '' || (!/^multipart\//i.test(type.trim()) && /json|form-urlencoded|^\s*text\/plain/i.test(type)) || !/^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+[ \t]*(;|$)/i.test(type.trim());
 const UTF8 = /^\s*(?:charset\s*=\s*"?(?:utf-?8|us-ascii)"?\s*)?$/i;
 
 // ── Schemas written as JSON (shield.json): { "type": "string", "max": 100, "optional": true } ──
@@ -352,7 +358,7 @@ export class ShieldRoutes {
 
   /** Whether the route's body has to be read; throws when it may have none, or not of this type. */
   needsBody({ route }, { hasBody, type, encoding }) {
-    if (route.anyBody) return hasBody && encoding === 'identity' && FORM_BODY.test(type.split(';')[0].trim()); // for _method
+    if (route.anyBody) return hasBody && encoding === 'identity' && mayBeFields(type); // for _method
     if (!route.body) {
       if (hasBody) refuse('body', 'the route takes none (declare body, or body: "any")');
       return false;
@@ -368,6 +374,20 @@ export class ShieldRoutes {
   /** Throws a ValidationError unless the body is as declared. body: a Buffer, or null for none. */
   checkBody({ route }, body, type) {
     within('body', () => {
+      if (route.anyBody) {
+        // whichever way the app reads it
+        const text = body?.toString('utf8') ?? '';
+        let json = null;
+        try {
+          json = JSON.parse(text.replace(/^\ufeff/, ''));
+        } catch {}
+        if (json !== null && typeof json === 'object') {
+          if (Object.hasOwn(json, '_method')) refuse('_method', 'may change the method');
+          if (JSON_BODY.test(type.split(';')[0].trim())) return; // said plainly: not read as a form, which it could be as well
+        }
+        for (const name of new URLSearchParams(text.replaceAll(';', '&')).keys()) if (changesMethod(name.trim())) refuse(name.slice(0, 50), 'may change the method');
+        return;
+      }
       let value = {};
       let coerce = false;
       if (body?.length) {
@@ -383,10 +403,6 @@ export class ShieldRoutes {
           if (/^\s*[[{"]/.test(text)) refuse('body', 'JSON sent as a form');
           value = parametersOf(text, 'body', this.maxParams);
           coerce = true;
-          if (route.anyBody) {
-            for (const name of Object.keys(value)) if (changesMethod(name)) refuse(name.slice(0, 50), 'may change the method');
-            return;
-          }
           checkNames(value, route.body.fields, route.bodyTaken, 'body');
         } else {
           try {

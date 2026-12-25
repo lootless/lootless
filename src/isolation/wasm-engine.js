@@ -156,10 +156,16 @@ export function load(engine, source, { memoryLimit, cpuMs }, seed) {
   return { e: out };
 }
 
+/** Arguments of the broker calls made in one run of the engine, in bytes: this together, or a few of the longest one when that is more. */
+const TOGETHER = 4 * 2 ** 20;
+const FEW = 8;
+
 export class Engine {
   constructor() {
     this.uses = 0;
     this.calls = [];
+    this.callBytes = 0;
+    this.most = Infinity; // bytes of one broker call's arguments
     this.cpuDeadline = 0;
     this.wallDeadline = 0;
     const self = this;
@@ -183,6 +189,12 @@ export class Engine {
     };
     const lootless = {
       call(id, opPtr, opLen, argsPtr, argsLen) {
+        // a call that is too large, or one of too many, is refused here: together they are more than the pipe to the app takes
+        self.callBytes += opLen + argsLen + 64;
+        if (argsLen > self.most || (self.most !== Infinity && (opLen > 256 || self.callBytes > Math.max(TOGETHER, FEW * self.most)))) {
+          self.calls.push({ id, op: null });
+          return;
+        }
         const mem = new Uint8Array(self.memory.buffer);
         self.calls.push({ id, op: dec.decode(mem.subarray(opPtr, opPtr + opLen)), args: dec.decode(mem.subarray(argsPtr, argsPtr + argsLen)) });
       },
@@ -371,12 +383,14 @@ export class EnginePool {
  * engine.over afterwards: ms of CPU by which the request went past its budget.
  * Returns the handler's JSON value or throws HttpError (503 for resource limits, 500 otherwise).
  */
-export async function execute(engine, snapshot, input, { cpuMs, timeoutMs }, brokerCall, inTurn = async (run) => run()) {
+export async function execute(engine, snapshot, input, { cpuMs, timeoutMs, maxMessageBytes = Infinity }, brokerCall, inTurn = async (run) => run()) {
   engine.uses++;
   engine.over = 0;
   // Engines come back from release() restored or new; anything else is not run (and is replaced on release)
   if (!engine.clean) throw new HttpError(503, 'Service unavailable');
   engine.clean = false;
+  engine.most = maxMessageBytes;
+  engine.callBytes = 0;
   const deadline = Date.now() + timeoutMs;
   // One CPU budget per request, spent across every run of the engine (found by an internal audit, 2026-12-18: re-arming
   // the full budget on each broker-call resume let a request burn about 50x its budget).
@@ -400,10 +414,11 @@ export async function execute(engine, snapshot, input, { cpuMs, timeoutMs }, bro
   let state = await spend((us) => engine.resolve(0, true, input, us));
   while (state === LJ.PENDING) {
     const calls = engine.calls.splice(0);
+    engine.callBytes = 0;
     if (calls.length === 0) throw new HttpError(500, 'pending without broker calls');
     let timer;
     const results = await Promise.race([
-      Promise.all(calls.map((c) => brokerCall(c.op, c.args).then((r) => ({ id: c.id, ...r })))),
+      Promise.all(calls.map((c) => (c.op === null ? Promise.resolve({ ok: false, data: 'too_large' }) : brokerCall(c.op, c.args)).then((r) => ({ id: c.id, ...r })))),
       new Promise((_, reject) => {
         timer = setTimeout(() => reject(new HttpError(503, 'Service unavailable')), Math.max(0, deadline - Date.now()));
       }),

@@ -7,6 +7,9 @@
 //   and fails if an unreviewed API appears. When changing this file, review that snapshot too.
 //
 // This module does not statically import the modules it seals (so ESM namespaces do not capture pre-seal values).
+import { fileURLToPath } from 'node:url';
+import { sealShared } from './seal-shared.js';
+import { compressHere, forgiveScopes, queueJobs, sealInternals } from './seal-internals.js';
 
 export const DENY = Object.freeze({
   // Cross-thread channels: cells of different users share a shard process. BroadcastChannel and postMessageToThread
@@ -54,7 +57,8 @@ function denied(name) {
 
 function lock(obj, name, value) {
   try {
-    Object.defineProperty(obj, name, { value, writable: false, configurable: false, enumerable: true });
+    // listed as before: what the API surface audit sees is what Node shows
+    Object.defineProperty(obj, name, { value, writable: false, configurable: false, enumerable: Object.getOwnPropertyDescriptor(obj, name)?.enumerable ?? true });
   } catch (e) {
     // if sealing fails, the cell does not start (fail closed)
     throw new Error(`[lootless] failed to seal ${name}: ${e.message}`);
@@ -85,15 +89,23 @@ function sealProcessObject() {
   }
 }
 
+/** What answers whether a file exists, or where a package is, without asking the permission model. */
+function sealLookups() {
+  const module = process.getBuiltinModule('node:module');
+  for (const name of ['_stat', 'findPackageJSON']) if (name in module) lock(module, name, denied(`node:module.${name}`));
+}
+
 /**
  * A process tier sandbox: what the permission model does not cover. A signal to the parent, which runs as the same
  * user, ends the sandbox host (SIGKILL) or opens the app's debugger (SIGUSR1); node:sqlite reads and writes any file, and V8's
  * flags name files to write a function's source to; setPriority slows the parent down.
  */
 export function sealProcess() {
+  sealInternals();
   sealProcessObject();
   for (const mod of ['node:sqlite', 'node:trace_events', 'node:inspector', 'node:v8', 'node:child_process', 'node:cluster']) sealModule(mod);
   sealModule('node:os', ['setPriority']);
+  sealLookups();
   process.getBuiltinModule('node:module').syncBuiltinESMExports();
 }
 
@@ -108,25 +120,45 @@ export function leaveNetwork() {
   if (process.permission.has('net')) throw new Error('[lootless] the network permission could not be given back');
 }
 
-export function sealCell({ wasm = false } = {}) {
+/** memoryMb: the most one call may take outside the heap (cells.externalMemoryMb). */
+export function sealCell({ wasm = false, memoryMb = 64 } = {}) {
+  const builtin = process.getBuiltinModule.bind(process);
+  const binding = sealInternals();
+  queueJobs(binding);
+  forgiveScopes(binding, builtin('node:async_hooks'));
+  compressHere(binding);
+  const { read, late } = sealShared(builtin, { memory: memoryMb * 2 ** 20 });
   leaveNetwork();
   // WebAssembly memory is outside the V8 heap, so the heap cap does not apply (1GB allocation measured). Disabled by default.
-  if (!wasm) {
-    lock(globalThis, 'WebAssembly', undefined);
-    // an imported wasm module (a data:application/wasm URL is enough) brings its memory, and with it the constructors
-    process.getBuiltinModule('node:module').registerHooks({
-      load(url, context, next) {
-        const loaded = next(url, context);
-        if (loaded.format === 'wasm') throw Object.assign(new Error('WebAssembly modules are denied inside a lootless cell'), { code: 'ERR_ACCESS_DENIED' });
-        return loaded;
-      },
-    });
-  }
+  if (!wasm) lock(globalThis, 'WebAssembly', undefined);
+  const refusesWasm = !wasm;
+  const registerHooks = builtin('node:module').registerHooks;
+  registerHooks({
+    // by whatever name and from whatever loader, a built-in module is sealed before it is handed over
+    resolve(specifier, context, next) {
+      const resolved = next(specifier, context);
+      late(resolved.url);
+      return resolved;
+    },
+    load(url, context, next) {
+      // Node would read the file through a descriptor of fs's own functions, which a cell does not have
+      const file = url[0] === 'f' && url[1] === 'i' && url[2] === 'l' && url[3] === 'e' && url[4] === ':';
+      const loaded = next(url, file && context.format !== 'commonjs' ? { ...context, source: read(fileURLToPath(url)) } : context);
+      // an imported wasm module (a data:application/wasm URL is enough) brings its memory, and with it the constructors
+      if (refusesWasm && loaded.format === 'wasm') throw Object.assign(new Error('WebAssembly modules are denied inside a lootless cell'), { code: 'ERR_ACCESS_DENIED' });
+      return loaded;
+    },
+  });
   // a script made by other means runs in no new context either
   const { Script } = process.getBuiltinModule('node:vm');
   for (const name of ['runInNewContext', 'runInContext']) lock(Script.prototype, name, denied(`vm.Script.${name}`));
   for (const mod of Object.keys(DENY)) sealModule(mod);
   sealProcessObject();
+  sealLookups();
+  lock(process, 'getBuiltinModule', function getBuiltinModule(id) {
+    late(id);
+    return builtin(id);
+  });
   // writing process.title: changes the process name visible to the OS (violates the black-box principle)
   lock(process, 'title', 'lootless-cell');
   // cells do not need shared memory (a cross-thread sharing channel + high-resolution timer)

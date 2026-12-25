@@ -243,6 +243,9 @@ function denyLoads(allowModules, mode, log, strict) {
       // code from URLs: refused in every mode (no app imports those at run time; V8's flag does not stop them)
       if (scheme && scheme.length > 2 && !ALLOWED_SCHEMES.has(scheme)) always(`loading code from a ${scheme} URL`, 'load code from files of the project; there is no exception for this');
       const resolved = next(specifier, context);
+      // the module it leads to: a package's "imports" can name child_process #anything
+      const mapped = bare ? null : deniedName(resolved.url);
+      if (mapped) refuse(`loading ${mapped} after startup`, `import ${mapped} at the top of the app, before app.listen()${FIX_LINE}or lockdown: { strict: true, allowModules: ['${mapped}'] } in createApp`);
       // the specifier as the URL parser read it (leading spaces and control characters dropped, tabs and newlines
       // removed anywhere): ' data:...' resolves to a data: URL, which the test above did not see
       let resolvedScheme = null;

@@ -29,6 +29,7 @@
 // reviewed file (src/policy.js).
 import { withHint, SEE } from './hints.js';
 import { appPolicy } from './policy.js';
+import { isMainThread } from 'node:worker_threads';
 import { install, POLICY_NAME } from './egress-guard.js';
 
 export { egressStatus, guardWorkerEgress } from './egress-guard.js';
@@ -48,6 +49,12 @@ export function guardEgress({ allow, allowMetadata = false, mode = 'enforce', lo
     allowMetadata = declared.egressMetadata !== null;
   }
   install({ allow, allowMetadata, mode, log, onRefused, policyFile });
+}
+
+/** lootless-start's preload, in the main thread: the policy's destinations from the app's first line. */
+export function guardPolicyEgress({ allow, allowMetadata }) {
+  if (!isMainThread) return;
+  install({ allow: allow ?? undefined, allowMetadata, mode: 'enforce', log: (line) => process.stderr.write(`${line}\n`), onRefused: () => {}, policyFile: true, takeOver: true });
 }
 
 /**

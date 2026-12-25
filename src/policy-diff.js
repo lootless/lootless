@@ -3,6 +3,7 @@
 // template engine), but it is the part of a change that needs a reviewer's eye, so it is listed first and by itself.
 //
 // Compares the files as written (not as loaded): a policy at an old commit may name paths that no longer exist.
+import { visible } from './project-file.js';
 
 /** Each list of the policy, the field that names an entry, and how a widening reads. */
 const LISTS = [
@@ -151,13 +152,9 @@ export function lockChanges(before, after, sourceOf = null) {
 
 const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
 
-/** The changes as lines of text; markdown for a pull request's summary when asked. */
-/**
- * Text from the change under review, as a terminal or a page can show it: a control character could erase the line that
- * says what the change allows, and an invisible or direction-changing one could make it read as something else.
- */
-export const visible = (text) => String(text).replace(/[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g, (c) => `\\u{${c.charCodeAt(0).toString(16)}}`);
+export { visible };
 
+/** The changes as lines of text; markdown for a pull request's summary when asked. */
 export function describeChanges({ policy, lock }, { markdown = false, ref = 'the base' } = {}) {
   const out = [];
   // names, paths, and reasons come from the files under review: in markdown each item is a code span, which renders

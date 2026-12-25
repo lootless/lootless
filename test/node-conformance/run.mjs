@@ -42,6 +42,18 @@ const SUITES = [
     tests: /^test-vm-/,
   },
   {
+    // what an app under lootless-start may still clone and transfer, with Node's internal modules out of reach
+    name: 'internals',
+    preload: `import { closeInternals } from ${JSON.stringify(pathToFileURL(path.join(HERE, '..', '..', 'src', 'isolation', 'seal-internals.js')).href)};\ncloseInternals();\n`,
+    tests: /^test-(worker|structuredClone|messagechannel|messageport|messageevent|blob|file|blocklist|abortcontroller|whatwg-webstreams|webstreams|broadcastchannel|perf-hooks-histogram)/,
+  },
+  {
+    // a cell's crypto jobs one at a time, and its zlib streams on its own thread
+    name: 'jobs',
+    preload: `import { compressHere, forgiveScopes, queueJobs, sealInternals } from ${JSON.stringify(pathToFileURL(path.join(HERE, '..', '..', 'src', 'isolation', 'seal-internals.js')).href)};\nconst binding = sealInternals({ clones: 'node' });\nqueueJobs(binding);\nforgiveScopes(binding, process.getBuiltinModule('node:async_hooks'));\ncompressHere(binding);\n`,
+    tests: /^test-(crypto|webcrypto|zlib|async-(hooks|local|wrap))/,
+  },
+  {
     // the request gate wraps net.Server's emit and two of its options (src/start-gate.js): Node's server tests with it.
     // report is what every app under lootless-start gets: it may change nothing
     name: 'gate-report',

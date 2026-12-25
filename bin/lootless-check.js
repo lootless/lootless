@@ -19,12 +19,13 @@
 // Findings under a path and rule listed in the project's lootless.policy.json (check.ignore) are not reported; the
 // JSON output counts them.
 import { leaves } from '../src/paths.js';
-import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { checkSource } from '../src/check.js';
 import { findPolicy, loadPolicy, globMatcher, POLICY_FILE } from '../src/policy.js';
 import { LOCK_FILE, SOURCES_DIR, parseLock, sourceMatches } from '../src/codegen-lock.js';
 import { projectRoot } from '../src/project.js';
+import { readText, jsonProblem, notInProject, visibleJson } from '../src/project-file.js';
 import { policyChanges, lockChanges, describeChanges, visible } from '../src/policy-diff.js';
 import { gitIn } from '../src/find-git.js';
 import { changedSince } from '../src/changed-lines.js';
@@ -32,6 +33,7 @@ import { changedSince } from '../src/changed-lines.js';
 const EXT = /\.(c|m)?(j|t)sx?$/;
 const SKIP_DIRS = new Set(['node_modules', 'dist', 'build', 'coverage', 'out']);
 const MAX_BYTES = 2 * 2 ** 20;
+const MAX_TEXT = 64 * 2 ** 20; // of a file named by a change, a policy, a lock, a recorded source
 const args = process.argv.slice(2);
 const usage = (why) => {
   process.stderr.write(`[lootless-check] ${why}\nusage: lootless-check [--json | --markdown] [--since <ref> [--fail-on-widening]] [paths...]\n`);
@@ -88,7 +90,7 @@ function scanFile(file) {
     scanned.add(realpathSync.native(file));
     const ignores = ignoresFor(file);
     const rel = ignores ? path.relative(ignores.dir, realpathSync(file)).split(path.sep).join('/') : null;
-    for (const f of checkSource(readFileSync(file, 'utf8'), { ignored: (i) => ignoredInline.push({ file, ...i }) })) {
+    for (const f of checkSource(readText(file, MAX_TEXT), { ignored: (i) => ignoredInline.push({ file, ...i }) })) {
       if (ignores?.rules.some((i) => i.rule === f.rule && i.covers(rel))) {
         ignoredByPolicy++;
         continue;
@@ -232,13 +234,19 @@ function policySince(dir, base, diff) {
       return null;
     }
   };
-  const now = (name) => (existsSync(path.join(dir, name)) ? readFileSync(path.join(dir, name), 'utf8') : null);
+  const now = (name) => {
+    const file = path.join(dir, name);
+    // a link out of the project would have pieces of another file in the report
+    const why = notInProject(file, dir);
+    if (why) throw new Error(`${name}: ${why}`);
+    return existsSync(file) ? readText(file, MAX_TEXT) : null;
+  };
   const parse = (text, what) => {
     if (text === null) return null;
     try {
       return JSON.parse(text);
     } catch (e) {
-      throw new Error(`${POLICY_FILE} ${what}: not valid JSON (${e.message})`);
+      throw new Error(`${POLICY_FILE} ${what}: not valid JSON (${jsonProblem(e)})`);
     }
   };
   // the lock before the change may be of version 1: a change that records it again shows every hash as new
@@ -260,14 +268,16 @@ function policySince(dir, base, diff) {
   // each new hash should have its source, as text that hashes to it, in lootless.codegen.sources/
   // the file of a hash: read only as a file of the project (not through a link), and matching the hash and the lock's
   // package for it
+  const sourcesElsewhere = notInProject(path.join(dir, SOURCES_DIR), dir) !== null;
   const sourceOf = (h, pkg) => {
+    if (sourcesElsewhere) return 'mismatch';
     const file = path.join(dir, SOURCES_DIR, `${h}.txt`);
     try {
       if (!lstatSync(file).isFile()) return 'mismatch';
     } catch {
       return 'missing';
     }
-    return sourceMatches(readFileSync(file, 'utf8'), h, pkg) ? 'ok' : 'mismatch';
+    return sourceMatches(readText(file, MAX_TEXT), h, pkg) ? 'ok' : 'mismatch';
   };
   const lockAfter = lock(now(LOCK_FILE));
   const changes = lockChanges(lock(atRef(LOCK_FILE), true), lockAfter, sourceOf);
@@ -287,7 +297,7 @@ function policySince(dir, base, diff) {
 const widened = changes ? changes.policy.widened.length + changes.lock.added.length : 0;
 const sinceRef = changes ? `${changes.ref} (merge base ${changes.base.slice(0, 12)})` : null;
 const unchangedNote = unchanged ? `${unchanged} finding(s) in code this change did not touch, not reported` : '';
-if (json) process.stdout.write(`${JSON.stringify({ findings: results, errors, warnings, ignoredByPolicy, ...(changes ? { since: { ref: changes.ref, base: changes.base, unchanged, policy: changes.policy, lock: changes.lock } } : {}) }, null, 2)}\n`);
+if (json) process.stdout.write(`${visibleJson(JSON.stringify({ findings: results, errors, warnings, ignoredByPolicy, ...(changes ? { since: { ref: changes.ref, base: changes.base, unchanged, policy: changes.policy, lock: changes.lock } } : {}) }, null, 2))}\n`);
 else if (markdown) {
   // the report for a pull request's summary; findings as code spans (a file name or message renders no markup)
   const span = (t) => `\`${visible(String(t).replace(/[\r\n]+/g, ' ')).replaceAll('`', "'")}\``;

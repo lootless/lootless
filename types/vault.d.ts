@@ -208,11 +208,15 @@ export interface KeyServerLimits {
 
 export type KeyServerEvent =
   | { type: 'vault_rate_limited'; kind: 'users' | 'user' | 'index'; sub?: string }
-  | { type: 'vault_keyd_auth_failed' }
-  | { type: 'vault_keyd_frame_rejected' }
+  | { type: 'vault_keyd_auth_failed'; reason?: undefined }
+  | { type: 'vault_keyd_frame_rejected'; reason?: undefined }
   /** The connections together held more memory than the key server allows them; one was ended */
-  | { type: 'vault_keyd_overloaded' }
-  | { type: 'vault_open_failed'; reason: string; sub: unknown; field: unknown };
+  | { type: 'vault_keyd_overloaded'; reason?: undefined }
+  /** The key server reports at most 100 of each in a minute: how many more there were */
+  | { type: 'vault_keyd_auth_failed' | 'vault_keyd_frame_rejected' | 'vault_keyd_overloaded'; reason: 'not_reported'; count: number }
+  | { type: 'vault_open_failed'; reason: string; sub: unknown; field: unknown }
+  /** After a minute with more than 100 of these: how many were not reported */
+  | { type: 'vault_open_failed'; reason: 'not_reported'; count: number; sub?: undefined; field?: undefined };
 
 export interface KeyServerOptions {
   socketPath: string;

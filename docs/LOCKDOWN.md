@@ -2,11 +2,13 @@
 
 Most remote code execution in Node apps passes through one of a few steps: a string becomes code (`eval`, `new Function`, reached through template injection, an unsafe deserializer, or a `constructor.constructor` chain), a polluted prototype feeds a gadget, code is loaded from a URL, or the app starts a process. Lootless refuses them in two layers, and prefers the one enforced from below:
 
-**`lootless-start`** runs the app under Node's permission model and V8 flags, so Node and V8 refuse these steps, not JavaScript that an attacker could work around: `eval` and `Function` (and their async and generator siblings), starting processes or workers, native addons, writing outside the directories you allow, reading outside the project, `process.binding`, `__proto__`, and SIGUSR1.
+**`lootless-start`** runs the app under Node's permission model and V8 flags, so Node and V8 refuse these steps, not JavaScript that an attacker could work around: `eval` and `Function` (and their async and generator siblings), starting processes or workers, native addons, writing outside the directories you allow, reading outside the project, `process.binding`, `__proto__`, and SIGUSR1. The other road to Node's internal modules, an object that names one when it is cloned or sent to a port, is closed in JavaScript before the app's first line; what Node itself clones (`Blob`, streams, `FileHandle`, keys) goes on.
 
 ```sh
 npx lootless-start --allow-write ./data app.js     # --allow-code-generation, --allow-child-process, ... when an app needs them
 ```
+
+With `childProcess` in the policy (or `--allow-child-process`), what the app starts with `child_process.fork()` or `cluster` is started with the app's own limits: of the options it passes to Node, only those that tune it (memory, warnings, source maps) are kept, and others are refused. Variables that name native code to load (`LD_*`, `DYLD_*`, `OPENSSL_CONF`, `OPENSSL_MODULES`, `OPENSSL_ENGINES`, `GCONV_PATH`) are those `lootless-start` itself was started with, whatever `env` says. A program started with `spawn`, `exec`, or `execFile`, another Node among them, has no limits but the operating system's.
 
 The project is the outermost folder above the app with a `package.json` and `node_modules` or a lockfile (a workspace root), never the home folder or a filesystem root; it is printed at startup, and `--root` sets it. A directory the app may write, it may read, and code is never loaded from it, from the app's first line. Permission options in `NODE_OPTIONS` are ignored, however they are written (quoted, or with `_`). A path with `*` in it is refused, since Node would take it for a wildcard. On Node 26, whose permission model covers the network too, the app is given it: where it may connect is [egress](EGRESS.md)'s to say. After the preload, `module.registerHooks` and `module.register` are refused: a module hook can give any module any source, which is code from strings by another way. Loaders that need hooks (tsx, a coverage tool) run before it, from `NODE_OPTIONS="--import ..."`.
 
@@ -85,7 +87,7 @@ The headers taken out are `X-Original-URL`, `X-Rewrite-URL`, `X-HTTP-Method-Over
 
 A letter or digit that is encoded for no reason (`/%61dmin`) is said in both modes and refused in neither: the app reads `/admin`, and a rule in front of it that compares text does not.
 
-What it does not do: headers after a body (`req.trailers`) and what `shouldUpgradeCallback` is given are not checked. It reads what Node has parsed, not the bytes, so it does not replace a proxy that parses requests strictly, and it does not limit rates, sizes, or times. It checks requests; it is not a barrier against code already running in the app.
+What it does not do: headers after a body (`req.trailers`), what `shouldUpgradeCallback` is given, and HTTP/2 sessions an app starts itself with `http2.performServerHandshake()` are not checked. It reads what Node has parsed, not the bytes, so it does not replace a proxy that parses requests strictly, and it does not limit rates, sizes, or times. It checks requests; it is not a barrier against code already running in the app.
 
 ## The Node version: `nodeAdvisories`
 

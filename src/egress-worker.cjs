@@ -238,7 +238,7 @@ const $worker_guard = (() => {
 // by lockdown at listen(). Applies to Worker as imported later and to named imports (synced); a reference taken
 // before keeps the original.
 const { leaves } = $paths;
-const { ArrayPrototypeSome, ObjectFreeze, ObjectGetPrototypeOf, ObjectSetPrototypeOf, ReflectGetOwnPropertyDescriptor, SymbolFor, FileURLToPath, FsRealpathSyncNative, ObjectDefineProperty, ReflectApply, ReflectConstruct, ReflectOwnKeys, StringPrototypeSplit, RegExpPrototypeExec } = $primordials_core;
+const { ArrayPrototypeSome, ObjectFreeze, ObjectGetPrototypeOf, ObjectSetPrototypeOf, ReflectGetOwnPropertyDescriptor, SymbolFor, FileURLToPath, FsRealpathSyncNative, ObjectDefineProperty, ReflectApply, ReflectConstruct, ReflectOwnKeys, StringPrototypeSlice, StringPrototypeSplit, RegExpPrototypeExec } = $primordials_core;
 const { withHint, SEE } = $hints;
 
 const workerThreads = process.getBuiltinModule('node:worker_threads');
@@ -256,12 +256,18 @@ const LAUNCH = Object.freeze({ policy: process.env.LOOTLESS_POLICY || '', writab
 // is code from a string, or from a folder the app may write, before the worker's first guard. And the compile cache
 // (see bin/lootless-start.js).
 const FIXED_ENV = LAUNCH.started ? /^(LOOTLESS_|NODE_OPTIONS$|NODE_(DISABLE_)?COMPILE_CACHE$)/i : /^LOOTLESS_/i;
+// Names that say what native code the process starts with, taken from the launch as well: a file in a folder the app may
+// write is one of them.
+const NATIVE_ENV = /^(LD_|DYLD_|OPENSSL_(CONF|MODULES|ENGINES)$|GCONV_PATH$)/i;
+const NATIVE = [];
+if (LAUNCH.started) for (const k of ReflectOwnKeys(process.env)) if (RegExpPrototypeExec(NATIVE_ENV, k)) NATIVE[NATIVE.length] = [k, process.env[k]];
 
 const canonical = (p) => {
   try {
     return FsRealpathSyncNative(p);
   } catch {
-    return pathResolve(p);
+    // Windows' other ways to write the same path
+    return pathResolve(process.platform === 'win32' && RegExpPrototypeExec(/^[\\/]{2}[?.][\\/][a-z]:/i, p) ? StringPrototypeSlice(p, 4) : p);
   }
 };
 const inside = (p, d) => {
@@ -290,6 +296,7 @@ const workersGuarded = () => workerThreads.Worker[TAMED] === true;
 // set, on globalThis so that every copy of this module sees the same.
 function carryEgress(options, withEntry) {
   if (ReflectGetOwnPropertyDescriptor(globalThis, CARRY)) return;
+  // options: a function, since listen() may still set the mode of a guard lootless-start installed
   ObjectDefineProperty(globalThis, CARRY, { value: ObjectFreeze({ options, withEntry }), writable: false, configurable: false, enumerable: false });
 }
 const carried = () => {
@@ -298,6 +305,30 @@ const carried = () => {
 };
 const refusal = (what, fix, see) => Object.assign(new Error(withHint(`[lootless] lockdown: ${what} is refused`, fix, see)), { code: 'ERR_LOOTLESS_LOCKDOWN' });
 const define = (obj, name, value) => ObjectDefineProperty(obj, name, { value, writable: false, configurable: false, enumerable: false });
+
+/**
+ * The environment a worker, or a process the app forks (src/fork-guard.js), starts with: the one given, with
+ * lootless-start's values put back.
+ */
+function launchEnvironment(source) {
+  // no prototype: Node reads inherited names too, and one on Object.prototype would come after this
+  const out = ObjectSetPrototypeOf({}, null);
+  for (const k of ReflectOwnKeys(source)) {
+    // the environment is a list of name=value: a name that holds "=" sets another one. And __proto__ would give out names of its own
+    if (typeof k !== 'string' || RegExpPrototypeExec(/[=\0]|^__proto__$/, k) || RegExpPrototypeExec(FIXED_ENV, k)) continue;
+    if (LAUNCH.started && RegExpPrototypeExec(NATIVE_ENV, k)) continue;
+    out[k] = source[k];
+  }
+  if (LAUNCH.started) {
+    for (let i = 0; i < NATIVE.length; i++) out[NATIVE[i][0]] = NATIVE[i][1];
+    if (LAUNCH.nodeOptions) out.NODE_OPTIONS = LAUNCH.nodeOptions;
+    out.NODE_DISABLE_COMPILE_CACHE = '1';
+  }
+  if (LAUNCH.policy) out.LOOTLESS_POLICY = LAUNCH.policy;
+  if (LAUNCH.writable) out.LOOTLESS_WRITABLE = LAUNCH.writable;
+  if (LAUNCH.gate) out.LOOTLESS_GATE = LAUNCH.gate;
+  return out;
+}
 
 /**
  * Guard new Worker(...). mode 'report' logs what would be refused (log(line)); the flags and the environment are
@@ -343,20 +374,10 @@ function guardWorkers({ mode = 'enforce', log = null, preloaded = false } = {}) 
     const file = url ? FileURLToPath(url) : pathResolve(String(filename));
     if (inWritable(file, writable)) refuse(`a worker from a writable directory (${canonical(file)})`, 'move the worker file out of the folders in allow.write: the app may not run code it can write', SEE.policy);
   };
-  // the environment the worker starts with: the app's (or the one it passed), with lootless-start's values put back
   const environment = (env) => {
-    const source = env === undefined || env === null ? process.env : env;
-    const out = {};
-    for (const k of ReflectOwnKeys(source)) if (typeof k === 'string' && !RegExpPrototypeExec(FIXED_ENV, k)) out[k] = source[k];
-    if (LAUNCH.started) {
-      if (LAUNCH.nodeOptions) out.NODE_OPTIONS = LAUNCH.nodeOptions;
-      out.NODE_DISABLE_COMPILE_CACHE = '1';
-    }
-    if (LAUNCH.policy) out.LOOTLESS_POLICY = LAUNCH.policy;
-    if (LAUNCH.writable) out.LOOTLESS_WRITABLE = LAUNCH.writable;
-    if (LAUNCH.gate) out.LOOTLESS_GATE = LAUNCH.gate;
+    const out = launchEnvironment(env === undefined || env === null ? process.env : env);
     const egress = carried();
-    if (egress) out.LOOTLESS_EGRESS = egress.options;
+    if (egress) out.LOOTLESS_EGRESS = typeof egress.options === 'function' ? egress.options() : egress.options;
     return out;
   };
   const Worker = replaceWorker((filename, options) => {
@@ -394,7 +415,7 @@ function replaceWorker(prepare, { fixed }) {
   ObjectDefineProperty(workerThreads, 'Worker', { value: Worker, writable: false, configurable: !fixed, enumerable: true });
   return Worker;
 }
-return { LAUNCH, writableDirs, inWritable, workersGuarded, carryEgress, guardWorkers, replaceWorker };
+return { LAUNCH, writableDirs, inWritable, workersGuarded, carryEgress, launchEnvironment, guardWorkers, replaceWorker };
 })();
 
 // ---- src/egress-guard.js
@@ -591,8 +612,22 @@ function makePolicy(allow, allowMetadata) {
   };
 }
 
-function install({ allow, allowMetadata, mode, log, onRefused, policyFile }) {
+// Set where lootless-start's preload installed the guard (takeOver): the app's own first call then sets how it reports
+const ADOPT = Symbol.for('lootless.egress.adopt');
+
+/**
+ * takeOver: installed before the app, from the policy. The destinations are fixed; the first install() after it with
+ * the same ones (listen(), guardEgress()) sets the mode, the log, and onRefused, as it would have without this one.
+ */
+function install({ allow, allowMetadata, mode, log, onRefused, policyFile, takeOver = false }) {
+  const destinations = JSON.stringify({ allow: allow ?? null, allowMetadata });
   const wanted = JSON.stringify({ allow: allow ?? null, allowMetadata, mode });
+  // on globalThis: the app may import another copy of Lootless than lootless-start ran
+  const adopt = Object.getOwnPropertyDescriptor(globalThis, ADOPT)?.value;
+  if (adopt?.(destinations, { mode, log, onRefused })) {
+    state = wanted;
+    return;
+  }
   const here = carriedHere();
   if (state ?? here) {
     if ((state ?? here) === wanted) return;
@@ -607,7 +642,7 @@ function install({ allow, allowMetadata, mode, log, onRefused, policyFile }) {
   const policy = makePolicy(allow, allowMetadata);
 
   const refuse = (socket, info) => {
-    safely(onRefused, info);
+    safely((i) => onRefused(i), info);
     const what = `${info.host}${info.address && info.address !== info.host ? ` (${info.address})` : ''}:${info.port}`;
     // the host comes from whatever the app tried to reach, possibly a request: the fix says to add it only if the app should
     const target = `${info.host}:${info.port}`;
@@ -635,7 +670,7 @@ function install({ allow, allowMetadata, mode, log, onRefused, policyFile }) {
     if (passed.size > 10_000) passed.delete(passed.values().next().value);
   };
   const connect = net.Socket.prototype.connect;
-  guardHandle(connect, (address, port, startedAs) => {
+  const allowed = (address, port, startedAs) => {
     if (passed.has(`${address} ${port}`)) return true;
     // a connection that was looking up its name when the guard came in: checked as that name
     const named = startedAs !== null && policy.host(startedAs, port) === null && policy.named(startedAs, port);
@@ -645,7 +680,8 @@ function install({ allow, allowMetadata, mode, log, onRefused, policyFile }) {
     // the socket only gets the system's EACCES: what it means goes to the log
     if (err) safely(log, err.message);
     return err === null;
-  });
+  };
+  guardHandle(connect, allowed);
   Object.defineProperty(net.Socket.prototype, 'connect', {
     value: function (...args) {
       // net.connect() passes [options, callback] already normalized (marked with a symbol); keep that marking
@@ -714,14 +750,35 @@ function install({ allow, allowMetadata, mode, log, onRefused, policyFile }) {
       }
       return connect.call(this, guarded, ...(rest ?? args.slice(1)));
     },
+    // before the app, left open for a tracing tool that wraps sockets as the app loads; the handle's check holds either way
+    writable: takeOver,
+    configurable: takeOver,
+    enumerable: false,
+  });
+  guardUdp(policy, refuse, pass, allowed);
+  state = wanted;
+  const carried = () => JSON.stringify({ allow: allow ?? null, allowMetadata, mode, policy: Boolean(policyFile) });
+  carryToWorkers(carried, () => mode, (line) => safely(log, line));
+  if (!takeOver) return;
+  let adopted = false;
+  Object.defineProperty(globalThis, ADOPT, {
+    value: (theirs, next) => {
+      if (adopted || theirs !== destinations) return false;
+      adopted = true;
+      ({ mode, log, onRefused } = next);
+      state = JSON.stringify({ allow: allow ?? null, allowMetadata, mode });
+      const now = Object.getOwnPropertyDescriptor(net.Socket.prototype, 'connect');
+      if (now?.configurable && 'value' in now) Object.defineProperty(net.Socket.prototype, 'connect', { value: now.value, writable: false, configurable: false, enumerable: false });
+      return true;
+    },
     writable: false,
     configurable: false,
     enumerable: false,
   });
-  guardUdp(policy, refuse);
-  state = wanted;
-  carryToWorkers(JSON.stringify({ allow: allow ?? null, allowMetadata, mode, policy: Boolean(policyFile) }), mode, (line) => safely(log, line));
 }
+
+/** What a handle answers when the guard refuses: EACCES, as this system numbers it. */
+const refusedCode = () => [...getSystemErrorMap()].find(([, [name]]) => name === 'EACCES')?.[0] ?? -13;
 
 /**
  * The TCP handle's own connect, where every connection ends with the address it goes to: what comes past the checks above
@@ -734,7 +791,7 @@ function guardHandle(connect, allowed) {
   Reflect.apply(connect, socket, [{ host: '127.0.0.1', port: 9 }]);
   const proto = socket._handle && Object.getPrototypeOf(socket._handle);
   socket.destroy();
-  const refused = [...getSystemErrorMap()].find(([, [name]]) => name === 'EACCES')?.[0] ?? -13;
+  const refused = refusedCode();
   for (const name of ['connect', 'connect6']) {
     const original = proto?.[name];
     if (typeof original !== 'function') throw new Error('[lootless] egress: this Node version has no TCP handle to guard');
@@ -768,14 +825,14 @@ const WORKER_REQUIRE = `--require "${WORKER_ENTRY.replace(/[\\"]/g, '\\$&')}"`;
 function withoutEntry(nodeOptions) {
   return String(nodeOptions).split(WORKER_REQUIRE).join('').trim();
 }
-function carryToWorkers(carried, mode, log) {
+function carryToWorkers(carried, modeNow, log) {
   const workerThreads = process.getBuiltinModule('node:worker_threads');
   // a worker's options (a plain copy, read once), with the entry and the options added to its env
   const withEntry = (opts) => {
     if (opts.env === workerThreads.SHARE_ENV) {
       const what = 'a worker sharing the environment (SHARE_ENV) cannot be given the egress guard';
       const fix = 'leave env out, or pass an object (env: { ...process.env })';
-      if (mode === 'enforce') throw Object.assign(new Error(withHint(`[lootless] egress: ${what}`, fix, SEE.egress)), { code: 'ERR_LOOTLESS_EGRESS' });
+      if (modeNow() === 'enforce') throw Object.assign(new Error(withHint(`[lootless] egress: ${what}`, fix, SEE.egress)), { code: 'ERR_LOOTLESS_EGRESS' });
       log(withHint(`[lootless] egress (report mode): ${what}; in enforce mode it is refused`, fix, SEE.egress));
       return opts;
     }
@@ -785,7 +842,7 @@ function carryToWorkers(carried, mode, log) {
     for (const [k, v] of Object.entries(source)) env[k] = v;
     const prior = env.NODE_OPTIONS === undefined ? '' : withoutEntry(env.NODE_OPTIONS);
     env.NODE_OPTIONS = prior ? `${prior} ${WORKER_REQUIRE}` : WORKER_REQUIRE;
-    env.LOOTLESS_EGRESS = carried;
+    env.LOOTLESS_EGRESS = carried();
     opts.env = env;
     return opts;
   };
@@ -834,10 +891,13 @@ function guardWorkerEgress(carried, fallback = null) {
 /**
  * UDP (dgram): a datagram goes where send() or connect() says, checked as a TCP connection is. A name is resolved here
  * (with the socket's family) and the datagram sent to the address that was checked, so that what is checked is what is
- * reached. A connected socket's send() was checked at connect().
+ * reached. A connected socket's send() was checked at connect(). Below them the handle's own send and connect, where
+ * every datagram's address ends up, check it again: a method a later Node adds (connectSync, in 24 and 26) and a handle
+ * used directly come past the ones wrapped here.
  */
-function guardUdp(policy, refuse) {
+function guardUdp(policy, refuse, pass, allowed) {
   const proto = dgram.Socket.prototype;
+  guardUdpHandle(allowed);
   const originalSend = proto.send;
   const originalConnect = proto.connect;
   // a socket's own lookup (createSocket({ lookup })), used to resolve its names as Node would
@@ -904,7 +964,9 @@ function guardUdp(policy, refuse) {
     if (net.isIP(host)) {
       const reason = policy.address(host, p, false);
       const err = reason ? refuse(socket, { host, address: host, port: p, reason }) : null;
-      return err ? onError(err) : go(address);
+      if (err) return onError(err);
+      pass(host, p);
+      return go(address);
     }
     const named = policy.named(host, p);
     const lookup = lookups.get(socket) ?? dns.lookup;
@@ -913,6 +975,7 @@ function guardUdp(policy, refuse) {
       const reason = policy.address(String(ip), p, named);
       const err = reason ? refuse(socket, { host, address: ip, port: p, reason }) : null;
       if (err) return onError(err);
+      pass(String(ip), p);
       // the socket may have been closed or connected meanwhile: closed, the datagram is dropped, as Node drops one whose
       // lookup ends after close(); anything else Node throws goes to the caller's callback
       try {
@@ -972,6 +1035,41 @@ function guardUdp(policy, refuse) {
     configurable: false,
     enumerable: false,
   });
+}
+
+/** The UDP handle's connect and send. Its class is taken from a socket that is closed unused. */
+function guardUdpHandle(allowed) {
+  const socket = dgram.createSocket('udp4');
+  let proto = null;
+  for (const key of Object.getOwnPropertySymbols(socket)) {
+    const handle = socket[key]?.handle;
+    if (typeof handle?.send6 === 'function') proto = Object.getPrototypeOf(handle);
+  }
+  socket.close();
+  const refused = refusedCode();
+  // writable: Node itself assigns a udp6 handle its own connect and send. The unguarded functions are gone either way.
+  const fix = (name, value) => Object.defineProperty(proto, name, { value, writable: true, configurable: false, enumerable: true });
+  for (const name of ['connect', 'connect6', 'send', 'send6']) {
+    const original = proto?.[name];
+    if (typeof original !== 'function') throw new Error('[lootless] egress: this Node version has no UDP handle to guard');
+    if (name.startsWith('connect')) {
+      fix(name, function (address, port) {
+        const to = String(address);
+        const at = Number(port);
+        return allowed(to, at, null) ? Reflect.apply(original, this, [to, at]) : refused;
+      });
+    } else {
+      // (req, list, count, port, address, callback), or (req, list, count, callback) on a connected socket
+      fix(name, function (...args) {
+        if (args.length > 4) {
+          args[3] = Number(args[3]);
+          args[4] = String(args[4]);
+          if (!allowed(args[4], args[3], null)) return refused;
+        }
+        return Reflect.apply(original, this, args);
+      });
+    }
+  }
 }
 
 /** The options of the guard in this thread, or null. */

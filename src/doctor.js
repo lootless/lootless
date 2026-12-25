@@ -4,10 +4,11 @@
 //
 // A finding is { check, level, message }, as hostChecks gives them. Levels: 'fail' (lootless-start refuses, or a part
 // of the app will not work), 'warn' (it runs with a hole or a stale entry), 'info' (a choice worth knowing), 'ok'.
-import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
-import { findPolicy, loadPolicy, strayPolicy, PolicyError } from './policy.js';
+import { findPolicy, loadPolicy, strayPolicy, inside, PolicyError } from './policy.js';
+import { readText, notInProject, visible } from './project-file.js';
 import { LOCK_FILE, SOURCES_DIR, readLock, sourceMatches } from './codegen-lock.js';
 import { projectRoot, isTop } from './project.js';
 import { nodeMessages, checkNode, REVIEWED_NODE } from './node-version.js';
@@ -20,7 +21,9 @@ import { withHint, SEE, FIX_LINE } from './hints.js';
 
 const CONNECT_MS = 5_000;
 const HOST_FRAME = 2 ** 16; // the answer to the probe is one short line
-const some = (names, max = 5) => `${names.slice(0, max).join(', ')}${names.length > max ? `, and ${names.length - max} more` : ''}`;
+const MAX_SOURCE = 16 * 2 ** 20;
+// names come from the project's files
+const some = (names, max = 5) => `${names.slice(0, max).map(visible).join(', ')}${names.length > max ? `, and ${names.length - max} more` : ''}`;
 const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
 function nodeFindings(add, policy, { version, platform, now }) {
@@ -74,10 +77,12 @@ function lockFindings(add, policy, root) {
     return;
   }
   const before = add.count();
-  const without = named.filter((n) => ![...lock.values()].includes(n));
+  const recorded = new Set(lock.values());
+  const without = named.filter((n) => !recorded.has(n));
   if (without.length) add('warn', withHint(`${LOCK_FILE} has no source of ${some(without)} (allow.codeGeneration): what ${without.length === 1 ? 'it generates' : 'they generate'} will be refused`, `${record}${FIX_LINE}or remove the entry`, SEE.codegen));
   // vm's callers are recorded by package too, or as the app
-  const left = [...new Set(lock.values())].filter((n) => /^(@[^/\s]+\/)?[^/\s]+$/.test(n) && n !== 'unknown' && !named.includes(n) && !installed(root, n));
+  const allowed = new Set(named);
+  const left = [...recorded].filter((n) => /^(@[^/\s]+\/)?[^/\s]+$/.test(n) && n !== 'unknown' && !allowed.has(n) && !installed(root, n));
   if (left.length) add('warn', withHint(`${LOCK_FILE} has sources of ${some(left)}, not installed: code recorded for a package that is gone may still be compiled`, `delete ${LOCK_FILE} and record it again: ${record}`, SEE.codegen));
   const dir = path.join(policy.dir, SOURCES_DIR);
   const missing = [];
@@ -85,7 +90,7 @@ function lockFindings(add, policy, root) {
   for (const [hash, pkg] of lock) {
     let text;
     try {
-      text = readFileSync(path.join(dir, `${hash}.txt`), 'utf8');
+      text = readText(path.join(dir, `${hash}.txt`), MAX_SOURCE);
     } catch {
       missing.push(hash.slice(0, 12));
       continue;
@@ -136,7 +141,7 @@ async function egressFindings(add, policy, connect) {
     return add('info', withHint('no allow.egress: the app may connect anywhere but to cloud metadata addresses', 'list the destinations: "allow": { "egress": [{ "to": "api.example.com:443", "reason": "..." }] } (lootless-start --learn proposes them)', SEE.egress));
   }
   const entries = policy.egress.map((e) => e.to);
-  if (!entries.length) return add('ok', 'allow.egress is empty: every destination is refused');
+  if (!entries.length) return add('ok', 'allow.egress is empty: every destination is refused, from the first line under lootless-start');
   const targets = [];
   const vague = [];
   for (const to of entries) {
@@ -149,7 +154,7 @@ async function egressFindings(add, policy, connect) {
   if (!connect) return add('info', `allow.egress: ${plural(entries.length, 'destination')}, not tried (--connect opens a connection to each and closes it)`);
   install({ allow: entries, allowMetadata: policy.egressMetadata !== null, mode: 'enforce', log() {}, onRefused() {}, policyFile: policy.file });
   const results = await Promise.all(targets.map(async (t) => ({ ...t, why: await tryConnect(t.host, t.port) })));
-  for (const { to, why } of results) if (why) add('warn', withHint(`${to} could not be reached from here: ${why}`, 'check the name, the port, and the firewall between; from a machine that is not the app\'s, this may be as it should', SEE.egress));
+  for (const { to, why } of results) if (why) add('warn', withHint(`${visible(to)} could not be reached from here: ${why}`, 'check the name, the port, and the firewall between; from a machine that is not the app\'s, this may be as it should', SEE.egress));
   const open = results.filter((r) => !r.why).length;
   if (open) add('ok', `${plural(open, 'destination')} of allow.egress reached`);
   if (vague.length) add('info', `not tried, no single host and port: ${some(vague)}`);
@@ -203,6 +208,9 @@ export async function examine({ target = '.', connect = false, sandboxHost = nul
     onPolicy('fail', withHint(`${stray} is not at the project root (${root}), so it would be ignored`, "put it next to the project's lockfile, or pass --root to lootless-start with the folder that holds both", SEE.policy));
   } else if (file) {
     try {
+      // a link out of the project (in a pull request, say) would have the doctor read another file and show pieces of it
+      const outside = [file, path.join(root, LOCK_FILE), path.join(root, SOURCES_DIR)].map((f) => [f, notInProject(f, root)]).find(([, why]) => why);
+      if (outside) throw new PolicyError(path.basename(outside[0]), [{ message: outside[1], fix: 'keep the file itself in the project, where its changes are reviewed' }]);
       policy = loadPolicy(file, entry ? { entry } : {});
       onPolicy('ok', `${file} is valid`);
     } catch (e) {

@@ -185,6 +185,6 @@ The step fails on findings the pull request brings into `src`: in a line it chan
 
 ## Further
 
-- [Egress](EGRESS.md#egress-where-the-app-may-connect): `guardEgress({ mode: process.env.NODE_ENV === 'production' ? 'enforce' : 'report' })`, called next to `lockdown()`, refuses cloud metadata addresses (SSRF) when enforced, and with `allow.egress` in the policy (`{ "to": "api.stripe.com:443", "reason": "payments" }`), every destination not listed. In report mode it only logs what it would refuse: that is the list to write.
+- [Egress](EGRESS.md#egress-where-the-app-may-connect): `guardEgress({ mode: process.env.NODE_ENV === 'production' ? 'enforce' : 'report' })`, called next to `lockdown()`, refuses cloud metadata addresses (SSRF) when enforced (under `lootless-start` with a policy file, this is in place from the app's first line), and with `allow.egress` in the policy (`{ "to": "api.stripe.com:443", "reason": "payments" }`), every destination not listed. In report mode it only logs what it would refuse: that is the list to write.
 - [Secrets](SECRETS.md#secrets-tripwires-on-responses-and-logs): tripwires that block a response or a log line containing the app's secrets.
 - [Isolation](ISOLATION.md#isolation-experimental-limit-what-a-breach-can-reach): run the most exposed handlers where a breach cannot reach other users' data. This one asks for code changes.

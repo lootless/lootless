@@ -39,10 +39,12 @@ import { isMainThread, workerData } from 'node:worker_threads';
 import { loadPolicy, packageOf, canonical } from './policy.js';
 import { limitAddons } from './lockdown.js';
 import { guardWorkers, LAUNCH, writableDirs, inWritable } from './worker-guard.js';
-import { guardWorkerEgress } from './egress.js';
+import { guardFork } from './fork-guard.js';
+import { guardWorkerEgress, guardPolicyEgress } from './egress.js';
 import { installGate } from './start-gate.js';
 import { registerHooks, sealHooks, refuseWritableLoads, refuseCodeUrls } from './module-hooks.js';
 import { LOCK_FILE, readLock, rootForms, canonicalArgs, hashCanonical } from './codegen-lock.js';
+import { closeInternals } from './isolation/seal-internals.js';
 import { withHint, SEE, FIX_LINE } from './hints.js';
 import { refuseCodeGeneration, stringsRefused, guardVm, guardModuleCompile } from './codegen-refusal.js';
 import {
@@ -451,7 +453,9 @@ function installRealm(packages, root, check) {
         MapPrototypeSet(rewritten, loaded, source);
         return { ...r, source };
       }
-      return { ...r, format: format ?? 'module', source: `${head}import { take as __lootlessTake } from ${JSONStringify(SELF)}; const Function = __lootlessTake(${JSONStringify(token)});${rest}` };
+      const source = `${head}import { take as __lootlessTake } from ${JSONStringify(SELF)}; const Function = __lootlessTake(${JSONStringify(token)});${rest}`;
+      MapPrototypeSet(rewritten, loaded, source);
+      return { ...r, format: format ?? 'module', source };
     },
   });
 }
@@ -461,7 +465,8 @@ function installRealm(packages, root, check) {
 // child_process.fork), the marker is gone (the first process removed it), but both run the same --import first
 const preloaded = process.env.LOOTLESS_PRELOAD === '1' || (process.execArgv.includes(`--import=${SELF}`));
 // a worker is enforced, whatever its environment says: new Worker(file, { env }) sets that environment
-const mode = isMainThread ? process.env.LOOTLESS_CODEGEN || 'enforce' : 'enforce';
+// and so is a process the app starts: only lootless-start's own child has the marker
+const mode = isMainThread && process.env.LOOTLESS_PRELOAD === '1' ? process.env.LOOTLESS_CODEGEN || 'enforce' : 'enforce';
 const recordFd = isMainThread ? Number(process.env.LOOTLESS_CODEGEN_FD) : NaN;
 // record lines carry this run's key: the app can write to the pipe too, and lootless-start takes only keyed lines
 const recordKey = isMainThread ? process.env.LOOTLESS_CODEGEN_KEY || '' : '';
@@ -472,6 +477,9 @@ delete process.env.LOOTLESS_CODEGEN_KEY;
 // in a worker: the egress options its creator's guard carried (src/worker-guard.js sets them; the app's env cannot)
 const carriedEgress = isMainThread ? '' : process.env.LOOTLESS_EGRESS || '';
 delete process.env.LOOTLESS_EGRESS;
+// asked for by its --import and not told which policy (a process started with these options and an environment of its
+// own): going on would look guarded and be open
+if (process.execArgv.includes(`--import=${SELF}`) && !LAUNCH.policy) throw new Error(withHint('[lootless] lootless-start: this process was started with the options of an app under a policy, without LOOTLESS_POLICY in its environment', 'start it with child_process.fork, which passes both, or keep process.env in the env option', SEE.policy));
 if (preloaded && LAUNCH.policy) {
   // lockdown refuses Module.prototype._compile on anything but the file's own content; a CommonJS module of an allowed
   // package required after lockdown (lazily, by a route) compiles its rewritten source. Defined here first, always
@@ -483,12 +491,19 @@ if (preloaded && LAUNCH.policy) {
     configurable: false,
   });
   const policy = loadPolicy(LAUNCH.policy);
+  closeInternals();
   limitAddons(policy.addons.map((a) => a.package), policy.dir);
   // allow.worker opens worker threads under the same flags and policy, and not code from strings: from the first line
   if (policy.worker) guardWorkers({ preloaded: true });
+  // a process the app forks starts as this one did, whatever env and execArgv the caller gives
+  if (policy.childProcess) guardFork();
   // a worker's net is guarded before its first line (after guardWorkers, whose Worker it then keeps): with its creator's egress options, or, when the worker was created
   // before the main thread's guard, with the policy's destinations, enforced
-  guardWorkerEgress(carriedEgress, { allow: policy.egress?.map((e) => e.to) ?? null, allowMetadata: policy.egressMetadata !== null, mode: 'enforce', policy: true });
+  const egress = { allow: policy.egress?.map((e) => e.to) ?? null, allowMetadata: policy.egressMetadata !== null, mode: 'enforce', policy: true };
+  guardWorkerEgress(carriedEgress, egress);
+  // the main thread too, whatever framework the app uses: only createApp's listen() installed it, and allow.egress in the
+  // policy of an Express app held for its workers alone. listen() and guardEgress() then set how it reports
+  guardPolicyEgress(egress);
   refuseWritableLoads(writableDirs(), inWritable, FileURLToPath);
   // code from data: and http: URLs, from the first line (lockdown refused them only from listen() on)
   refuseCodeUrls();
