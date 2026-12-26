@@ -366,7 +366,8 @@ describe('[audit] isolation, second round', () => {
     const events = [];
     await withPool((iso) => iso.wasm({ source: WASM_HANDLERS, runners: 1, cpuMs: 20, log: () => {} }), async (run) => {
       await run('x', 'return 1');
-      const all = Array.from({ length: 40 }, () => run('mallory', LONG(2 ** 14)));
+      // each call far below the 3 seconds after which the runner is stopped instead, on a slow machine too
+      const all = Array.from({ length: 80 }, () => run('mallory', LONG(2 ** 13)));
       await Promise.all(all);
       assert.ok(events.includes('wasm_limit:mallory'));
       assert.deepEqual(await run('mallory', 'return 1'), { status: 503 });
