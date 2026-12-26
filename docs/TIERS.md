@@ -30,7 +30,7 @@ What this means at scale, for users active within five minutes:
 | 1,000 | ~130MB | ~10GB | not practical |
 | 10,000 | ~130MB (add runners for throughput, not for users) | not practical without `fresh` | not practical |
 
-Lower `idleMs` to trade memory for more sandbox startups, or use `fresh: true` on cell or process routes so nothing stays alive between requests. A cell that has answered keeps the buffers it is done with for a while (V8 collects them 5 to 30 seconds later): when the cells of a shard hold more than `shardExternalMemoryMb` together (default 512), those idle longest are ended, and their users get a new cell with their next request. What a handler keeps in global variables is a cache, not storage.
+Lower `idleMs` to trade memory for more sandbox startups, or use `fresh: true` on cell or process routes so nothing stays alive between requests. A cell that has answered keeps the buffers it is done with for a while (V8 collects them 5 to 30 seconds later): when the idle cells of a shard hold more than `shardExternalMemoryMb` together (default 512), those that hold more than an equal share are ended, idle longest first, until the rest is below it (`onEvent` gets `cells_evicted`). Their users get a new cell with their next request. What a handler keeps in global variables is a cache, not storage.
 
 ## What each tier protects against
 

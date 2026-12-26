@@ -39,6 +39,8 @@ const START_MS = 60_000;
 const ASK_MS = 1_000;
 const ANSWER_MS = 5_000;
 const LONGEST_MS = 20_000;
+/** How long a shard that is to end may wait to know which of its cells are held (the shard takes at most 15 seconds). */
+const JUDGE_MS = 16_000;
 /** Upper bound on remembered suspects and refused sessions (oldest forgotten first). */
 const MAX_TRACKED = 100_000;
 /** Shard deaths this close together are treated as one infrastructure failure when deciding whom to refuse. */
@@ -88,7 +90,8 @@ export class CellPool {
       shards: positiveInt('cells.shards', options.shards ?? 2),
       cellMemoryMb: positiveInt('cells.cellMemoryMb', options.cellMemoryMb ?? 32),
       externalMemoryMb: positiveInt('cells.externalMemoryMb', options.externalMemoryMb ?? 64),
-      shardExternalMemoryMb: positiveInt('cells.shardExternalMemoryMb', options.shardExternalMemoryMb ?? 512),
+      // the default is the shard's own: a sandbox host of an earlier version refuses an option it does not know
+      shardExternalMemoryMb: options.shardExternalMemoryMb === undefined ? undefined : positiveInt('cells.shardExternalMemoryMb', options.shardExternalMemoryMb),
       nativeMemoryMb: positiveInt('cells.nativeMemoryMb', options.nativeMemoryMb ?? 512),
       maxCellsPerShard: positiveInt('cells.maxCellsPerShard', options.maxCellsPerShard ?? 1_000),
       shardMemoryMb: positiveInt('cells.shardMemoryMb', options.shardMemoryMb ?? 256),
@@ -156,11 +159,11 @@ export class CellPool {
     const shardConfig = {
       cellMemoryMb: o.cellMemoryMb, externalMemoryMb: o.externalMemoryMb, maxCells: o.maxCellsPerShard,
       idleMs: o.idleMs, maxRequests: o.maxRequests, logBytes: o.logBytes, watchdogMs: o.watchdogMs, wasm: o.wasm, warmCells: o.warmCells,
-      maxMessageBytes: o.maxMessageBytes, nativeMemoryMb: o.nativeMemoryMb, shardExternalMemoryMb: o.shardExternalMemoryMb,
+      maxMessageBytes: o.maxMessageBytes, nativeMemoryMb: o.nativeMemoryMb, ...(o.shardExternalMemoryMb && { shardExternalMemoryMb: o.shardExternalMemoryMb }),
     };
     // remote mode: the sandbox host builds Node's options from its own config
     const child = this.#launch ? this.#launch('shard', o.modulePath, shardConfig) : startSandbox('shard', o.modulePath, { config: shardConfig, read: o.allowRead, heapMb: o.shardMemoryMb });
-    const shard = { index, quarantined, child, sessions: new Set(), seen: new Map(), pending: new Map(), dead: false, retired: false, tampered: false, logWindow: 0, logLeft: 0, logNotice: false, asking: null, askedAt: 0, heardAt: 0, channel: new SecureChannel('app') };
+    const shard = { index, quarantined, child, sessions: new Set(), seen: new Map(), pending: new Map(), dead: false, retired: false, judging: false, tampered: false, logWindow: 0, logLeft: 0, logNotice: false, asking: null, askedAt: 0, heardAt: 0, channel: new SecureChannel('app') };
     for (const s of [child.stdout, child.stderr]) {
       s.on('data', (c) => {
         if (!this.#allowLog(shard, c.length)) return;
@@ -360,7 +363,13 @@ export class CellPool {
    * A cell that was ended is still there: one native call holds its thread, and a part of the machine, for as long as it
    * takes. Its session is refused, and the shard ends when the others' requests on it are done.
    */
-  #stuck(shard, session) {
+  #stuck(shard, session, more) {
+    shard.judging = more;
+    this.#name(shard, session);
+    this.#leave(shard);
+  }
+
+  #name(shard, session) {
     // named by the shard, checked against this side's own record
     if (typeof session !== 'string' || !shard.seen.has(session) || this.#refused.has(session)) return;
     this.#dropSuspect(session);
@@ -369,12 +378,15 @@ export class CellPool {
     if (shard.dead || shard.retired) return;
     shard.retired = true;
     this.#leaving.add(shard);
-    setTimeout(() => shard.child.kill('SIGKILL'), this.#o.timeoutMs + 1_000).unref();
-    this.#leave(shard);
+    setTimeout(() => {
+      shard.judging = false;
+      this.#leave(shard);
+    }, JUDGE_MS).unref();
+    setTimeout(() => shard.child.kill('SIGKILL'), Math.max(this.#o.timeoutMs + 1_000, JUDGE_MS)).unref();
   }
 
   #leave(shard) {
-    if (this.#leaving.has(shard) && shard.pending.size === 0 && !shard.dead) shard.child.kill('SIGKILL');
+    if (this.#leaving.has(shard) && !shard.judging && shard.pending.size === 0 && !shard.dead) shard.child.kill('SIGKILL');
   }
 
   /** what: 'thread_pool' or 'memory', from a shard that says so itself; undefined for one that does not answer. */
@@ -477,7 +489,11 @@ export class CellPool {
       if (![...shard.pending.values()].some((p) => p.session === m.session)) shard.sessions.delete(m.session);
       if (m.reason === 'flood') this.#onEvent({ type: 'cell_flood', session: m.session });
       if (m.reason === 'external_memory') this.#onEvent({ type: 'cell_memory_exceeded', session: m.session });
-    } else if (m.t === 'stuck') this.#stuck(shard, m.session);
+    } else if (m.t === 'stuck') this.#stuck(shard, m.session, m.more === true);
+    else if (m.t === 'judged') {
+      shard.judging = false;
+      this.#leave(shard);
+    } else if (m.t === 'evicted' && Number.isSafeInteger(m.cells) && m.cells > 0) this.#onEvent({ type: 'cells_evicted', shard: shard.index, cells: m.cells });
     else if (m.t === 'held') this.#stalled(shard, m.what === 'memory' ? 'memory' : 'thread_pool');
     else if (m.t === 'log' && typeof m.line === 'string') {
       // the shard already sanitized and limited this, but do it again in case the shard is compromised (sanitize + per-shard per-minute limit)

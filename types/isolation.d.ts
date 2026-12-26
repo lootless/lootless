@@ -157,6 +157,8 @@ export type IsolationEvent =
   | { type: 'cell_stuck'; session: string; shard: number | string }
   /** A cell sent broker calls, or what is no message, without end, and was ended */
   | { type: 'cell_flood'; session: string }
+  /** Idle cells ended because those of a shard held more than shardExternalMemoryMb, in about a second */
+  | { type: 'cells_evicted'; shard: number | string; cells: number }
   | { type: 'cell_session_refused'; session: string; shard: number }
   | { type: 'cell_session_refusal_lifted'; session: string; reason: string }
   | { type: 'shard_crashed'; shard: number; quarantined: number }
@@ -276,7 +278,7 @@ export interface CellPoolOptions {
   cellMemoryMb?: number;
   /** Per-cell external (ArrayBuffer) memory. Default 64. */
   externalMemoryMb?: number;
-  /** External memory the cells of a shard hold together before those idle longest are ended. Default 512. */
+  /** External memory the idle cells of a shard hold together before some that hold more than an equal share are ended. Default 512. */
   shardExternalMemoryMb?: number;
   /** Memory of a shard that no cell's figures show (messages, Blobs), before it is stopped and its sessions are split up. Default 512. */
   nativeMemoryMb?: number;
