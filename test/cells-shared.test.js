@@ -385,6 +385,34 @@ describe('memory', () => {
     });
   });
 
+  describe('buffers of cells that have answered', () => {
+    const FILL = `globalThis.n = (globalThis.n ?? 0) + 1; globalThis.kept = Buffer.alloc(20 * 2 ** 20, 1); return n`;
+    const MARK = 'globalThis.n = (globalThis.n ?? 0) + 1; return n';
+
+    test('are limited for the shard: those idle longest are ended, and serve their users again', async () => {
+      await withCells({ shardExternalMemoryMb: 70 }, async (run, events) => {
+        await run('small', MARK);
+        for (const user of ['a', 'b', 'c', 'd', 'e']) {
+          assert.equal(await run(user, FILL), 1);
+          await wait(300);
+        }
+        assert.equal(await run('small', MARK), 2, 'a cell that holds little stays');
+        assert.equal(await run('e', MARK), 2, 'the last one stays');
+        assert.equal(await run('a', MARK), 1, 'the first one is new');
+        assert.deepEqual(events.filter((e) => e.type.startsWith('cell_') || e.type.startsWith('shard_')), []);
+      });
+    });
+
+    test('a cell at work is not ended for them', async () => {
+      await withCells({ shardExternalMemoryMb: 30 }, async (run) => {
+        const work = run('worker', `globalThis.kept = Buffer.alloc(20 * 2 ** 20, 1); await new Promise((r) => setTimeout(r, 1500)); return kept.length`);
+        await wait(300);
+        const other = run('other', `globalThis.kept = Buffer.alloc(20 * 2 ** 20, 1); await new Promise((r) => setTimeout(r, 1000)); return kept.length`);
+        assert.deepEqual(await Promise.all([work, other]), [20 * 2 ** 20, 20 * 2 ** 20]);
+      });
+    });
+  });
+
   test('what no cell\'s own figures show is seen in the process, and its sessions are split up', async () => {
     await withCells({ nativeMemoryMb: 64 }, async (run, events) => {
       await run('alice', 'return 1');

@@ -73,6 +73,8 @@ const MOST_RESULT = 12 * MB;
 /** What the process holds without any cell, and what each cell takes besides what its own figures say. */
 const BASE_BYTES = 128 * MB;
 const CELL_BYTES = 10 * MB;
+/** What a cell has outside its heap without having done anything (3 to 4 MB), and some more: cells below it are not counted, however many there are. */
+const HOLDS = 8 * MB;
 
 /** session → cell (assigned cell) */
 const cells = new Map();
@@ -128,7 +130,7 @@ function createCell() {
     id: ++cellSeq, session: null, worker, pending: new Set(), requests: 0, lastUsed: Date.now(), logLeft: cfg.logBytes, dead: false,
     first: Infinity, // the first request it was given: answers to earlier ones are another cell's
     calls: [], callBytes: 0, room: CALLS.burst, roomBytes: CALLS.bytesPerSecond, filled: performance.now(), timer: null, junk: 0, long: 0, internal: 0, output: 0, outputFrom: 0, failed: false,
-    memory: 0, measuring: false,
+    memory: 0, external: 0, measuring: false,
   };
   byWorker.set(worker, cell);
   for (const stream of [worker.stdout, worker.stderr]) {
@@ -250,6 +252,23 @@ function passCalls(cell) {
   if (cell.calls.length > 0) cell.timer = setTimeout(passCalls, 20, cell);
 }
 
+/**
+ * A cell that has answered keeps the buffers it is done with until V8 collects, 5 to 30 seconds later when the cell does
+ * nothing more. Many cells in that time hold more than the machine has, and then every cell of the shard is late: past
+ * the limit those that have been idle longest are ended, and their users get a new one with their next request.
+ */
+function freeIdle() {
+  let held = 0;
+  for (const cell of cells.values()) if (cell.external >= HOLDS) held += cell.external;
+  if (held <= cfg.shardExternalMemoryMb * MB) return;
+  const idle = [...cells.values()].filter((cell) => cell.pending.size === 0 && cell.external >= HOLDS).sort((a, b) => a.lastUsed - b.lastUsed);
+  for (const cell of idle) {
+    held -= cell.external;
+    destroy(cell, 'evicted');
+    if (held <= cfg.shardExternalMemoryMb * MB) return;
+  }
+}
+
 function evictIdle() {
   for (const cell of cells.values()) {
     if (cell.pending.size === 0) {
@@ -305,6 +324,7 @@ async function measure(cell) {
   try {
     const s = await cell.worker.getHeapStatistics();
     cell.memory = s.total_heap_size + s.external_memory + s.malloced_memory;
+    cell.external = s.external_memory;
     if (s.external_memory > cfg.externalMemoryMb * MB) destroy(cell, 'external_memory');
   } catch {
     /* already terminated */
@@ -349,6 +369,7 @@ const watchdog = setInterval(() => {
     if (cell.pending.size === 0 && now - cell.lastUsed > cfg.idleMs) destroy(cell, 'idle');
     else measure(cell);
   }
+  freeIdle();
 }, cfg.watchdogMs);
 watchdog.unref();
 setInterval(watchProcess, 500).unref();

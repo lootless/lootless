@@ -276,6 +276,8 @@ export interface CellPoolOptions {
   cellMemoryMb?: number;
   /** Per-cell external (ArrayBuffer) memory. Default 64. */
   externalMemoryMb?: number;
+  /** External memory the cells of a shard hold together before those idle longest are ended. Default 512. */
+  shardExternalMemoryMb?: number;
   /** Memory of a shard that no cell's figures show (messages, Blobs), before it is stopped and its sessions are split up. Default 512. */
   nativeMemoryMb?: number;
   /** Default 1000. */

@@ -28,7 +28,7 @@ const AROUND = JSON.stringify({ t: 'm', d: 0 }).length - 1;
 
 const SPAWN_KEYS = new Set(['t', 'kind', 'module', 'config']);
 const WASM_CONFIG_KEYS = new Set(['instances', 'memoryLimit', 'cpuMs', 'timeoutMs', 'recycleAfter', 'maxMessageBytes']);
-const SHARD_CONFIG_KEYS = new Set(['cellMemoryMb', 'externalMemoryMb', 'maxCells', 'idleMs', 'maxRequests', 'logBytes', 'watchdogMs', 'wasm', 'warmCells', 'maxMessageBytes', 'nativeMemoryMb']);
+const SHARD_CONFIG_KEYS = new Set(['cellMemoryMb', 'externalMemoryMb', 'maxCells', 'idleMs', 'maxRequests', 'logBytes', 'watchdogMs', 'wasm', 'warmCells', 'maxMessageBytes', 'nativeMemoryMb', 'shardExternalMemoryMb']);
 
 /**
  * @param {object} o
