@@ -223,11 +223,14 @@ describe('the thread pool', () => {
     });
   });
 
-  // a native call of about this many ms, which nothing interrupts
+  // a native call of about this many ms, which nothing interrupts; the fastest of a few, on a busy machine one says little
   const rounds = (ms) => {
-    const from = performance.now();
-    pbkdf2Sync('x', 'y', 200_000, 64, 'sha512');
-    return Math.round(200_000 * ms / (performance.now() - from));
+    const took = [1, 2, 3, 4].map(() => {
+      const from = performance.now();
+      pbkdf2Sync('x', 'y', 50_000, 64, 'sha512');
+      return performance.now() - from;
+    });
+    return Math.round(50_000 * ms / Math.min(...took));
   };
   const hold = (ms) => `process.getBuiltinModule('node:crypto').pbkdf2Sync('x', 'y', ${rounds(ms)}, 64, 'sha512')`;
 
@@ -235,6 +238,7 @@ describe('the thread pool', () => {
     await withCells({ timeoutMs: 500 }, async (run, events) => {
       const job = `const k = await crypto.subtle.importKey('raw', new Uint8Array(8), 'PBKDF2', false, ['deriveBits']); crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-512', salt: new Uint8Array(8), iterations: ${Math.min(5_000_000, rounds(1_400))} }, k, 512); return 1`;
       await Promise.all(Array.from({ length: 12 }, (_, i) => run(`busy${i}`, job)));
+      await wait(200); // the jobs begin after the answers
       assert.equal(await run('a', `return (await crypto.subtle.digest('SHA-256', new Uint8Array(3))).byteLength`), 'ERR 503');
       await wait(5_000);
       assert.deepEqual(seen(events, 'cell_stuck'), []);
