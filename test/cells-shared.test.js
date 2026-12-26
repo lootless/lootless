@@ -2,6 +2,7 @@
 // it is a way to another user's cell, and a cell that holds it is found.
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
+import { pbkdf2Sync } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { createIsolation } from '../src/isolation/index.js';
 import { s } from '../src/validate.js';
@@ -216,6 +217,42 @@ describe('the thread pool', () => {
       assert.equal(await run('evil', 'return 1'), 'ERR 503');
       assert.equal(await run('alice', work), 32);
       assert.deepEqual(events.filter((e) => /crashed|stalled|refused/.test(e.type)), []);
+    });
+  });
+
+  describe('a cell that is late to end', { concurrency: true }, () => {
+    // a native call of about this many ms, which nothing interrupts
+    const hold = (ms) => {
+      const from = performance.now();
+      pbkdf2Sync('x', 'y', 200_000, 64, 'sha512');
+      return `process.getBuiltinModule('node:crypto').pbkdf2Sync('x', 'y', ${Math.round(200_000 * ms / (performance.now() - from))}, 64, 'sha512')`;
+    };
+
+    test('alone, is held by a call: its session is refused', async () => {
+      await withCells({ timeoutMs: 1_000 }, async (run, events) => {
+        assert.equal(await run('a', hold(8_000)), 'ERR 503');
+        assert.ok(await until(() => seen(events, 'cell_stuck').length > 0, 6_000));
+        assert.equal(await run('a', 'return 1'), 'ERR 503');
+      });
+    });
+
+    test('together with those of others, is on a slow machine: no session is refused', async () => {
+      await withCells({ timeoutMs: 1_000 }, async (run, events) => {
+        const code = hold(7_000);
+        assert.deepEqual(await Promise.all(['a', 'b', 'c'].map((user) => run(user, code))), ['ERR 503', 'ERR 503', 'ERR 503']);
+        await wait(9_000);
+        assert.deepEqual(seen(events, 'cell_stuck'), []);
+        assert.deepEqual(await Promise.all(['a', 'b', 'c'].map((user) => run(user, 'return 1'))), [1, 1, 1]);
+      });
+    });
+
+    test('together with those of others, but without end, is refused all the same', async () => {
+      await withCells({ timeoutMs: 1_000 }, async (run, events) => {
+        await Promise.all(['a', 'b'].map((user) => run(user, `process.getBuiltinModule('node:crypto').pbkdf2Sync('x', 'y', 2 ** 31 - 1, 64, 'sha512')`)));
+        await until(() => seen(events, 'cell_stuck').length > 0, 20_000);
+        await wait(500);
+        assert.ok(seen(events, 'cell_stuck').length > 0);
+      });
     });
   });
 
