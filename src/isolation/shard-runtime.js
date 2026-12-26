@@ -58,6 +58,10 @@ const CELL_RUNTIME = new URL('./cell-runtime.js', import.meta.url);
 const MB = 2 ** 20;
 /** A cell that was ended and is still there after this long is held by one native call (pbkdf2Sync), which nothing interrupts. */
 const STUCK_MS = 3_000;
+/** Cells of several users that are late together say that the machine is slow, not that a call holds them: they have this long. */
+const STUCK_TOGETHER_MS = 15_000;
+/** From here on the end of a cell is late: it takes some 10 ms, and 250 on a machine whose processors are all busy. */
+const LATE_MS = 1_000;
 /** A small job given to the thread pool that all cells share comes back in no time, unless the pool is held. */
 const POOL_MS = 5_000;
 /** Broker calls of one cell passed on at once and per second; more wait here. A cell that has more waiting than WAITING, or sends what is no message, is ended. */
@@ -73,6 +77,8 @@ const MOST_RESULT = 12 * MB;
 /** What the process holds without any cell, and what each cell takes besides what its own figures say. */
 const BASE_BYTES = 128 * MB;
 const CELL_BYTES = 10 * MB;
+/** What a cell has outside its heap without having done anything (3 to 4 MB), and some more: cells below it are not counted, however many there are. */
+const HOLDS = 8 * MB;
 
 /** session → cell (assigned cell) */
 const cells = new Map();
@@ -128,7 +134,7 @@ function createCell() {
     id: ++cellSeq, session: null, worker, pending: new Set(), requests: 0, lastUsed: Date.now(), logLeft: cfg.logBytes, dead: false,
     first: Infinity, // the first request it was given: answers to earlier ones are another cell's
     calls: [], callBytes: 0, room: CALLS.burst, roomBytes: CALLS.bytesPerSecond, filled: performance.now(), timer: null, junk: 0, long: 0, internal: 0, output: 0, outputFrom: 0, failed: false,
-    memory: 0, measuring: false,
+    memory: 0, external: 0, measuring: false, ended: 0,
   };
   byWorker.set(worker, cell);
   for (const stream of [worker.stdout, worker.stderr]) {
@@ -162,6 +168,33 @@ function refillWarm() {
   while (warm.length < cfg.warmCells && cells.size + warm.length < cfg.maxCells) warm.push(createCell());
 }
 
+/** Cells that were ended and are still there, and the last one that was late and is gone. */
+const ending = new Set();
+let lastLate = { session: null, at: -Infinity };
+
+/** Whether the ends of other users' cells are late too. One user with two such cells is no slow machine. */
+function lateTogether({ session }) {
+  const now = performance.now();
+  let others = lastLate.session !== session && now - lastLate.at < STUCK_MS;
+  let own = 0;
+  for (const cell of ending) {
+    if (now - cell.ended < LATE_MS) continue;
+    if (cell.session === session) own++;
+    else others = true;
+  }
+  return others && own < 2;
+}
+
+function lookAtEnd(cell) {
+  // this thread may have been busy itself: then the news that it is gone is read first
+  setTimeout(() => {
+    if (!ending.has(cell)) return;
+    if (performance.now() - cell.ended < STUCK_TOGETHER_MS && lateTogether(cell)) return lookAtEnd(cell);
+    ending.delete(cell);
+    send({ t: 'stuck', session: cell.session });
+  }, 200).unref();
+}
+
 function destroy(cell, reason) {
   if (cell.dead) return;
   cell.dead = true;
@@ -172,13 +205,13 @@ function destroy(cell, reason) {
   cell.calls = [];
   const { session } = cell;
   // the app stops giving this session cells, and work to this shard
-  let gone = false;
-  let stuck = null;
-  // this thread may have been busy itself: then the news that it is gone is read first
-  if (session !== null) stuck = setTimeout(() => setTimeout(() => { if (!gone) send({ t: 'stuck', session }); }, 200), STUCK_MS);
+  if (session !== null) {
+    cell.ended = performance.now();
+    ending.add(cell);
+    setTimeout(lookAtEnd, STUCK_MS, cell).unref();
+  }
   cell.worker.terminate().catch(() => {}).finally(() => {
-    gone = true;
-    clearTimeout(stuck);
+    if (ending.delete(cell) && performance.now() - cell.ended >= LATE_MS) lastLate = { session, at: performance.now() };
   });
   for (const id of cell.pending) send({ t: 'res', id, ok: false, status: 503 });
   cell.pending.clear();
@@ -250,6 +283,23 @@ function passCalls(cell) {
   if (cell.calls.length > 0) cell.timer = setTimeout(passCalls, 20, cell);
 }
 
+/**
+ * A cell that has answered keeps the buffers it is done with until V8 collects, 5 to 30 seconds later when the cell does
+ * nothing more. Many cells in that time hold more than the machine has, and then every cell of the shard is late: past
+ * the limit those that have been idle longest are ended, and their users get a new one with their next request.
+ */
+function freeIdle() {
+  let held = 0;
+  for (const cell of cells.values()) if (cell.external >= HOLDS) held += cell.external;
+  if (held <= cfg.shardExternalMemoryMb * MB) return;
+  const idle = [...cells.values()].filter((cell) => cell.pending.size === 0 && cell.external >= HOLDS).sort((a, b) => a.lastUsed - b.lastUsed);
+  for (const cell of idle) {
+    held -= cell.external;
+    destroy(cell, 'evicted');
+    if (held <= cfg.shardExternalMemoryMb * MB) return;
+  }
+}
+
 function evictIdle() {
   for (const cell of cells.values()) {
     if (cell.pending.size === 0) {
@@ -305,6 +355,7 @@ async function measure(cell) {
   try {
     const s = await cell.worker.getHeapStatistics();
     cell.memory = s.total_heap_size + s.external_memory + s.malloced_memory;
+    cell.external = s.external_memory;
     if (s.external_memory > cfg.externalMemoryMb * MB) destroy(cell, 'external_memory');
   } catch {
     /* already terminated */
@@ -349,6 +400,7 @@ const watchdog = setInterval(() => {
     if (cell.pending.size === 0 && now - cell.lastUsed > cfg.idleMs) destroy(cell, 'idle');
     else measure(cell);
   }
+  freeIdle();
 }, cfg.watchdogMs);
 watchdog.unref();
 setInterval(watchProcess, 500).unref();

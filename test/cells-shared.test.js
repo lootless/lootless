@@ -2,6 +2,7 @@
 // it is a way to another user's cell, and a cell that holds it is found.
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
+import { pbkdf2Sync } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { createIsolation } from '../src/isolation/index.js';
 import { s } from '../src/validate.js';
@@ -219,6 +220,42 @@ describe('the thread pool', () => {
     });
   });
 
+  describe('a cell that is late to end', { concurrency: true }, () => {
+    // a native call of about this many ms, which nothing interrupts
+    const hold = (ms) => {
+      const from = performance.now();
+      pbkdf2Sync('x', 'y', 200_000, 64, 'sha512');
+      return `process.getBuiltinModule('node:crypto').pbkdf2Sync('x', 'y', ${Math.round(200_000 * ms / (performance.now() - from))}, 64, 'sha512')`;
+    };
+
+    test('alone, is held by a call: its session is refused', async () => {
+      await withCells({ timeoutMs: 1_000 }, async (run, events) => {
+        assert.equal(await run('a', hold(8_000)), 'ERR 503');
+        assert.ok(await until(() => seen(events, 'cell_stuck').length > 0, 6_000));
+        assert.equal(await run('a', 'return 1'), 'ERR 503');
+      });
+    });
+
+    test('together with those of others, is on a slow machine: no session is refused', async () => {
+      await withCells({ timeoutMs: 1_000 }, async (run, events) => {
+        const code = hold(7_000);
+        assert.deepEqual(await Promise.all(['a', 'b', 'c'].map((user) => run(user, code))), ['ERR 503', 'ERR 503', 'ERR 503']);
+        await wait(9_000);
+        assert.deepEqual(seen(events, 'cell_stuck'), []);
+        assert.deepEqual(await Promise.all(['a', 'b', 'c'].map((user) => run(user, 'return 1'))), [1, 1, 1]);
+      });
+    });
+
+    test('together with those of others, but without end, is refused all the same', async () => {
+      await withCells({ timeoutMs: 1_000 }, async (run, events) => {
+        await Promise.all(['a', 'b'].map((user) => run(user, `process.getBuiltinModule('node:crypto').pbkdf2Sync('x', 'y', 2 ** 31 - 1, 64, 'sha512')`)));
+        await until(() => seen(events, 'cell_stuck').length > 0, 20_000);
+        await wait(500);
+        assert.ok(seen(events, 'cell_stuck').length > 0);
+      });
+    });
+  });
+
   test('streams of node:zlib do not take it', async () => {
     await withCells({ timeoutMs: 2_000 }, async (run, events) => {
       const digest = `return (await crypto.subtle.digest('SHA-256', new Uint8Array(3))).byteLength`;
@@ -382,6 +419,34 @@ describe('memory', () => {
       await until(() => seen(events, 'cell_memory_exceeded').length > 0, 1_000);
       assert.deepEqual(seen(events, 'cell_memory_exceeded'), ['evil2']);
       await busy;
+    });
+  });
+
+  describe('buffers of cells that have answered', () => {
+    const FILL = `globalThis.n = (globalThis.n ?? 0) + 1; globalThis.kept = Buffer.alloc(20 * 2 ** 20, 1); return n`;
+    const MARK = 'globalThis.n = (globalThis.n ?? 0) + 1; return n';
+
+    test('are limited for the shard: those idle longest are ended, and serve their users again', async () => {
+      await withCells({ shardExternalMemoryMb: 70 }, async (run, events) => {
+        await run('small', MARK);
+        for (const user of ['a', 'b', 'c', 'd', 'e']) {
+          assert.equal(await run(user, FILL), 1);
+          await wait(300);
+        }
+        assert.equal(await run('small', MARK), 2, 'a cell that holds little stays');
+        assert.equal(await run('e', MARK), 2, 'the last one stays');
+        assert.equal(await run('a', MARK), 1, 'the first one is new');
+        assert.deepEqual(events.filter((e) => e.type.startsWith('cell_') || e.type.startsWith('shard_')), []);
+      });
+    });
+
+    test('a cell at work is not ended for them', async () => {
+      await withCells({ shardExternalMemoryMb: 30 }, async (run) => {
+        const work = run('worker', `globalThis.kept = Buffer.alloc(20 * 2 ** 20, 1); await new Promise((r) => setTimeout(r, 1500)); return kept.length`);
+        await wait(300);
+        const other = run('other', `globalThis.kept = Buffer.alloc(20 * 2 ** 20, 1); await new Promise((r) => setTimeout(r, 1000)); return kept.length`);
+        assert.deepEqual(await Promise.all([work, other]), [20 * 2 ** 20, 20 * 2 ** 20]);
+      });
     });
   });
 

@@ -26,7 +26,7 @@ const SRC_DIR = fileURLToPath(new URL('..', import.meta.url));
 const KEYS = new Set([
   'module', 'allowRead', 'shards', 'cellMemoryMb', 'externalMemoryMb', 'maxCellsPerShard', 'shardMemoryMb',
   'idleMs', 'maxRequests', 'timeoutMs', 'maxMessageBytes', 'logBytes', 'log', 'wasm', 'watchdogMs', 'warmCells', 'remote', 'unsafeLocal',
-  'quarantineShards', 'quarantineMs', 'nativeMemoryMb',
+  'quarantineShards', 'quarantineMs', 'nativeMemoryMb', 'shardExternalMemoryMb',
 ]);
 /** How long a shard may take to start. */
 const START_MS = 60_000;
@@ -88,6 +88,7 @@ export class CellPool {
       shards: positiveInt('cells.shards', options.shards ?? 2),
       cellMemoryMb: positiveInt('cells.cellMemoryMb', options.cellMemoryMb ?? 32),
       externalMemoryMb: positiveInt('cells.externalMemoryMb', options.externalMemoryMb ?? 64),
+      shardExternalMemoryMb: positiveInt('cells.shardExternalMemoryMb', options.shardExternalMemoryMb ?? 512),
       nativeMemoryMb: positiveInt('cells.nativeMemoryMb', options.nativeMemoryMb ?? 512),
       maxCellsPerShard: positiveInt('cells.maxCellsPerShard', options.maxCellsPerShard ?? 1_000),
       shardMemoryMb: positiveInt('cells.shardMemoryMb', options.shardMemoryMb ?? 256),
@@ -155,7 +156,7 @@ export class CellPool {
     const shardConfig = {
       cellMemoryMb: o.cellMemoryMb, externalMemoryMb: o.externalMemoryMb, maxCells: o.maxCellsPerShard,
       idleMs: o.idleMs, maxRequests: o.maxRequests, logBytes: o.logBytes, watchdogMs: o.watchdogMs, wasm: o.wasm, warmCells: o.warmCells,
-      maxMessageBytes: o.maxMessageBytes, nativeMemoryMb: o.nativeMemoryMb,
+      maxMessageBytes: o.maxMessageBytes, nativeMemoryMb: o.nativeMemoryMb, shardExternalMemoryMb: o.shardExternalMemoryMb,
     };
     // remote mode: the sandbox host builds Node's options from its own config
     const child = this.#launch ? this.#launch('shard', o.modulePath, shardConfig) : startSandbox('shard', o.modulePath, { config: shardConfig, read: o.allowRead, heapMb: o.shardMemoryMb });
