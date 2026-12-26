@@ -237,9 +237,17 @@ describe('the thread pool', () => {
   test('a cell that is late to end while the pool is slow waits for its job there', async () => {
     await withCells({ timeoutMs: 500 }, async (run, events) => {
       const job = `const k = await crypto.subtle.importKey('raw', new Uint8Array(8), 'PBKDF2', false, ['deriveBits']); crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-512', salt: new Uint8Array(8), iterations: ${Math.min(5_000_000, rounds(1_400))} }, k, 512); return 1`;
-      await Promise.all(Array.from({ length: 12 }, (_, i) => run(`busy${i}`, job)));
+      const busy = Array.from({ length: 12 }, (_, i) => `busy${i}`);
+      const digest = `return (await crypto.subtle.digest('SHA-256', new Uint8Array(3))).byteLength`;
+      // the cells are there and have used the pool before it is filled: starting twelve at once takes long
+      for (const user of [...busy, 'a']) {
+        let got;
+        for (let i = 0; i < 10 && got !== 32; i++) got = await run(user, digest);
+        assert.equal(got, 32);
+      }
+      assert.deepEqual(await Promise.all(busy.map((user) => run(user, job))), busy.map(() => 1));
       await wait(200); // the jobs begin after the answers
-      assert.equal(await run('a', `return (await crypto.subtle.digest('SHA-256', new Uint8Array(3))).byteLength`), 'ERR 503');
+      assert.equal(await run('a', digest), 'ERR 503');
       await wait(5_000);
       assert.deepEqual(seen(events, 'cell_stuck'), []);
     });
@@ -306,12 +314,10 @@ describe('the thread pool', () => {
     });
 
     test('is one of at most two of a user: then no new one', async () => {
-      await withCells({ maxCellsPerShard: 1 }, async (run, events) => {
-        // the module is loaded before: else the cell ends while it loads
-        const code = `const { pbkdf2Sync } = process.getBuiltinModule('node:crypto'); pbkdf2Sync('x', 'y', 1, 64, 'sha512'); const { parentPort } = process.getBuiltinModule('node:worker_threads'); for (let i = 0; i < 200; i++) parentPort.postMessage(1); pbkdf2Sync('x', 'y', 2 ** 31 - 1, 64, 'sha512')`;
-        for (let i = 0; i < 5; i++) assert.equal(await run('a', code), 'ERR 503');
-        await wait(100);
-        assert.deepEqual(seen(events, 'cell_flood'), ['a', 'a']);
+      await withCells({ maxCellsPerShard: 1, timeoutMs: 800 }, async (run, events) => {
+        // ended by the time limit, each is inside the call by then
+        for (let i = 0; i < 4; i++) assert.equal(await run('a', ENDLESS), 'ERR 503');
+        assert.deepEqual(seen(events, 'cell_timeout'), ['a', 'a']);
         assert.equal(await run('b', 'return 1'), 1);
       });
     });
