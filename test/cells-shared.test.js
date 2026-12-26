@@ -3,6 +3,9 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { pbkdf2Sync } from 'node:crypto';
+import net from 'node:net';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createIsolation } from '../src/isolation/index.js';
 import { s } from '../src/validate.js';
@@ -22,7 +25,7 @@ async function withCells(options, fn, define = () => {}, kind = 'cells') {
   const iso = createIsolation({ env: 'test', capability: { maxUses: 2_000 }, onEvent: (e) => events.push(e) });
   define(iso.broker);
   const cells = iso[kind]({ module: HANDLERS, ...(kind === 'cells' ? { shards: 1 } : {}), log: () => {}, ...options });
-  const run = (user, code, ops = []) => cells.run({ user: { id: user }, session: user, handler: 'rce', ops, request: { body: { code, paths: PATHS } } }).then((value) => value, (e) => `ERR ${e.status}`);
+  const run = (user, code, ops = [], session = user) => cells.run({ user: { id: user }, session, handler: 'rce', ops, request: { body: { code, paths: PATHS } } }).then((value) => value, (e) => `ERR ${e.status}`);
   try {
     await cells.warm();
     await fn(run, events, cells);
@@ -220,17 +223,30 @@ describe('the thread pool', () => {
     });
   });
 
-  describe('a cell that is late to end', { concurrency: true }, () => {
-    // a native call of about this many ms, which nothing interrupts
-    const hold = (ms) => {
-      const from = performance.now();
-      pbkdf2Sync('x', 'y', 200_000, 64, 'sha512');
-      return `process.getBuiltinModule('node:crypto').pbkdf2Sync('x', 'y', ${Math.round(200_000 * ms / (performance.now() - from))}, 64, 'sha512')`;
-    };
+  // a native call of about this many ms, which nothing interrupts
+  const rounds = (ms) => {
+    const from = performance.now();
+    pbkdf2Sync('x', 'y', 200_000, 64, 'sha512');
+    return Math.round(200_000 * ms / (performance.now() - from));
+  };
+  const hold = (ms) => `process.getBuiltinModule('node:crypto').pbkdf2Sync('x', 'y', ${rounds(ms)}, 64, 'sha512')`;
+
+  test('a cell that is late to end while the pool is slow waits for its job there', async () => {
+    await withCells({ timeoutMs: 500 }, async (run, events) => {
+      const job = `const k = await crypto.subtle.importKey('raw', new Uint8Array(8), 'PBKDF2', false, ['deriveBits']); crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-512', salt: new Uint8Array(8), iterations: ${Math.min(5_000_000, rounds(1_400))} }, k, 512); return 1`;
+      await Promise.all(Array.from({ length: 12 }, (_, i) => run(`busy${i}`, job)));
+      assert.equal(await run('a', `return (await crypto.subtle.digest('SHA-256', new Uint8Array(3))).byteLength`), 'ERR 503');
+      await wait(5_000);
+      assert.deepEqual(seen(events, 'cell_stuck'), []);
+    });
+  });
+
+  describe('a cell that is late to end', { concurrency: 2 }, () => {
+    const ENDLESS = `process.getBuiltinModule('node:crypto').pbkdf2Sync('x', 'y', 2 ** 31 - 1, 64, 'sha512')`;
 
     test('alone, is held by a call: its session is refused', async () => {
       await withCells({ timeoutMs: 1_000 }, async (run, events) => {
-        assert.equal(await run('a', hold(8_000)), 'ERR 503');
+        assert.equal(await run('a', ENDLESS), 'ERR 503');
         assert.ok(await until(() => seen(events, 'cell_stuck').length > 0, 6_000));
         assert.equal(await run('a', 'return 1'), 'ERR 503');
       });
@@ -238,9 +254,9 @@ describe('the thread pool', () => {
 
     test('together with those of others, is on a slow machine: no session is refused', async () => {
       await withCells({ timeoutMs: 1_000 }, async (run, events) => {
-        const code = hold(7_000);
+        const code = hold(5_000);
         assert.deepEqual(await Promise.all(['a', 'b', 'c'].map((user) => run(user, code))), ['ERR 503', 'ERR 503', 'ERR 503']);
-        await wait(9_000);
+        await wait(7_000);
         assert.deepEqual(seen(events, 'cell_stuck'), []);
         assert.deepEqual(await Promise.all(['a', 'b', 'c'].map((user) => run(user, 'return 1'))), [1, 1, 1]);
       });
@@ -248,10 +264,51 @@ describe('the thread pool', () => {
 
     test('together with those of others, but without end, is refused all the same', async () => {
       await withCells({ timeoutMs: 1_000 }, async (run, events) => {
-        await Promise.all(['a', 'b'].map((user) => run(user, `process.getBuiltinModule('node:crypto').pbkdf2Sync('x', 'y', 2 ** 31 - 1, 64, 'sha512')`)));
-        await until(() => seen(events, 'cell_stuck').length > 0, 20_000);
-        await wait(500);
-        assert.ok(seen(events, 'cell_stuck').length > 0);
+        const a = run('a', ENDLESS);
+        await wait(1_500);
+        await Promise.all([a, run('b', ENDLESS)]);
+        await until(() => seen(events, 'cell_stuck').length > 1, 22_000);
+        assert.deepEqual(seen(events, 'cell_stuck').sort(), ['a', 'b'], 'the shard is not ended before both are known');
+      });
+    });
+
+    test('together with others of the same user (fresh sandboxes), is held by a call', async () => {
+      await withCells({ timeoutMs: 1_000 }, async (run, events) => {
+        await Promise.all([1, 2].map((i) => run('a', ENDLESS, [], `fresh:${i}`)));
+        assert.ok(await until(() => seen(events, 'cell_stuck').length > 0, 6_000));
+      });
+    });
+
+    test('together with those of others, is on a slow machine for a user who tried again too', async () => {
+      await withCells({ timeoutMs: 1_000 }, async (run, events) => {
+        const code = hold(5_000);
+        await Promise.all([run('a', code).then(() => run('a', code)), run('b', code), run('c', code)]);
+        await wait(4_000);
+        let got;
+        for (let i = 0; i < 20 && got !== 1; i++) {
+          got = await run('a', 'return 1'); // refused while two threads go on
+          if (got !== 1) await wait(500);
+        }
+        assert.equal(got, 1);
+        assert.deepEqual(seen(events, 'cell_stuck'), []);
+      });
+    });
+
+    test('is found when it had answered its requests', async () => {
+      await withCells({}, async (run, events) => {
+        assert.equal(await run('a', `setTimeout(() => ${ENDLESS}, 10); return 1`), 1);
+        assert.ok(await until(() => seen(events, 'cell_stuck').length > 0, 12_000));
+      });
+    });
+
+    test('is one of at most two of a user: then no new one', async () => {
+      await withCells({ maxCellsPerShard: 1 }, async (run, events) => {
+        // the module is loaded before: else the cell ends while it loads
+        const code = `const { pbkdf2Sync } = process.getBuiltinModule('node:crypto'); pbkdf2Sync('x', 'y', 1, 64, 'sha512'); const { parentPort } = process.getBuiltinModule('node:worker_threads'); for (let i = 0; i < 200; i++) parentPort.postMessage(1); pbkdf2Sync('x', 'y', 2 ** 31 - 1, 64, 'sha512')`;
+        for (let i = 0; i < 5; i++) assert.equal(await run('a', code), 'ERR 503');
+        await wait(100);
+        assert.deepEqual(seen(events, 'cell_flood'), ['a', 'a']);
+        assert.equal(await run('b', 'return 1'), 1);
       });
     });
   });
@@ -426,7 +483,7 @@ describe('memory', () => {
     const FILL = `globalThis.n = (globalThis.n ?? 0) + 1; globalThis.kept = Buffer.alloc(20 * 2 ** 20, 1); return n`;
     const MARK = 'globalThis.n = (globalThis.n ?? 0) + 1; return n';
 
-    test('are limited for the shard: those idle longest are ended, and serve their users again', async () => {
+    test('are limited for the shard: some are ended, idle longest first, and serve their users again', async () => {
       await withCells({ shardExternalMemoryMb: 70 }, async (run, events) => {
         await run('small', MARK);
         for (const user of ['a', 'b', 'c', 'd', 'e']) {
@@ -437,7 +494,67 @@ describe('memory', () => {
         assert.equal(await run('e', MARK), 2, 'the last one stays');
         assert.equal(await run('a', MARK), 1, 'the first one is new');
         assert.deepEqual(events.filter((e) => e.type.startsWith('cell_') || e.type.startsWith('shard_')), []);
+        assert.ok(await until(() => events.some((e) => e.type === 'cells_evicted' && e.cells > 0), 3_000));
       });
+    });
+
+    test('a few users who hold much do not cost the others theirs, at work or not', async () => {
+      await withCells({ shardExternalMemoryMb: 100 }, async (run) => {
+        const COUNT = 'globalThis.n = (globalThis.n ?? 0) + 1; globalThis.kept ??= Buffer.alloc(10 * 2 ** 20, 1); return n';
+        const HOLD = (ms) => `globalThis.much ??= new ArrayBuffer(50 * 2 ** 20); await new Promise((r) => setTimeout(r, ${ms})); return 1`;
+        assert.equal(await run('a', COUNT), 1);
+        for (const ms of [1_500, 0]) {
+          const others = Promise.all(['x', 'y', 'z'].map((user) => run(user, HOLD(ms))));
+          await wait(700);
+          assert.equal(await run('a', COUNT), ms ? 2 : 4);
+          await wait(300);
+          assert.equal(await run('a', COUNT), ms ? 3 : 5);
+          assert.deepEqual(await others, [1, 1, 1]);
+        }
+      });
+    });
+
+    test('a cell is idle from its last answer on, not from its last request', async () => {
+      await withCells({ shardExternalMemoryMb: 50 }, async (run) => {
+        const long = run('long', `${FILL.replace('return n', '')}await new Promise((r) => setTimeout(r, 1500)); return n`);
+        await wait(300);
+        await run('other', FILL);
+        await long;
+        await run('third', FILL);
+        await wait(400);
+        assert.equal(await run('long', MARK), 2);
+        assert.equal(await run('other', MARK), 1);
+      });
+    });
+
+    test('have a limit by default, which a sandbox host of an earlier version is not asked for', async () => {
+      await withCells({}, async (run) => {
+        for (const n of [1, 2, 3]) {
+          assert.equal(await run('a', FILL), n);
+          await wait(250);
+        }
+      });
+      const file = `lootless-cells-${process.pid}`;
+      const socket = process.platform === 'win32' ? `\\\\.\\pipe\\${file}` : path.join(tmpdir(), `${file}.sock`);
+      const asked = Promise.withResolvers();
+      const host = net.createServer((s) => {
+        s.on('error', () => {});
+        s.once('data', (d) => {
+          asked.resolve(JSON.parse(d.subarray(4, 4 + d.readUInt32BE(0)).toString()));
+          s.destroy();
+        });
+      });
+      await new Promise((r) => host.listen(socket, r));
+      const iso = createIsolation({ env: 'test' });
+      try {
+        iso.cells({ module: HANDLERS, shards: 1, remote: socket, log: () => {} });
+        const { config } = await asked.promise;
+        assert.equal(config.externalMemoryMb, 64);
+        assert.ok(!('shardExternalMemoryMb' in config));
+      } finally {
+        await iso.close();
+        await new Promise((r) => host.close(r));
+      }
     });
 
     test('a cell at work is not ended for them', async () => {
