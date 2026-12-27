@@ -7,8 +7,9 @@
 // an internal audit (2026-12-18): a payload in one sandbox sent a victim's data over 127.0.0.1 to another sandbox, and
 // sandboxes could ask the host to spawn more sandboxes.
 //
-// The filter makes socket() fail with EACCES (no new TCP, UDP, or Unix sockets) and io_uring_setup fail with ENOSYS
-// (io_uring can create sockets without socket()). Signals reach only the process itself: every sandbox and the host run
+// The filter makes socket() and socketpair() fail with EACCES (no new TCP, UDP, or Unix sockets), and so the calls that
+// give a socket an address or a peer, System V shared memory, message queues, and semaphores, and POSIX message queues.
+// io_uring_setup fails with ENOSYS (io_uring can create sockets without socket()). Signals reach only the process itself: every sandbox and the host run
 // as the same user, so a sandbox could end the host. ptrace, process_vm_readv, and
 // process_vm_writev, which read and write another process's memory, fail with EPERM, and so do the ways to have the
 // kernel signal, limit, or slow down another process. Descriptors inherited from the host, such as the pipe to it, keep
@@ -79,6 +80,21 @@ int main(int argc, char **argv) {
     BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
 #endif
     DENY(__NR_socket, EACCES),
+    // a pair can be taken apart, and one end given a name that another sandbox sends to
+    DENY(__NR_socketpair, EACCES),
+    DENY(__NR_bind, EACCES),
+    DENY(__NR_connect, EACCES),
+    DENY(__NR_listen, EACCES),
+    DENY(__NR_accept, EACCES),
+    DENY(__NR_accept4, EACCES),
+    // memory, queues, and semaphores that processes find by a number or a name
+    DENY(__NR_shmget, EACCES),
+    DENY(__NR_shmat, EACCES),
+    DENY(__NR_msgget, EACCES),
+    DENY(__NR_msgsnd, EACCES),
+    DENY(__NR_msgrcv, EACCES),
+    DENY(__NR_semget, EACCES),
+    DENY(__NR_mq_open, EACCES),
     DENY(__NR_io_uring_setup, ENOSYS),
     DENY(__NR_tkill, EPERM),
     DENY(__NR_rt_sigqueueinfo, EPERM),

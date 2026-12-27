@@ -625,7 +625,8 @@ export interface IsolatedRouteOptions<U = unknown, Pa = undefined, Q = undefined
   extends RouteOptionsBase<Pa, Q, B> {
   public?: undefined;
   allow?: (user: U, ctx: AuthContext) => Awaitable<boolean>;
-  /** The sandbox is keyed by the user's id: authenticate() must return an object with an id for isolated routes. */
+  /** The sandbox is keyed by the user's id: authenticate() must return an object with an id for isolated routes: a non-empty
+   *  string, a number, a bigint, or an object with a toString of its own (Mongo's ObjectId). Any other is refused, since users would share one. */
   isolate: U extends { id: string | number } ? IsolateOptions<U, ParamsOf<Path, Pa>, InputOf<Q>, InputOf<B>> : never;
 }
 

@@ -7,6 +7,7 @@
 //   - 'ed25519' (v1.cap.)  When the broker is a separate service. The verifier holds only the public key, so compromising it cannot mint tokens.
 import { generateKeyPairSync, sign, verify, randomUUID, randomBytes, createHmac, timingSafeEqual } from 'node:crypto';
 import { positiveInt } from '../ratelimit.js';
+import { identity } from '../identity.js';
 
 const MODES = {
   hmac: { prefix: 'v1.hcap.' },
@@ -68,7 +69,7 @@ export class CapabilityIssuer {
     const key = this.#keys[0];
     const now = Date.now();
     const ttl = Math.min(300_000, Math.max(this.#ttlMs, Number.isFinite(ttlMs) ? ttlMs : 0));
-    const payload = { kid: key.kid, sub: String(sub), sid: String(sid), rid: randomUUID(), ops: [...ops], aud, iat: now, exp: now + ttl };
+    const payload = { kid: key.kid, sub: identity(sub, 'the user id'), sid: identity(sid, 'the session'), rid: randomUUID(), ops: [...ops], aud, iat: now, exp: now + ttl };
     const body = Buffer.from(JSON.stringify(payload)).toString('base64url');
     const data = Buffer.from(this.#prefix + body);
     const sig = this.#mode === 'hmac' ? hmacSig(key.secret, data) : sign(null, data, key.privateKey);

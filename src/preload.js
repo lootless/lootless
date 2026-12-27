@@ -38,6 +38,7 @@ import vm from 'node:vm';
 import { isMainThread, workerData } from 'node:worker_threads';
 import { loadPolicy, packageOf, canonical } from './policy.js';
 import { limitAddons } from './lockdown.js';
+import { guardV8Flags } from './v8-flags.js';
 import { guardWorkers, LAUNCH, writableDirs, inWritable } from './worker-guard.js';
 import { guardFork } from './fork-guard.js';
 import { guardWorkerEgress, guardPolicyEgress } from './egress.js';
@@ -492,6 +493,7 @@ if (preloaded && LAUNCH.policy) {
   });
   const policy = loadPolicy(LAUNCH.policy);
   closeInternals();
+  guardV8Flags();
   limitAddons(policy.addons.map((a) => a.package), policy.dir);
   // allow.worker opens worker threads under the same flags and policy, and not code from strings: from the first line
   if (policy.worker) guardWorkers({ preloaded: true });

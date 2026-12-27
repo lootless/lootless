@@ -8,6 +8,7 @@
 import { guardWorkers, LAUNCH, writableDirs, inWritable } from './worker-guard.js';
 import { isMainThread } from 'node:worker_threads';
 import { guardFork } from './fork-guard.js';
+import { guardV8Flags } from './v8-flags.js';
 import { guardWorkerEgress } from './egress.js';
 import { installGate } from './start-gate.js';
 import { registerHooks, sealHooks, refuseWritableLoads, refuseCodeUrls } from './module-hooks.js';
@@ -770,6 +771,7 @@ if (process.execArgv.includes(`--import=${SELF}`) && !LAUNCH.policy && !LAUNCH.g
 if (preloaded && !LAUNCH.policy) {
   delete process.env.LOOTLESS_PRELOAD;
   closeInternals();
+  guardV8Flags();
   if (stringsRefused()) {
     refuseCodeGeneration(null);
     guardVm(null);

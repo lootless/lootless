@@ -77,6 +77,14 @@ describe('request gate in the Lootless server', () => {
     assert.equal(await status(port, '/any/a;v=1'), 200);
   });
 
+  test('a request with two hosts is refused', async () => {
+    const two = ['Host', 'app.test', 'X-A', '1', 'hOST', 'evil.test'];
+    assert.equal(checkFraming({ host: 'app.test' }, two)?.detail, 'more than one host');
+    assert.equal(checkFraming({ host: 'app.test' }, ['X-A', 'host', 'Host', 'app.test', 'X-B', 'host']), null);
+    assert.equal(await status(port, '/seen'), 200);
+    for (const other of ['evil.test', 'app.test']) assert.equal(await status(port, '/seen', `Host: ${other}\r\n`), 400);
+  });
+
   test('two ways to read where the body ends are refused under a lenient parser too', async () => {
     events.length = 0;
     const res = await raw(port, 'POST /body HTTP/1.1\r\nHost: app.test\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 9\r\nTransfer-Encoding: chunked\r\n\r\n9\r\n{"a":"b"}\r\n0\r\n\r\n');

@@ -150,14 +150,14 @@ function tameVmContexts(mode, log) {
   // lootless-ignore vm: wraps vm to refuse code generation in new contexts; runs no code
   const scriptRunInNewContext = vm.Script.prototype.runInNewContext;
   define(vm, 'createContext', function createContext_(contextObject, opts) {
-    return createContext.call(this, contextObject, options(opts, 'codeGeneration', false));
+    return ReflectApply(createContext, this, [contextObject, options(opts, 'codeGeneration', false)]);
   });
   define(vm, 'runInNewContext', function runInNewContext_(code, contextObject, opts) {
-    return runInNewContext.call(this, code, contextObject, options(opts, 'contextCodeGeneration', true));
+    return ReflectApply(runInNewContext, this, [code, contextObject, options(opts, 'contextCodeGeneration', true)]);
   });
   // lootless-ignore vm: the same wrapper, for Script
   define(vm.Script.prototype, 'runInNewContext', function runInNewContext_(contextObject, opts) {
-    return scriptRunInNewContext.call(this, contextObject, options(opts, 'contextCodeGeneration', false));
+    return ReflectApply(scriptRunInNewContext, this, [contextObject, options(opts, 'contextCodeGeneration', false)]);
   });
   module.syncBuiltinESMExports();
 }
@@ -284,7 +284,7 @@ function denyLoads(allowModules, mode, log, strict) {
     define(process, 'getBuiltinModule', function getBuiltinModule(id) {
       const bare = deniedName(id);
       if (bare) refuse(`loading ${bare} after startup (getBuiltinModule)`, `import ${bare} at the top of the app, before app.listen()${FIX_LINE}or lockdown: { strict: true, allowModules: ['${bare}'] } in createApp`);
-      return getBuiltin.call(process, id);
+      return ReflectApply(getBuiltin, process, [id]);
     });
   }
 }
@@ -320,12 +320,12 @@ export function limitAddons(packages, root, mode = 'enforce', log = null) {
   addonRoot = root;
   const original = process.dlopen;
   define(process, 'dlopen', function dlopen(...args) {
-    if (installedAddon(args[1])) return original.apply(process, args);
+    if (installedAddon(args[1])) return ReflectApply(original, process, args);
     const pkg = packageFromPath(args[1]);
     const fix = pkg ? `add { "package": "${pkg}", "reason": "what it is for" } to allow.addons in lootless.policy.json` : 'install the addon as a package in node_modules and name it in allow.addons of lootless.policy.json';
     if (mode === 'enforce') throw Object.assign(new Error(withHint(`[lootless] lockdown: native addon ${String(args[1]).slice(0, 200)} is not from a package in allow.addons of the policy`, fix, SEE.policy)), { code: 'ERR_LOOTLESS_LOCKDOWN' });
     report(log, `native addon ${String(args[1]).slice(0, 200)} loaded, not from a package in allow.addons`, fix, SEE.policy);
-    return original.apply(process, args);
+    return ReflectApply(original, process, args);
   });
 }
 
@@ -338,11 +338,11 @@ function denyNative(mode, log) {
       [name](...args) {
         // An addon installed in node_modules may still load (better-sqlite3 loads its binary on first use, after
         // startup). Planting one there takes writing to node_modules, which read-only code and lootless-start prevent.
-        if (name === 'dlopen' && installedAddon(args[1])) return original.apply(process, args);
+        if (name === 'dlopen' && installedAddon(args[1])) return ReflectApply(original, process, args);
         const fix = name === 'dlopen' ? 'install the addon as a package: addons in node_modules load (require it as usual)' : `process.${name} is a Node internal; use the public API that does the same`;
         if (mode === 'enforce') throw Object.assign(new Error(withHint(`[lootless] lockdown: process.${name} is disabled`, fix, SEE.inProcess)), { code: 'ERR_LOOTLESS_LOCKDOWN' });
         report(log, `process.${name} called`, fix, SEE.inProcess);
-        return original.apply(process, args);
+        return ReflectApply(original, process, args);
       },
     }[name]);
   }
@@ -381,14 +381,14 @@ function denyNative(mode, log) {
       const p = pidOf(pid);
       const s = sigOf(signal, true); // the binding takes signal numbers
       checkUsr1(p, s);
-      return rawKill.call(process, p, s);
+      return ReflectApply(rawKill, process, [p, s]);
     });
   }
   define(process, 'kill', function kill(pid, signal) {
     const p = pidOf(pid);
     const s = sigOf(signal, false);
     checkUsr1(p, s);
-    return realKill.call(process, p, s);
+    return ReflectApply(realKill, process, [p, s]);
   });
 }
 

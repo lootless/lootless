@@ -86,12 +86,23 @@ export function sealInternals({ clones = 'web' } = {}) {
 }
 
 /**
+ * async_hooks shows Node's own handles to anybody, and a handle leads to its class by its constructor. Takes that away
+ * from a class that must not be used directly; Node makes its own without it.
+ */
+export function hideClass(binding, module, name) {
+  const Class = binding(module)[name];
+  if (typeof Class !== 'function' || Class.prototype?.constructor !== Class) throw new Error(`[lootless] failed to seal Node's ${name}`);
+  defineProperty(Class.prototype, 'constructor', own({ value: undefined, writable: false, configurable: false, enumerable: false }));
+}
+
+/**
  * The same for an app under lootless-start, whose limits (egress, loading) stand in JavaScript in front of those
  * modules. A Node that works in another way starts the app without it, and says so.
  */
 export function closeInternals() {
   try {
-    sealInternals({ clones: 'node' });
+    // the class behind Worker starts a thread without the flags, the permission model, and the preload
+    hideClass(sealInternals({ clones: 'node' }), 'worker', 'Worker');
   } catch {
     process.emitWarning('this Node release is not known to Lootless: Node\'s internal modules stay within reach of the app\'s code', { code: 'LOOTLESS_INTERNALS' });
   }

@@ -47,6 +47,8 @@ const DESCRIPTOR = [
   'createReadStream', 'createWriteStream', 'ReadStream', 'WriteStream', 'FileReadStream', 'FileWriteStream', 'Utf8Stream',
   // these take a descriptor in place of a path; a cell may write nowhere anyway
   'writeFile', 'writeFileSync', 'appendFile', 'appendFileSync', 'truncate', 'truncateSync', 'lchmod', 'lchmodSync',
+  // a Blob on a file: Node reads it through a FileHandle, which async_hooks shows
+  'openAsBlob', 'openAsBlobSync',
 ];
 
 /** Returns readFileSync as the cell has it. */

@@ -3,6 +3,7 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import net from 'node:net';
+import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -54,9 +55,10 @@ describe('descriptors', () => {
         await t('socket', () => new (g('node:net').Socket)({ fd: 3 })); await t('listen', () => { const h = g('node:net')._createServerHandle(null, -1, -1, 3); if (typeof h === 'number') throw Object.assign(new Error(), { code: 'ERR_ACCESS_DENIED' }); });
         await t('tty', () => new (g('tty').ReadStream)(0)); await t('import tty', async () => new (await import('node:tty')).WriteStream(1));
         await t('http2', () => req('http2').createServer()); await t('import http2', async () => (await import('http2')).performServerHandshake(new (g('stream').PassThrough)()));
+        await t('blob', () => fs.openAsBlob(file)); await t('import blob', async () => (await import('node:fs')).openAsBlob(file)); if ('openAsBlobSync' in fs) await t('blobSync', () => fs.openAsBlobSync(file));
         return out;`);
       for (const [name, r] of Object.entries(got)) assert.equal(r, 'ERR_ACCESS_DENIED', name);
-      assert.equal(Object.keys(got).length, 21);
+      assert.ok(Object.keys(got).length >= 23);
     });
   });
 
@@ -70,6 +72,18 @@ describe('descriptors', () => {
         return types.filter((t) => /FILEHANDLE|WRAP/.test(t));`);
       assert.deepEqual(made, []);
     });
+  });
+
+  test('a file handle does not lead to its class, whoever made it', () => {
+    const code = `import { hideClass, sealInternals } from ${JSON.stringify(new URL('../src/isolation/seal-internals.js', import.meta.url).href)};
+      import { createHook } from 'node:async_hooks'; import { openAsBlob } from 'node:fs';
+      hideClass(sealInternals(), 'fs', 'FileHandle');
+      let handle; createHook({ init(id, type, trigger, resource) { if (type === 'FILEHANDLE') handle = resource; } }).enable();
+      const text = await (await openAsBlob(${JSON.stringify(PATHS.file)})).text();
+      const own = []; for (let p = handle; p; p = Object.getPrototypeOf(p)) if (typeof Object.getOwnPropertyDescriptor(p, 'constructor')?.value === 'function') own.push(p.constructor.name);
+      console.log(JSON.stringify([text.length > 0, handle !== undefined, own.includes('FileHandle'), handle.constructor === undefined]));`;
+    const out = execFileSync(process.execPath, ['--input-type=module', '-e', code], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+    assert.deepEqual(JSON.parse(out), [true, true, false, true]);
   });
 
   test('files are read by path as before', async () => {
