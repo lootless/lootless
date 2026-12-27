@@ -1,0 +1,6 @@
+node_modules/
+.next/
+next-env.d.ts
+# An app commits its lock. This example's test records it.
+lootless/lootless.codegen.lock
+lootless/lootless.codegen.sources/

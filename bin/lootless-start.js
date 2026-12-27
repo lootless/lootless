@@ -99,7 +99,7 @@ if (learn) {
 const policyFile = findPolicy(main);
 // one below the project root (a workspace package, an app below the repository's lockfile) would be ignored: refused
 const stray = policyFile ? null : strayPolicy(main);
-if (stray) fail(`${stray} is not at the project root (${projectRoot(main)}), so it would be ignored; put it next to the project's lockfile, or pass --root with the folder that holds both`);
+if (stray) fail(`${stray} is not at the project root (${projectRoot(main)}), so it would be ignored; put it next to the project's lockfile, or run the app from a copy of its folder outside that project`);
 let policy = null;
 if (policyFile) {
   const opened = [...on, ...(writes.length ? ['--allow-write'] : []), ...(reads.length ? ['--allow-read'] : []), ...(rootOption ? ['--root'] : []), ...(gate ? ['--gate'] : [])];
