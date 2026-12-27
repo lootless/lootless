@@ -64,6 +64,7 @@ let turn = Promise.resolve();
 const live = new Map(); // id → whether the app still wants it
 function inTurn(id, deadline, run) {
   const mine = turn.then(async () => {
+    await lane; // a long result still waiting here would end with the runner, should this request hold it
     // the wait may have been long, and the app has given the request up
     if (Date.now() > deadline || !live.get(id)) throw Object.assign(new Error('expired'), { status: 503, limit: 'expired in queue' });
     await new Promise((resolve) => process.send({ t: 'run', id }, resolve));
@@ -74,9 +75,10 @@ function inTurn(id, deadline, run) {
       long = Date.now() - from > 200;
     }
   });
-  // after a long one, time for the app to say that it wants no more of this session
+  // the result of this one is given to the pipe first, in the ticks after its end; after a long one, time for the app to
+  // say that it wants no more of this session
   let long = false;
-  turn = mine.catch(() => {}).then(() => long && new Promise((resolve) => setTimeout(resolve, 20)));
+  turn = mine.catch(() => {}).then(() => new Promise((resolve) => (long ? setTimeout(resolve, 20) : setImmediate(resolve))));
   return mine;
 }
 

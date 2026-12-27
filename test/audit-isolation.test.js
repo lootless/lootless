@@ -283,6 +283,16 @@ describe('[audit] isolation, second round', () => {
     }, (e) => events.push(`${e.type}:${e.session}`));
   });
 
+  test('wasm tier: results that are done are not lost with the runner, when the request that holds it came with theirs', async () => {
+    await withPool((iso) => iso.wasm({ source: WASM_HANDLERS, runners: 1, log: () => {} }), async (run) => {
+      await run('x', 'return 1');
+      const others = ['alice', 'bob'].map((user) => run(user, 'return "x".repeat(2 ** 20)'));
+      const mallory = run('mallory', 'const a = "a".repeat(2 ** 20); const s = a + a; return s.indexOf(a.slice(1) + "b");');
+      assert.deepEqual((await Promise.all(others)).map((r) => r.value?.length), [2 ** 20, 2 ** 20]);
+      assert.equal((await mallory).status, 503);
+    });
+  });
+
   test('a sandbox that cannot be started for want of descriptors is an exit, not an exception', async () => {
     const cp = (await import('node:child_process')).default;
     const { EventEmitter } = await import('node:events');
