@@ -2,7 +2,7 @@
 
 You do not have to rewrite an app to use Lootless. This guide adds its protections to an app you already run, one step at a time. Each step ships on its own, and each later step refuses more. Nothing here needs `createApp`: the app stays on Express, Fastify, Koa, or whatever it uses. (To move an app onto Lootless's own framework instead, see [MIGRATION.md](MIGRATION.md).)
 
-[`examples/express-cjs`](../examples/express-cjs) is an ordinary Express 5 app in CommonJS, with ejs views and a folder it writes to. It goes through every step below, and [its test](../examples/express-cjs/test/adopt.test.js) runs each step in CI, so what this guide says is checked on every change.
+[`examples/express-cjs`](../examples/express-cjs) is an ordinary Express 5 app in CommonJS, with ejs views and a folder it writes to. It goes through every step below, and [its test](../examples/express-cjs/test/adopt.test.js) runs each step in CI, so what this guide says is checked on every change. For Next.js there is [a section of its own](#nextjs).
 
 | Step | What you change | What it refuses | Can it break the app? |
 |---|---|---|---|
@@ -140,6 +140,39 @@ From here, in production:
 When you add a template or a page, run step 4 again in development. The lock's diff then shows the new sources in the pull request.
 
 Each step can be undone on its own: drop `lootless-start` from the start command, remove the `lockdown()` call, or route traffic around Shield.
+
+## Next.js
+
+[`examples/nextjs`](../examples/nextjs) is a Next.js 16 app that goes through these steps, and its test runs them in CI.
+
+**Shield** (step 1) needs nothing from the app: pages, navigation between them, server actions, and route handlers work through it.
+
+**`lootless-start`** (steps 3 to 5) runs the standalone build:
+
+1. Set `output: 'standalone'` in `next.config`. `next start` is not supported: it looks for lockfiles above the project, which the permission model refuses.
+2. Copy `.next/standalone`, `.next/static`, `public`, and the policy into one folder outside the project, as you would for a server or a container image ([`scripts/bundle.mjs`](../examples/nextjs/scripts/bundle.mjs)). That folder is the project `lootless-start` sees, so the policy belongs next to `server.js`. Install Lootless on the server on its own (`npm install -g lootless`): the standalone build holds only what the app imports. Set `HOSTNAME=127.0.0.1` when Shield is in front.
+3. The policy names `next` and the folder of its cache:
+
+   ```json
+   {
+     "version": 1,
+     "allow": {
+       "write": [{ "path": "./.next/cache", "reason": "Next.js keeps the data it caches there" }],
+       "codeGeneration": [{ "package": "next", "reason": "its server compiles the build's manifests" }]
+     },
+     "gate": { "mode": "enforce" }
+   }
+   ```
+
+4. Record the lock there: `lootless-start --codegen record server.js`, and open every page, since Next.js compiles a page's manifest when it is first asked for. **Record again after each change to the app:** the manifests name the build's files. The same source gives the same lock. In a pipeline, do it after the build, with the end-to-end tests, and review the change to the lock before it goes out.
+
+What does not work under `lootless-start`:
+
+- **Image optimization.** The optimizer decodes images with native code in the app's process, or in a worker, which are refused; an image is then sent as it is, or the request can hold the server up. Set `images: { unoptimized: true }`, or have a CDN do it with a custom `loader`.
+- **`next dev` and `next build`.** They compile code and start processes: run them without `lootless-start`.
+- Packages the app itself uses may need entries of their own, as in any app.
+
+[Isolation](ISOLATION.md) and `createApp` are not made for use inside Next.js. An API that handles the riskiest input can run beside it as a Lootless app.
 
 ## Keep widening reviewed
 

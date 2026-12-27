@@ -13,7 +13,7 @@ The name: *loot* + *-less*. Instead of promising a wall that stops every attack,
 npm install lootless
 ```
 
-Already running an app? [docs/ADOPTING.md](docs/ADOPTING.md) adds Lootless's protections to it without a rewrite, one step at a time: Shield in front, then `lootless-start` with a policy, then enforcement. [`examples/express-cjs`](examples/express-cjs) is an Express app that goes through every step.
+Already running an app? [docs/ADOPTING.md](docs/ADOPTING.md) adds Lootless's protections to it without a rewrite, one step at a time: Shield in front, then `lootless-start` with a policy, then enforcement. [`examples/express-cjs`](examples/express-cjs) is an Express app that goes through every step, and [`examples/nextjs`](examples/nextjs) a Next.js app.
 
 Lootless is written as ES modules, and CommonJS apps load it with `require()` like any other package (`const { createApp } = require('lootless')`; Node loads ES modules from `require()` itself, and no module of Lootless uses top-level await). It ships TypeScript declarations: route options infer `ctx.params`, `ctx.query`, and `ctx.body` from their schemas, and the user type comes from `authenticate`. TypeScript projects also need `@types/node`.
 

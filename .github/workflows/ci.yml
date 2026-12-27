@@ -148,6 +148,11 @@ jobs:
         working-directory: examples/express-cjs
       - run: npm test
         working-directory: examples/express-cjs
+      # a Next.js app: built, then run behind Shield and under lootless-start (docs/ADOPTING.md, Next.js)
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+        working-directory: examples/nextjs
+      - run: npm test
+        working-directory: examples/nextjs
 
   # Node's own tests for the modules Lootless wraps (net, dgram, http client), run with and without the wrapper: a
   # difference not listed in test/node-conformance/expected.json fails. Node's source comes from nodejs.org, checked

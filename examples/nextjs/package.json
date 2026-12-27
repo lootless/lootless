@@ -1,0 +1,17 @@
+{
+  "name": "lootless-example-nextjs",
+  "private": true,
+  "description": "A Next.js app behind Shield and under lootless-start: docs/ADOPTING.md",
+  "scripts": {
+    "build": "next build",
+    "bundle": "node scripts/bundle.mjs",
+    "shield": "lootless-shield shield.json",
+    "test": "node --test \"test/*.test.mjs\""
+  },
+  "dependencies": {
+    "lootless": "file:../..",
+    "next": "16.5.3",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  }
+}

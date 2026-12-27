@@ -10,4 +10,4 @@ NODE_ENV=production npx lootless-start app.js   # step 5
 npx lootless-shield shield.json                 # step 1, in another terminal: http://localhost:8080
 ```
 
-A real app commits `lootless.codegen.lock`. This one ignores it: its test records the lock on whichever system runs it, because a lock holds template paths with that system's path separator.
+A real app commits `lootless.codegen.lock`. This one ignores it, because its test records it.

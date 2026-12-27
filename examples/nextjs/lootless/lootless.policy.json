@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "allow": {
+    "write": [{ "path": "./.next/cache", "reason": "Next.js keeps the data it caches there" }],
+    "codeGeneration": [{ "package": "next", "reason": "its server compiles the build's manifests, and depd (in send) builds a function" }]
+  },
+  "gate": { "mode": "enforce" }
+}
