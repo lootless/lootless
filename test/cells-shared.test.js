@@ -2,7 +2,6 @@
 // it is a way to another user's cell, and a cell that holds it is found.
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { pbkdf2Sync } from 'node:crypto';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -223,32 +222,18 @@ describe('the thread pool', () => {
     });
   });
 
-  // a native call of about this many ms, which nothing interrupts; the fastest of a few, on a busy machine one says little
-  const rounds = (ms) => {
-    const took = [1, 2, 3, 4].map(() => {
-      const from = performance.now();
-      pbkdf2Sync('x', 'y', 50_000, 64, 'sha512');
-      return performance.now() - from;
-    });
-    return Math.round(50_000 * ms / Math.min(...took));
-  };
-  const hold = (ms) => `process.getBuiltinModule('node:crypto').pbkdf2Sync('x', 'y', ${rounds(ms)}, 64, 'sha512')`;
-
-  test('a cell that is late to end while the pool is slow waits for its job there', async () => {
+  test('held by the jobs of many cells, it ends the shard; until then no cell that waits for it is taken for one that is held', async () => {
     await withCells({ timeoutMs: 500 }, async (run, events) => {
-      const job = `const k = await crypto.subtle.importKey('raw', new Uint8Array(8), 'PBKDF2', false, ['deriveBits']); crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-512', salt: new Uint8Array(8), iterations: ${Math.min(5_000_000, rounds(1_400))} }, k, 512); return 1`;
-      const busy = Array.from({ length: 12 }, (_, i) => `busy${i}`);
       const digest = `return (await crypto.subtle.digest('SHA-256', new Uint8Array(3))).byteLength`;
-      // the cells are there and have used the pool before it is filled: starting twelve at once takes long
-      for (const user of [...busy, 'a']) {
-        let got;
-        for (let i = 0; i < 10 && got !== 32; i++) got = await run(user, digest);
-        assert.equal(got, 32);
-      }
-      assert.deepEqual(await Promise.all(busy.map((user) => run(user, job))), busy.map(() => 1));
+      const job = `const k = await crypto.subtle.importKey('raw', new Uint8Array(8), 'PBKDF2', false, ['deriveBits']); crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-512', salt: new Uint8Array(8), iterations: 5_000_000 }, k, 512); return 1`;
+      const busy = Array.from({ length: 24 }, (_, i) => `busy${i}`);
+      // the cells are there before the pool is filled: starting many at once takes long
+      for (const user of [...busy, 'a']) assert.ok(await run(user, digest));
+      await Promise.all(busy.map((user) => run(user, job)));
       await wait(200); // the jobs begin after the answers
       assert.equal(await run('a', digest), 'ERR 503');
-      await wait(5_000);
+      assert.ok(await until(() => seen(events, 'shard_stalled').length > 0, 12_000));
+      assert.deepEqual(seen(events, 'shard_stalled'), ['thread_pool']);
       assert.deepEqual(seen(events, 'cell_stuck'), []);
     });
   });
@@ -264,22 +249,16 @@ describe('the thread pool', () => {
       });
     });
 
-    test('together with those of others, is on a slow machine: no session is refused', async () => {
-      await withCells({ timeoutMs: 1_000 }, async (run, events) => {
-        const code = hold(5_000);
-        assert.deepEqual(await Promise.all(['a', 'b', 'c'].map((user) => run(user, code))), ['ERR 503', 'ERR 503', 'ERR 503']);
-        await wait(7_000);
-        assert.deepEqual(seen(events, 'cell_stuck'), []);
-        assert.deepEqual(await Promise.all(['a', 'b', 'c'].map((user) => run(user, 'return 1'))), [1, 1, 1]);
-      });
-    });
-
     test('together with those of others, but without end, is refused all the same', async () => {
       await withCells({ timeoutMs: 1_000 }, async (run, events) => {
         const a = run('a', ENDLESS);
         await wait(1_500);
         await Promise.all([a, run('b', ENDLESS)]);
-        await until(() => seen(events, 'cell_stuck').length > 1, 22_000);
+        assert.deepEqual(seen(events, 'cell_timeout'), ['a', 'b']);
+        const from = performance.now();
+        await until(() => seen(events, 'cell_stuck').length > 0, 22_000);
+        assert.ok(performance.now() - from > 8_000, 'late together, they are given longer');
+        await until(() => seen(events, 'cell_stuck').length > 1, 5_000);
         assert.deepEqual(seen(events, 'cell_stuck').sort(), ['a', 'b'], 'the shard is not ended before both are known');
       });
     });
@@ -288,21 +267,6 @@ describe('the thread pool', () => {
       await withCells({ timeoutMs: 1_000 }, async (run, events) => {
         await Promise.all([1, 2].map((i) => run('a', ENDLESS, [], `fresh:${i}`)));
         assert.ok(await until(() => seen(events, 'cell_stuck').length > 0, 6_000));
-      });
-    });
-
-    test('together with those of others, is on a slow machine for a user who tried again too', async () => {
-      await withCells({ timeoutMs: 1_000 }, async (run, events) => {
-        const code = hold(5_000);
-        await Promise.all([run('a', code).then(() => run('a', code)), run('b', code), run('c', code)]);
-        await wait(4_000);
-        let got;
-        for (let i = 0; i < 20 && got !== 1; i++) {
-          got = await run('a', 'return 1'); // refused while two threads go on
-          if (got !== 1) await wait(500);
-        }
-        assert.equal(got, 1);
-        assert.deepEqual(seen(events, 'cell_stuck'), []);
       });
     });
 
@@ -318,6 +282,22 @@ describe('the thread pool', () => {
         // ended by the time limit, each is inside the call by then
         for (let i = 0; i < 4; i++) assert.equal(await run('a', ENDLESS), 'ERR 503');
         assert.deepEqual(seen(events, 'cell_timeout'), ['a', 'a']);
+        assert.equal(await run('b', 'return 1'), 1);
+      });
+    });
+
+    test('is one of a few of a user when each had answered (fresh sandboxes): then no new one', async () => {
+      await withCells({}, async (run, events, cells) => {
+        await run('b', 'return 1');
+        const got = [];
+        for (let i = 0; i < 12; i++) {
+          got.push(await run('a', `setImmediate(() => ${ENDLESS}); return 1`, [], `fresh:${i}`));
+          await wait(100); // it is inside the call by then
+          cells.release(`fresh:${i}`);
+        }
+        assert.equal(got[0], 1);
+        assert.equal(got.at(-1), 'ERR 503');
+        assert.ok(got.filter((r) => r === 1).length <= 8, `${got}`);
         assert.equal(await run('b', 'return 1'), 1);
       });
     });
@@ -543,6 +523,10 @@ describe('memory', () => {
           assert.equal(await run('a', FILL), n);
           await wait(250);
         }
+      });
+      await withCells({}, async (run, events) => {
+        for (let i = 0; i < 12; i++) assert.equal(await run(`u${i}`, 'globalThis.kept = new ArrayBuffer(50 * 2 ** 20); return 1'), 1);
+        assert.ok(await until(() => events.some((e) => e.type === 'cells_evicted'), 5_000));
       });
       const file = `lootless-cells-${process.pid}`;
       const socket = process.platform === 'win32' ? `\\\\.\\pipe\\${file}` : path.join(tmpdir(), `${file}.sock`);

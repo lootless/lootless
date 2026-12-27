@@ -1,5 +1,7 @@
 # Migrating an existing app to Lootless
 
+This guide is about moving an app onto Lootless's own framework (`createApp`). To keep Express, Fastify, Next.js, or whatever the app uses, see [ADOPTING.md](ADOPTING.md).
+
 Lootless is strict by default. Some of that strictness will break an existing app on day one. This guide lists every known friction point and says whether it is configurable, and how. Defaults that are part of the security model stay strict; they are marked **kept**.
 
 ## Query parameters
@@ -65,4 +67,4 @@ Paths containing `%2f`, `%5c`, `\`, null bytes, `..`, or `//` are rejected with 
 
 Express middleware does not run on Lootless. Authentication is a single `authenticate(ctx)` function; most Passport strategies reduce to verifying a session cookie or a bearer token there.
 
-If you cannot move an existing app, the planned **Shield mode** puts Lootless in front of it as a reverse proxy: strict parsing, normalization, Host validation, and security headers, without rewriting the app.
+If you cannot move an existing app, keep its framework and add Lootless's protections around it, one step at a time: [Shield](SHIELD.md), a reverse proxy in front of the app, then `lootless-start` with a policy. [ADOPTING.md](ADOPTING.md) has the steps.
