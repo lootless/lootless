@@ -5,6 +5,7 @@ Server-side request forgery turns the app into a client the attacker steers: a U
 - Cloud metadata and link-local addresses are refused by default in production: `169.254.0.0/16`, `fe80::/10`, `100.100.100.200`, `fd00:ec2::254`, `fd00:ec2::23`, `fd20:ce::254`, `fd00:42::42`, `fd00:c1::a9fe:a9fe`, `168.63.129.16`, in any spelling (`2852039166`, `[::ffff:a9fe:a9fe]`, NAT64, 6to4).
 - Names are checked after DNS resolution, on the address the socket actually connects to, so a name that resolves to a forbidden address is refused, including through DNS rebinding.
 - The check is made again on the TCP socket's handle, with the address the connection goes to, so it does not depend on how the destination was written.
+- It checks where input leads the app, not what hostile code does: a package that already runs in the app can answer a lookup of an allowed name with an address of its own. Isolate code you do not trust.
 - With an allow list, everything not listed is refused. It goes in `lootless.policy.json`, each destination with a reason, so that a pull request that lets the app reach somewhere new changes that file (`lootless-check --since` lists it):
 
 ```json

@@ -1,8 +1,10 @@
 // Definition-time checks: broker op declarations, route op grants, and production fail-closed for local isolation.
-import { test } from 'node:test';
+import http from 'node:http';
+import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { createApp } from '../src/index.js';
 import { createIsolation } from '../src/isolation/index.js';
+import { identity } from '../src/identity.js';
 import { HANDLERS } from './attack-suite.js';
 import { SECRET, HOST, silent } from './helpers.js';
 
@@ -57,4 +59,41 @@ test('production: local isolation is refused unless remote or explicitly unsafeL
   } finally {
     if (saved !== undefined) process.env.NODE_ENV = saved;
   }
+});
+
+describe('who a request is for', () => {
+  class Named { constructor(id) { this.id = id; } toString() { return this.id; } }
+  class Nameless { constructor(id) { this.id = id; } }
+
+  test('an id or session that would read the same for every user is refused; those with a text of their own are kept', () => {
+    for (const [value, text] of [['u1', 'u1'], [7, '7'], [0, '0'], [9n, '9'], [new Named('507f1f77'), '507f1f77']]) assert.equal(identity(value, 'the user id'), text);
+    for (const value of [undefined, null, '', NaN, Infinity, true, {}, { tenant: 1, id: 2 }, new Nameless('u1'), [], ['u1'], [{}], Symbol('u1'), () => {}, new Map(), Promise.resolve('u1'), new Named('')]) {
+      assert.throws(() => identity(value, 'the user id'), /the user id must be a non-empty string/, typeof value);
+    }
+    const { issuer } = createIsolation({ env: 'test' });
+    assert.throws(() => issuer.issue({ sub: { id: 1 }, sid: 's', ops: [], aud: 'data-broker' }), /the user id must be/);
+    assert.throws(() => issuer.issue({ sub: 'u1', sid: undefined, ops: [], aud: 'data-broker' }), /the session must be/);
+  });
+
+  test('two users whose ids are objects share no sandbox: the route answers 500 and says why', async () => {
+    const ran = [];
+    const pool = { run: async (r) => (ran.push(r.session), {}), release() {}, accessOf: () => 'read' };
+    const logged = [];
+    const app = createApp({ env: 'test', secret: 'x'.repeat(48), allowedHosts: ['app.test'], logger: { info() {}, warn() {}, error: (...a) => logged.push(a.map((x) => x?.stack ?? x).join(' ')) }, authenticate: ({ req }) => ({ id: req.headers['x-named'] ? new Named(req.headers['x-named']) : new Nameless(req.headers['x-user']) }) });
+    app.get('/user', { isolate: { pool, handler: 'x', ops: [] } });
+    app.get('/session', { isolate: { pool, handler: 'x', ops: [], session: (ctx) => ctx.user.sessionId } });
+    const server = http.createServer(app.handle);
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    const get = (path, headers) => new Promise((r, j) => http.get({ port: server.address().port, path, headers: { host: 'app.test', ...headers }, agent: false }, (res) => res.resume().on('end', () => r(res.statusCode))).on('error', j));
+    try {
+      assert.deepEqual([await get('/user', { 'x-user': 'a' }), await get('/user', { 'x-user': 'b' }), await get('/session', { 'x-named': 'a' })], [500, 500, 500]);
+      assert.deepEqual(ran, []);
+      assert.match(logged.join('\n'), /the user id \(authenticate\) must be/);
+      assert.match(logged.join('\n'), /the session \(isolate\.session\) must be/);
+      assert.equal(await get('/user', { 'x-named': 'a' }), 200);
+      assert.deepEqual(ran, ['a']);
+    } finally {
+      server.close();
+    }
+  });
 });

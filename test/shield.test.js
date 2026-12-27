@@ -250,6 +250,22 @@ describe('shield: upstream failures and config', () => {
     }
   });
 
+  test('a request with two hosts does not reach the app, though the first is allowed', async () => {
+    const seen = [];
+    const up = http.createServer((q, r) => { seen.push(q.url); r.end('ok'); });
+    await new Promise((r) => up.listen(0, '127.0.0.1', r));
+    const s = await createShield({ upstream: `http://127.0.0.1:${up.address().port}`, env: 'test', allowedHosts: ['app.test'], onEvent: () => {} }).listen(0, '127.0.0.1');
+    try {
+      const ask = (path, more) => raw(s.address().port, `GET ${path} HTTP/1.1\r\nHost: app.test\r\n${more}Connection: close\r\n\r\n`);
+      assert.match(await ask('/one', ''), /^HTTP\/1\.1 200/);
+      assert.match(await ask('/two', 'Host: evil.test\r\n'), /^HTTP\/1\.1 400/);
+      assert.deepEqual(seen, ['/one']);
+    } finally {
+      s.close();
+      up.close();
+    }
+  });
+
   test('smuggling check holds even when mounted on a lenient parser (insecureHTTPParser)', async () => {
     const seen = [];
     const up = http.createServer((q, r) => { seen.push(q.url); r.end('ok'); });

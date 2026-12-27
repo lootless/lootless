@@ -14,5 +14,7 @@ run "process.kill(process.pid, 'SIGKILL')"; [ $? = 137 ] || { echo 'SIGKILL to i
 run "process.abort()" 2>/dev/null; [ $? = 134 ] || { echo 'abort'; exit 1; }
 [ "$(run "new (require('worker_threads').Worker)('require(\"worker_threads\").parentPort.postMessage(1)', { eval: true }).on('message', (m) => { console.log('worker', m); process.exit() })")" = 'worker 1' ] || { echo 'worker'; exit 1; }
 [ "$(run "require('net').connect(1, '127.0.0.1').on('error', (e) => console.log(e.code))")" = EACCES ] || { echo 'socket: not refused'; exit 1; }
+# a process with pipes: libuv makes them with socketpair
+[ "$(run "console.log(require('child_process').spawnSync('/bin/true').error?.code)")" = EACCES ] || { echo 'socketpair: not refused'; exit 1; }
 kill $other
 echo 'launcher ok'

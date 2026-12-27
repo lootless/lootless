@@ -21,7 +21,7 @@ What it stops before the request reaches the app:
 | Headers only proxies or frameworks should set (`x-middleware-subrequest`, `x-original-url`, `Proxy`, `X-Accel-*`, `X-Sendfile-Type`, method overrides, and, unless `trustProxy` is set, `X-Forwarded-*` and the headers in which a login proxy names the user: `Remote-User`, `X-Forwarded-User`, `X-Auth-Request-*`, `X-MS-Client-Principal`, and the like) are stripped and logged; so is every header whose name has other characters than letters, digits, and dashes (`X_Real_IP`), which PHP, WSGI, and Rack read as its dashed name | Next.js middleware bypass (CVE-2025-29927) |
 | Path manipulation is rejected, not normalized: `..%2f`, `%2e%2e`, `..;/`, `//`, `\`, NUL | Path-confusion auth bypasses in Spring, Tomcat, and proxies |
 | Prototype-pollution keys (`__proto__`, `constructor`, `prototype`) in JSON bodies, form bodies, and query strings, on every method, also when `Content-Type` is missing or says something else but the body starts as JSON does; JSON nested deeper than 64 levels; compressed request bodies (Shield cannot inspect them) | qs / body parser pollution, deep-nesting DoS |
-| `Content-Length` together with `Transfer-Encoding`, unknown methods, protocol upgrades | Request smuggling |
+| `Content-Length` together with `Transfer-Encoding`, more than one `Host`, unknown methods, protocol upgrades | Request smuggling |
 | Cross-site state-changing requests (Origin, Fetch Metadata), unknown Host headers, oversized bodies, floods | CSRF, DNS rebinding, resource exhaustion |
 
 ## Route schemas

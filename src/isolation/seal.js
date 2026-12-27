@@ -9,7 +9,7 @@
 // This module does not statically import the modules it seals (so ESM namespaces do not capture pre-seal values).
 import { fileURLToPath } from 'node:url';
 import { sealShared } from './seal-shared.js';
-import { compressHere, forgiveScopes, queueJobs, sealInternals } from './seal-internals.js';
+import { compressHere, forgiveScopes, hideClass, queueJobs, sealInternals } from './seal-internals.js';
 
 export const DENY = Object.freeze({
   // Cross-thread channels: cells of different users share a shard process. BroadcastChannel and postMessageToThread
@@ -127,6 +127,7 @@ export function sealCell({ wasm = false, memoryMb = 64 } = {}) {
   queueJobs(binding);
   forgiveScopes(binding, builtin('node:async_hooks'));
   compressHere(binding);
+  hideClass(binding, 'fs', 'FileHandle'); // new FileHandle(n) is descriptor n of the whole shard
   const { read, late } = sealShared(builtin, { memory: memoryMb * 2 ** 20 });
   leaveNetwork();
   // WebAssembly memory is outside the V8 heap, so the heap cap does not apply (1GB allocation measured). Disabled by default.

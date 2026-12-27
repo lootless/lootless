@@ -194,7 +194,7 @@ A hardening reverse proxy for apps you cannot rewrite, in any language: it strip
 ## Running
 
 ```bash
-npm test          # 971 tests: security regressions, attack scenarios on the process and cell tiers, local and remote, API surface audit
+npm test          # 980 tests: security regressions, attack scenarios on the process and cell tiers, local and remote, API surface audit
 npm run test:os   # Docker: attack suite against a network-less sandbox host (network and memory isolation)
 npm run bench     # isolation performance
 npm run bench:per-request   # per-request isolation: wasm vs cell vs process

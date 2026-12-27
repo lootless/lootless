@@ -6,6 +6,7 @@ import { SafeHtml, safeJsonStringify } from './html.js';
 import { validate, toSchema, ValidationError, Schema, s } from './validate.js';
 import { Cookies } from './cookies.js';
 import { applySecurityHeaders, buildCsp, PROTECTED_HEADERS } from './headers.js';
+import { identity } from './identity.js';
 import { Refusal, checkFraming, parseTarget, dropInternalHeaders } from './request-gate.js';
 import { markGated } from './start-gate.js';
 import { readBody, parseBody, paramsToObject } from './body.js';
@@ -425,7 +426,7 @@ export class App {
       if (ctx.user?.id === undefined || ctx.user?.id === null) throw new Error('[lootless] authenticate() must return a user with an id for isolated routes');
       // Default isolation unit: user. fresh: a disposable sandbox per request, so a payload that runs while
       // processing data written by another user (second-order) cannot persist into this user's later requests.
-      const session = iso.fresh ? `fresh:${randomUUID()}` : String(iso.session ? iso.session(ctx) : ctx.user.id);
+      const session = iso.fresh ? `fresh:${randomUUID()}` : iso.session ? identity(iso.session(ctx), 'the session (isolate.session)') : identity(ctx.user.id, 'the user id (authenticate)');
       let value;
       try {
         value = await iso.pool.run({

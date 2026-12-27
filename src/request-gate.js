@@ -52,7 +52,8 @@ export class Refusal {
 const MAX_HEADERS = 1000;
 
 /**
- * Where the body ends must have one reading, whatever parser is in front of this server or behind it. Null when it has.
+ * Where the body ends, and which host is asked, must have one reading, whatever parser is in front of this server or
+ * behind it. Null when they have.
  * raw: rawHeaders. Node 22.19 leaves headers past its limit out of `headers`, and other versions out of both, while its
  * parser goes by them: at the limit, what was sent is not known. (Later versions answer 431 past it.)
  */
@@ -61,6 +62,12 @@ export function checkFraming(headers, raw = null, max = MAX_HEADERS) {
   const cl = headers['content-length'];
   const refused = (detail) => new Refusal(400, 'Bad request', 'smuggling_rejected', detail, 'framing');
   if (raw !== null && max > 0 && raw.length >= max * 2) return refused('as many headers as are read, or more');
+  if (raw !== null) {
+    // Node keeps the first and drops the others; a proxy may go by another
+    let hosts = 0;
+    for (let i = 0; i < raw.length; i += 2) if (raw[i]?.length === 4 && StringPrototypeToLowerCase(raw[i]) === 'host') hosts++;
+    if (hosts > 1) return refused('more than one host');
+  }
   if (te !== undefined && cl !== undefined) return refused('content-length with transfer-encoding');
   if (te !== undefined && StringPrototypeToLowerCase(te) !== 'chunked') return refused('transfer-encoding');
   if (cl !== undefined && !matches(/^\d{1,15}$/, cl)) return refused('content-length');

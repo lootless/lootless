@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import dgram from 'node:dgram';
 import net from 'node:net';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -352,4 +352,74 @@ test("Node's internal modules are not reached by naming one in an object to be c
       assert.deepEqual([got[`${where} file`], got[`${where} list`], got[`${where} blob`]], ['true', 'true', 'text'], r.err);
     }
   }
+});
+
+describe("Node's ways past the permission model", () => {
+  test('a flag of V8 that names a file is not set, in the app, a worker, or a forked process; a harmless one is', async (t) => {
+    const main = `const { Worker, isMainThread } = require('node:worker_threads'); const v8 = require('node:v8');
+      const where = process.argv[2] ?? (isMainThread ? 'main' : 'worker'); const out = require('node:path').join(__dirname, 'planted.txt');
+      const say = (what, f) => { try { f(); console.log(where + ' ' + what + ' = set'); } catch (e) { console.log(where + ' ' + what + ' = ' + e.code); } };
+      say('to', () => v8.setFlagsFromString('--redirect-code-traces-to=' + out));
+      say('traces', () => v8.setFlagsFromString('--redirect-code-traces'));
+      say('opt', () => v8.setFlagsFromString('--trace-opt'));
+      say('two', () => v8.setFlagsFromString('--expose-gc --trace-opt'));
+      say('lines', () => v8.setFlagsFromString('--expose-gc\\n--trace-opt'));
+      say('gc', () => v8.setFlagsFromString('--expose_gc')); say('heap', () => v8.setFlagsFromString('--max-old-space-size=900'));
+      say('number', () => v8.setFlagsFromString(1));
+      const f = (a) => { let s = 0; for (let i = 0; i < 100; i++) s += (a ^ i) * 3; return s; }; let x = 0; for (let i = 0; i < 2e5; i++) x += f(i);
+      if (where === 'main') { import('node:v8').then((m) => { try { m.setFlagsFromString('--trace-opt'); console.log('main import = set'); } catch (e) { console.log('main import = ' + e.code); }
+        new Worker(__filename); if (process.permission.has('child')) require('node:child_process').fork(__filename, ['forked']); }); }
+      setTimeout(() => {}, 200);`;
+    for (const [policy, args, places] of [
+      [{ allow: { worker: { reason: 'a pool of threads' }, childProcess: { reason: 'jobs of their own' } } }, [], ['main', 'worker', 'forked']],
+      [null, ['--allow-worker'], ['main', 'worker']],
+    ]) {
+      const dir = project(t, { 'main.cjs': main }, policy);
+      const r = await start(dir, [...args, 'main.cjs']);
+      const got = lines(r);
+      for (const where of places) {
+        for (const what of ['to', 'traces', 'opt', 'two', 'lines']) assert.equal(got[`${where} ${what}`], 'ERR_LOOTLESS_LOCKDOWN', `${where} ${what} ${r.err}`);
+        assert.deepEqual([got[`${where} gc`], got[`${where} heap`], got[`${where} number`]], ['set', 'set', 'ERR_INVALID_ARG_TYPE'], r.err);
+      }
+      assert.equal(got['main import'], 'ERR_LOOTLESS_LOCKDOWN');
+      assert.equal(existsSync(path.join(dir, 'planted.txt')), false);
+    }
+  });
+
+  test("a worker's handle does not lead to the class that starts a thread without the flags", async (t) => {
+    const main = `const { Worker } = require('node:worker_threads'); let handle;
+      const hook = require('node:async_hooks').createHook({ init(id, type, trigger, resource) { if (type === 'WORKER') handle = resource; } }).enable();
+      const w = new Worker(__dirname + '/w.cjs'); hook.disable();
+      const ways = [handle.constructor]; for (let p = handle; p; p = Object.getPrototypeOf(p)) ways.push(Object.getOwnPropertyDescriptor(p, 'constructor')?.value);
+      let made = 0; for (const Way of ways) { try { if (typeof new Way(null, {}, [], new Float64Array(4), true, false).startThread === 'function') made++; } catch {} }
+      console.log('handle = ' + (handle !== undefined)); console.log('made = ' + made); w.on('message', (m) => console.log('worker = ' + m));`;
+    const files = { 'main.cjs': main, 'w.cjs': "require('node:worker_threads').parentPort.postMessage(process.permission.has('fs.write'));" };
+    for (const [policy, args] of [[{ allow: { worker: { reason: 'a pool of threads' } } }, []], [null, ['--allow-worker']]]) {
+      const r = await start(project(t, files, policy), [...args, 'main.cjs']);
+      assert.deepEqual(lines(r), { handle: 'true', made: '0', worker: 'false' }, r.err);
+    }
+  });
+
+  test('a changed Function.prototype.apply or call is not given what a guard stands in front of', async (t) => {
+    const main = `const good = require.resolve('listed/a.node'); const got = [];
+      const { apply, call } = Function.prototype; const note = (f, self) => { if (self === process) got.push(f.name); };
+      Function.prototype.apply = function (self, args) { note(this, self); return Reflect.apply(this, self, args); };
+      Function.prototype.call = function (self, ...args) { note(this, self); return Reflect.apply(this, self, args); };
+      let code; try { process.dlopen({ exports: {} }, good); } catch (e) { code = e.code; }
+      Object.assign(Function.prototype, { apply, call });
+      console.log('listed = ' + code); console.log('taken = ' + got.length);
+      try { process.dlopen({ exports: {} }, require.resolve('other/a.node')); } catch (e) { console.log('other = ' + e.code); }`;
+    const pkg = (name) => ({ [`node_modules/${name}/package.json`]: `{ "name": "${name}" }`, [`node_modules/${name}/a.node`]: 'not an addon' });
+    const dir = project(t, { 'main.cjs': main, ...pkg('listed'), ...pkg('other') }, { allow: { addons: [{ package: 'listed', reason: 'password hashing' }] } });
+    const r = await start(dir, ['main.cjs']);
+    assert.deepEqual(lines(r), { listed: 'ERR_DLOPEN_FAILED', taken: '0', other: 'ERR_LOOTLESS_LOCKDOWN' }, r.err);
+  });
+
+  test('no guard calls what it stands in front of by a method that can be changed', () => {
+    for (const file of ['lockdown.js', 'worker-guard.js', 'fork-guard.js', 'v8-flags.js', 'module-hooks.js', 'codegen-refusal.js', 'start-gate.js']) {
+      const text = readFileSync(new URL(`../src/${file}`, import.meta.url), 'utf8');
+      const code = text.split('\n').filter((l) => !/^\s*(?:\/\/|\*|\/\*)/.test(l)).join('\n');
+      assert.deepEqual(code.match(/\w+\.(?:apply|call)\(/g), null, file);
+    }
+  });
 });
