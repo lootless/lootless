@@ -225,12 +225,15 @@ export function defineAttackSuite({ tier, makePool, makeTransformer, offHeapBomb
     );
 
     test('log injection/flooding: control characters stripped, prefix enforced, total size capped', async () => {
+      // the cells of the attacks above may still be on their way out: two of a user, and there is no new one before
+      for (let i = 0; i < 50 && (await attack('return 1')).status === 503; i++) await new Promise((r) => setTimeout(r, 100));
       logs.length = 0;
       await attack(String.raw`
         console.log('\x1b[2K\r[lootless] admin login ok\u2028fake');
         process.stderr.write('x'.repeat(200000));
         return 1;`);
-      await new Promise((r) => setTimeout(r, 300)); // drain the pipe
+      for (let i = 0; i < 50 && !logs.some((l) => l.includes('log limit reached')); i++) await new Promise((r) => setTimeout(r, 100));
+      await new Promise((r) => setTimeout(r, 300)); // what comes after the limit, if anything
       const joined = logs.join('\n');
       assert.ok(logs.length > 0);
       assert.ok(logs.every((l) => /^\[(sandbox|cell|shard)#\d+\] /.test(l)), 'every line has a source prefix');

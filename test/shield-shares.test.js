@@ -91,8 +91,10 @@ describe('shares', () => {
     const { send, stall, events } = await setup(t, { trustProxy: true, timeouts: { request: 60_000 } });
     const part = `{"a":"${'x'.repeat(900_000)}`;
     const sockets = await Promise.all(Array.from({ length: 40 }, () => stall('10.0.0.1', 'Content-Type: application/json\r\nContent-Length: 1000000', part)));
+    const count = () => events.filter((e) => e.type === 'too_many_concurrent').length;
+    for (let i = 0; i < 50 && count() < 20; i++) await wait(100); // the bodies take their time on a busy machine
     await wait(700);
-    const refused = events.filter((e) => e.type === 'too_many_concurrent').length;
+    const refused = count();
     assert.ok(refused >= 20 && refused < 40, `${refused}`);
     const json = { headers: { 'content-type': 'application/json' }, body: JSON.stringify({ a: 'x'.repeat(800_000) }) };
     assert.equal((await send('POST', '/', { ...json, from: '10.0.1.1' })).status, 200);
