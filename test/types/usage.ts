@@ -482,6 +482,13 @@ sink(schemas, templates, app, isolation, vaults, shield);
   const pool = iso.wasm({ source: new URL('file:///h.js') });
   // @ts-expect-error  the user has no id
   named.get('/x', { isolate: { pool, handler: 'h', ops: [] } });
+  const big = createApp({ env: 'development', authenticate: () => ({ id: 1n }) as { id: bigint } | null });
+  big.get('/x', { isolate: { pool, handler: 'h', ops: [] } });
+  const mongo = createApp({ env: 'development', authenticate: () => ({ id: { toHexString: () => '507f' } }) as { id: { toHexString(): string } } | null });
+  mongo.get('/x', { isolate: { pool, handler: 'h', ops: [] } });
+  const tenant = createApp({ env: 'development', authenticate: () => ({ id: { tenant: 1 } }) as { id: { tenant: number } } | null });
+  // @ts-expect-error  an id that would read the same for every user
+  tenant.get('/x', { isolate: { pool, handler: 'h', ops: [] } });
 }
 
 // lockdown

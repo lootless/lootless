@@ -68,6 +68,10 @@ export function checkFraming(headers, raw = null, max = MAX_HEADERS) {
     for (let i = 0; i < raw.length; i += 2) if (raw[i]?.length === 4 && StringPrototypeToLowerCase(raw[i]) === 'host') hosts++;
     if (hosts > 1) return refused('more than one host');
   }
+  // HTTP/2 has a name for it of its own, and may bring the old one along: apps and proxies differ in which they go by
+  const authority = headers[':authority'];
+  const { host } = headers;
+  if (authority !== undefined && host !== undefined && (typeof host !== 'string' || StringPrototypeToLowerCase(authority) !== StringPrototypeToLowerCase(host))) return refused('an :authority and a host that differ');
   if (te !== undefined && cl !== undefined) return refused('content-length with transfer-encoding');
   if (te !== undefined && StringPrototypeToLowerCase(te) !== 'chunked') return refused('transfer-encoding');
   if (cl !== undefined && !matches(/^\d{1,15}$/, cl)) return refused('content-length');

@@ -117,6 +117,8 @@ describe('request gate under lootless-start', { concurrency: 3 }, () => {
       });
       try {
         for (const p of ['/a%2fb', '/a/../b', '//a']) assert.equal((await ask(p)).status, 400, p);
+        const named = (authority, host) => ask('/a', { ':authority': authority, host }).then((r) => r.status);
+        assert.deepEqual([await named('a.example', 'b.example'), await named('a.example', 'a.example:1'), await named('A.example', 'a.example')], [400, 400, 200]);
         // one whose body never ends is closed all the same
         const open = session.request({ ':path': '//a', ':method': 'POST' });
         open.on('error', () => {}).resume();

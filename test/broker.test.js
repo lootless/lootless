@@ -4,7 +4,7 @@ import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { createApp } from '../src/index.js';
 import { createIsolation } from '../src/isolation/index.js';
-import { identity } from '../src/identity.js';
+import { identity, sandboxUser } from '../src/identity.js';
 import { HANDLERS } from './attack-suite.js';
 import { SECRET, HOST, silent } from './helpers.js';
 
@@ -67,9 +67,11 @@ describe('who a request is for', () => {
 
   test('an id or session that would read the same for every user is refused; those with a text of their own are kept', () => {
     for (const [value, text] of [['u1', 'u1'], [7, '7'], [0, '0'], [9n, '9'], [new Named('507f1f77'), '507f1f77']]) assert.equal(identity(value, 'the user id'), text);
-    for (const value of [undefined, null, '', NaN, Infinity, true, {}, { tenant: 1, id: 2 }, new Nameless('u1'), [], ['u1'], [{}], Symbol('u1'), () => {}, new Map(), Promise.resolve('u1'), new Named('')]) {
+    for (const value of [undefined, null, '', NaN, Infinity, true, {}, { tenant: 1, id: 2 }, new Nameless('u1'), [], ['u1'], [{}], Symbol('u1'), () => {}, new Map(), Promise.resolve('u1'), new Named(''), Buffer.from('u1'), new Uint8Array([1]), new ArrayBuffer(1)]) {
       assert.throws(() => identity(value, 'the user id'), /the user id must be a non-empty string/, typeof value);
     }
+    // what a sandbox is given is that text; a number stays one
+    assert.deepEqual([{ id: 'u1' }, { id: 7 }, { id: 9n }, { id: new Named('a') }].map(sandboxUser), [{ id: 'u1' }, { id: 7 }, { id: '9' }, { id: 'a' }]);
     const { issuer } = createIsolation({ env: 'test' });
     assert.throws(() => issuer.issue({ sub: { id: 1 }, sid: 's', ops: [], aud: 'data-broker' }), /the user id must be/);
     assert.throws(() => issuer.issue({ sub: 'u1', sid: undefined, ops: [], aud: 'data-broker' }), /the session must be/);

@@ -175,6 +175,8 @@ if (!needs.sqlite && !sqliteSwitch()) process.stderr.write(`[lootless-start] Nod
 // packages named in allow.codeGeneration get a realm where strings may become code; the rest keeps V8's refusal).
 // Either way, V8's refusal of strings as code gets a message that names the package and the fix
 // (src/codegen-refusal.js, alone without a policy: it loads in a few milliseconds)
+// a worker is held to starting from a file before anything of it runs (--import is not run for one from a string)
+if (needs.worker) flags.push(`--require=${fileURLToPath(new URL('../src/worker-start.cjs', import.meta.url))}`);
 flags.push(`--import=${new URL(policy ? '../src/preload.js' : '../src/codegen-refusal.js', import.meta.url).href}`);
 
 // NODE_OPTIONS reaches the child too: permission options there would widen what the flags above grant

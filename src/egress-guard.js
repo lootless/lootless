@@ -6,6 +6,7 @@
 // stay in the forms the generator reads.
 import { withHint, SEE, FIX_LINE } from './hints.js';
 import { parseEgressEntry } from './egress-entry.js';
+import { ReflectApply } from './primordials-core.js';
 import { carryEgress, replaceWorker, workersGuarded } from './worker-guard.js';
 import net from 'node:net';
 import dns from 'node:dns';
@@ -267,13 +268,13 @@ export function install({ allow, allowMetadata, mode, log, onRefused, policyFile
       // refuses (no port, a bad port, a host with a NUL, a lookup that is not a function) goes to Node as it is, so it
       // throws what it throws. Node's own net tests run against this guard (test/node-conformance).
       const normalized = Array.isArray(args[0]) ? args[0] : null;
-      if (!normalized && args.length === 0) return connect.apply(this, args);
+      if (!normalized && args.length === 0) return ReflectApply(connect, this, args);
       let options = normalized ? normalized[0] : args[0];
       let rest = null;
       if (options === null || typeof options !== 'object') {
         // connect(port[, host][, cb]) or connect(path[, cb])
         // a pipe or socket path, by net's own rule (isPipeName): '0x50', ' 80', or '8e1' are TCP ports
-        if (typeof options === 'string' && !(Number(options) >= 0)) return connect.apply(this, args);
+        if (typeof options === 'string' && !(Number(options) >= 0)) return ReflectApply(connect, this, args);
         const last = args[args.length - 1];
         options = { port: options, ...(args.length > 1 && typeof args[1] === 'string' ? { host: args[1] } : {}) };
         rest = typeof last === 'function' ? [last] : [];
@@ -281,10 +282,10 @@ export function install({ allow, allowMetadata, mode, log, onRefused, policyFile
       // read once: a getter could name one host to the check and another to Node
       options = { ...options };
       // a pipe or Unix socket, by the same test net uses (http agents pass path: null for TCP)
-      if (options.path) return connect.apply(this, args);
+      if (options.path) return ReflectApply(connect, this, args);
       const validPort = (p) => (typeof p === 'number' || (typeof p === 'string' && p.trim().length > 0)) && +p === +p >>> 0 && +p <= 0xffff;
       if (options.port === undefined || !validPort(options.port) || (options.host != null && options.host !== '' && (typeof options.host !== 'string' || options.host.includes('\u0000'))) || (options.lookup !== undefined && typeof options.lookup !== 'function')) {
-        return connect.apply(this, args);
+        return ReflectApply(connect, this, args);
       }
       const host = options.host || 'localhost';
       const port = Number(options.port);
@@ -324,9 +325,9 @@ export function install({ allow, allowMetadata, mode, log, onRefused, policyFile
         const copy = normalized.slice();
         for (const sym of Object.getOwnPropertySymbols(normalized)) copy[sym] = normalized[sym];
         copy[0] = guarded;
-        return connect.call(this, copy, ...args.slice(1));
+        return ReflectApply(connect, this, [copy, ...args.slice(1)]);
       }
-      return connect.call(this, guarded, ...(rest ?? args.slice(1)));
+      return ReflectApply(connect, this, [guarded, ...(rest ?? args.slice(1))]);
     },
     // before the app, left open for a tracing tool that wraps sockets as the app loads; the handle's check holds either way
     writable: takeOver,
@@ -366,7 +367,7 @@ const refusedCode = () => [...getSystemErrorMap()].find(([, [name]]) => name ===
 function guardHandle(connect, allowed) {
   const socket = new net.Socket();
   socket.on('error', () => {});
-  Reflect.apply(connect, socket, [{ host: '127.0.0.1', port: 9 }]);
+  ReflectApply(connect, socket, [{ host: '127.0.0.1', port: 9 }]);
   const proto = socket._handle && Object.getPrototypeOf(socket._handle);
   socket.destroy();
   const refused = refusedCode();
@@ -379,7 +380,7 @@ function guardHandle(connect, allowed) {
         const at = Number(port);
         const owner = Object.getOwnPropertySymbols(this).find((s) => s.description === 'owner_symbol');
         const host = owner && this[owner]?._host;
-        return allowed(to, at, typeof host === 'string' ? host : null) ? Reflect.apply(original, this, [req, to, at, ...rest]) : refused;
+        return allowed(to, at, typeof host === 'string' ? host : null) ? ReflectApply(original, this, [req, to, at, ...rest]) : refused;
       },
       writable: false,
       configurable: false,
@@ -483,7 +484,7 @@ function guardUdp(policy, refuse, pass, allowed) {
   const originalCreate = dgram.createSocket;
   Object.defineProperty(dgram, 'createSocket', {
     value: function createSocket(type, listener) {
-      const socket = Reflect.apply(originalCreate, dgram, [type, listener]);
+      const socket = ReflectApply(originalCreate, dgram, [type, listener]);
       if (type && typeof type === 'object' && typeof type.lookup === 'function') lookups.set(socket, type.lookup);
       return socket;
     },
@@ -523,7 +524,7 @@ function guardUdp(policy, refuse, pass, allowed) {
   Object.defineProperty(proto, 'close', {
     value: function close(...args) {
       closed.add(this);
-      return Reflect.apply(originalClose, this, args);
+      return ReflectApply(originalClose, this, args);
     },
     writable: false,
     configurable: false,
@@ -566,7 +567,7 @@ function guardUdp(policy, refuse, pass, allowed) {
   Object.defineProperty(proto, 'send', {
     value: function send(...args) {
       // a connected socket's send (any form) goes where connect() went, which was checked
-      if (connected(this)) return Reflect.apply(originalSend, this, args);
+      if (connected(this)) return ReflectApply(originalSend, this, args);
       // the two forms Node accepts, told apart as Node does: (msg, offset, length, port, address, cb) or (msg, port, address, cb)
       const [, , , port, address] = args;
       const long = Boolean(address || (port && typeof port !== 'function'));
@@ -574,11 +575,11 @@ function guardUdp(policy, refuse, pass, allowed) {
       let addressAt = long ? 4 : 2;
       if (typeof args[addressAt] === 'function') addressAt = -1; // (msg, port, cb): no address, the loopback
       const addr = addressAt === -1 ? undefined : args[addressAt];
-      if (!message(args[0], args[1], args[2], long) || !validPort(args[portAt]) || (addr !== undefined && addr !== null && typeof addr !== 'string') || closed.has(this)) return Reflect.apply(originalSend, this, args);
+      if (!message(args[0], args[1], args[2], long) || !validPort(args[portAt]) || (addr !== undefined && addr !== null && typeof addr !== 'string') || closed.has(this)) return ReflectApply(originalSend, this, args);
       const cb = args.find((a, i) => i > portAt && typeof a === 'function');
       return check(this, args[portAt], addr, (err) => deliver(this, cb, err), (checked) => {
         if (addressAt !== -1 && checked !== undefined) args[addressAt] = checked;
-        Reflect.apply(originalSend, this, args);
+        ReflectApply(originalSend, this, args);
       });
     },
     writable: false,
@@ -589,7 +590,7 @@ function guardUdp(policy, refuse, pass, allowed) {
     value: function connect(port, address, callback) {
       const cb = typeof address === 'function' ? address : callback;
       const addr = typeof address === 'function' ? undefined : address;
-      if (!validPort(port) || connected(this) || (addr !== undefined && addr !== null && typeof addr !== 'string') || closed.has(this)) return Reflect.apply(originalConnect, this, [port, address, callback].filter((a) => a !== undefined));
+      if (!validPort(port) || connected(this) || (addr !== undefined && addr !== null && typeof addr !== 'string') || closed.has(this)) return ReflectApply(originalConnect, this, [port, address, callback].filter((a) => a !== undefined));
       // Node marks the socket as connecting at once: a second connect while a name is looked up throws, as it would
       if (connecting.has(this)) throw Object.assign(new Error('Already connected'), { code: 'ERR_SOCKET_DGRAM_IS_CONNECTED' });
       connecting.add(this);
@@ -605,7 +606,7 @@ function guardUdp(policy, refuse, pass, allowed) {
         },
         (checked) => {
           done();
-          Reflect.apply(originalConnect, this, [port, checked ?? addr, cb].filter((a) => a !== undefined));
+          ReflectApply(originalConnect, this, [port, checked ?? addr, cb].filter((a) => a !== undefined));
         },
       );
     },
@@ -634,7 +635,7 @@ function guardUdpHandle(allowed) {
       fix(name, function (address, port) {
         const to = String(address);
         const at = Number(port);
-        return allowed(to, at, null) ? Reflect.apply(original, this, [to, at]) : refused;
+        return allowed(to, at, null) ? ReflectApply(original, this, [to, at]) : refused;
       });
     } else {
       // (req, list, count, port, address, callback), or (req, list, count, callback) on a connected socket
@@ -644,7 +645,7 @@ function guardUdpHandle(allowed) {
           args[4] = String(args[4]);
           if (!allowed(args[4], args[3], null)) return refused;
         }
-        return Reflect.apply(original, this, args);
+        return ReflectApply(original, this, args);
       });
     }
   }

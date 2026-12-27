@@ -1,6 +1,7 @@
 // What cells share because they are one process (descriptors, the thread pool, memory, the channel to the app): none of
 // it is a way to another user's cell, and a cell that holds it is found.
 import { test, describe } from 'node:test';
+import { Worker } from 'node:worker_threads';
 import assert from 'node:assert/strict';
 import net from 'node:net';
 import { execFileSync } from 'node:child_process';
@@ -85,6 +86,27 @@ describe('descriptors', () => {
     const out = execFileSync(process.execPath, ['--input-type=module', '-e', code], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
     assert.deepEqual(JSON.parse(out), [true, true, false, true]);
   });
+
+  test('sealing a cell takes the class away from a handle that is there', async () => {
+    const code = `import { createHook } from 'node:async_hooks'; import { openAsBlob } from 'node:fs'; import { parentPort } from 'node:worker_threads';
+      let handle; const hook = createHook({ init(id, type, trigger, resource) { if (type === 'FILEHANDLE') handle = resource; } }).enable();
+      await (await openAsBlob(${JSON.stringify(PATHS.file)})).text(); hook.disable(); const before = typeof handle.constructor;
+      const { sealCell } = await import(${JSON.stringify(new URL('../src/isolation/seal.js', import.meta.url).href)});
+      sealCell(); parentPort.postMessage([before, typeof handle.constructor]);`;
+    const got = await new Promise((resolve, reject) => new Worker(new URL(`data:text/javascript,${encodeURIComponent(code)}`)).on('message', resolve).on('error', reject));
+    assert.deepEqual(got, ['function', 'undefined']);
+  });
+
+  for (const kind of ['cells', 'pool']) {
+    test(`a user's id arrives as the text the owner checks go by, and a number as it is (${kind})`, async () => {
+      class Id { constructor(text) { this.text = text; } toString() { return this.text; } }
+      await withCells({}, async (run, events, cells) => {
+        const ask = (id) => cells.run({ user: { id }, session: `s:${typeof id}:${id}`, handler: 'rce', ops: [], request: { body: { code: 'return [typeof ctx.user.id, ctx.user.id]' } } });
+        assert.deepEqual([await ask('u'), await ask(7), await ask(9n), await ask(new Id('507f'))], [['string', 'u'], ['number', 7], ['string', '9'], ['string', '507f']]);
+        await assert.rejects(ask(Buffer.from([0xff])), /the user id must be/);
+      }, undefined, kind);
+    });
+  }
 
   test('files are read by path as before', async () => {
     await withCells({}, async (run) => {

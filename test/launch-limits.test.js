@@ -365,7 +365,7 @@ describe("Node's ways past the permission model", () => {
       say('two', () => v8.setFlagsFromString('--expose-gc --trace-opt'));
       say('lines', () => v8.setFlagsFromString('--expose-gc\\n--trace-opt'));
       say('gc', () => v8.setFlagsFromString('--expose_gc')); say('heap', () => v8.setFlagsFromString('--max-old-space-size=900'));
-      say('number', () => v8.setFlagsFromString(1));
+      say('number', () => v8.setFlagsFromString(1)); say('snapshot', () => v8.setHeapSnapshotNearHeapLimit(1));
       const f = (a) => { let s = 0; for (let i = 0; i < 100; i++) s += (a ^ i) * 3; return s; }; let x = 0; for (let i = 0; i < 2e5; i++) x += f(i);
       if (where === 'main') { import('node:v8').then((m) => { try { m.setFlagsFromString('--trace-opt'); console.log('main import = set'); } catch (e) { console.log('main import = ' + e.code); }
         new Worker(__filename); if (process.permission.has('child')) require('node:child_process').fork(__filename, ['forked']); }); }
@@ -378,7 +378,7 @@ describe("Node's ways past the permission model", () => {
       const r = await start(dir, [...args, 'main.cjs']);
       const got = lines(r);
       for (const where of places) {
-        for (const what of ['to', 'traces', 'opt', 'two', 'lines']) assert.equal(got[`${where} ${what}`], 'ERR_LOOTLESS_LOCKDOWN', `${where} ${what} ${r.err}`);
+        for (const what of ['to', 'traces', 'opt', 'two', 'lines', 'snapshot']) assert.equal(got[`${where} ${what}`], 'ERR_LOOTLESS_LOCKDOWN', `${where} ${what} ${r.err}`);
         assert.deepEqual([got[`${where} gc`], got[`${where} heap`], got[`${where} number`]], ['set', 'set', 'ERR_INVALID_ARG_TYPE'], r.err);
       }
       assert.equal(got['main import'], 'ERR_LOOTLESS_LOCKDOWN');
@@ -416,10 +416,10 @@ describe("Node's ways past the permission model", () => {
   });
 
   test('no guard calls what it stands in front of by a method that can be changed', () => {
-    for (const file of ['lockdown.js', 'worker-guard.js', 'fork-guard.js', 'v8-flags.js', 'module-hooks.js', 'codegen-refusal.js', 'start-gate.js']) {
+    for (const file of ['lockdown.js', 'worker-guard.js', 'fork-guard.js', 'v8-flags.js', 'module-hooks.js', 'codegen-refusal.js', 'start-gate.js', 'egress-guard.js']) {
       const text = readFileSync(new URL(`../src/${file}`, import.meta.url), 'utf8');
       const code = text.split('\n').filter((l) => !/^\s*(?:\/\/|\*|\/\*)/.test(l)).join('\n');
-      assert.deepEqual(code.match(/\w+\.(?:apply|call)\(/g), null, file);
+      assert.deepEqual(code.match(/\w+\.(?:apply|call)\(/g), null, file); // Reflect.apply too: a stand-in is handed the function
     }
   });
 });

@@ -9,7 +9,8 @@
 //
 // A worker's code is also a file, as an app's other modules are: not a string (eval: true), not a data: or http: URL,
 // and not a file in a directory the app may write. The options are copied once and the copy is checked and passed on,
-// so an option read twice (a getter) cannot say one thing to the check and another to Node. Installed from the app's
+// so an option read twice (a getter) cannot say one thing to the check and another to Node. The worker sees to it as well
+// that it starts from a file (src/worker-start.cjs). Installed from the app's
 // first line by src/preload.js (with a policy that allows workers) and src/codegen-refusal.js (--allow-worker), and
 // by lockdown at listen(). Applies to Worker as imported later and to named imports (synced); a reference taken
 // before keeps the original.
@@ -142,11 +143,11 @@ export function guardWorkers({ mode = 'enforce', log = null, preloaded = false }
     refuse('a worker from an object that is not a URL or a path', "new Worker(new URL('./worker.js', import.meta.url)), or a path string");
     return filename;
   };
-  // the options as one plain copy: each read once
+  // the options as one plain copy: each read once, and none from Object.prototype, which Node would ask again
   const copy = (options) => {
-    if (options === undefined || options === null) return {};
+    const out = ObjectSetPrototypeOf({}, null);
+    if (options === undefined || options === null) return out;
     if (typeof options !== 'object') return options;
-    const out = {};
     for (const k of ReflectOwnKeys(options)) out[k] = options[k];
     return out;
   };

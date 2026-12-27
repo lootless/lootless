@@ -17,6 +17,7 @@ import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { HttpError } from '../errors.js';
 import { positiveInt } from '../ratelimit.js';
+import { sandboxUser } from '../identity.js';
 import { sanitizeLogText, assertNoSecretsReadable, sandboxStatus } from './util.js';
 import { SecureChannel } from './channel.js';
 import { remoteLauncher } from './remote.js';
@@ -299,6 +300,7 @@ export class CellPool {
 
 
   async run({ user, session, handler, ops, request }) {
+    const known = sandboxUser(user);
     if (this.#closed) throw new HttpError(503, 'Service unavailable');
     const shard = this.#shardFor(session);
     // a shard that never reports ready (a sandbox host that hangs) must not hold requests forever
@@ -310,7 +312,7 @@ export class CellPool {
     } finally {
       clearTimeout(startTimer);
     }
-    const cap = this.#issue({ sub: user.id, sid: session, ops, aud: 'data-broker', ttlMs: this.#o.timeoutMs + 1_000 });
+    const cap = this.#issue({ sub: known.id, sid: session, ops, aud: 'data-broker', ttlMs: this.#o.timeoutMs + 1_000 });
     const id = ++this.#seq;
     shard.sessions.add(session);
     shard.seen.delete(session);
@@ -329,7 +331,7 @@ export class CellPool {
         if (shard.retired) this.#leave(shard);
       }, this.#o.timeoutMs);
       shard.pending.set(id, { resolve, reject, timer, cap, session });
-      if (!this.#send(shard, { t: 'req', id, session, payload: { handler, user: { id: user.id }, ...request } })) {
+      if (!this.#send(shard, { t: 'req', id, session, payload: { handler, user: known, ...request } })) {
         clearTimeout(timer);
         shard.pending.delete(id);
         reject(new HttpError(503, 'Service unavailable'));
