@@ -69,8 +69,11 @@ const fetchJson = (port, path = '/') => new Promise((resolve, reject) => {
     res.setEncoding('utf8').on('data', (c) => { t += c; }).on('end', () => resolve(JSON.parse(t)));
   }).on('error', reject);
 });
-const status = (port, path) => new Promise((resolve) => {
-  const q = http.get({ host: '127.0.0.1', port, path, headers: { host: HOST }, agent: false, timeout: 5000 }, (res) => { res.resume(); res.on('end', () => resolve(res.statusCode)); });
+const open = (port) => new Promise((resolve, reject) => {
+  const c = net.connect(port, '127.0.0.1', () => resolve(c)).on('error', reject); // stays, for a reset later on
+});
+const status = (port, path, socket) => new Promise((resolve) => {
+  const q = http.get({ host: '127.0.0.1', port, path, headers: { host: HOST }, agent: false, timeout: 5000, ...(socket && { createConnection: () => socket }) }, (res) => { res.resume(); res.on('end', () => resolve(res.statusCode)); });
   q.on('timeout', () => { q.destroy(); resolve('no answer'); }).on('error', (e) => resolve(e.code));
 });
 
@@ -113,7 +116,16 @@ describe('[disconnects]', () => {
         assert.deepEqual(failures, []);
         // more at once than Shield has upstream connections: none is held
         const path = mode === 'app' ? '/json' : '/ok';
-        const answers = await Promise.all(Array.from({ length: 300 }, () => status(port, path)));
+        // Windows refuses connections once some 200 wait for a busy server: opened by the hundred, each accepted before
+        // the next (the server has answered one that came after them), then asked all at once
+        const sockets = [];
+        for (let i = 0; i < 3; i++) {
+          sockets.push(...(await Promise.all(Array.from({ length: 100 }, () => open(port)))));
+          assert.equal(await status(port, path), 200);
+        }
+        const answers = await Promise.all(sockets.map((c) => status(port, path, c)));
+        for (const c of sockets) c.destroy();
+        assert.equal(answers.length, 300);
         assert.deepEqual([...new Set(answers)], [200]);
       } finally {
         child.kill();
