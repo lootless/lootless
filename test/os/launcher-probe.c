@@ -58,6 +58,11 @@ int main(int argc, char **argv) {
   TRY(__NR_ptrace, EPERM);
   TRY(__NR_process_vm_readv, EPERM);
   TRY(__NR_process_vm_writev, EPERM);
+  TRY(__NR_kcmp, EPERM);
+  TRY(__NR_move_pages, EPERM);
+  TRY(__NR_migrate_pages, EPERM);
+  TRY(__NR_perf_event_open, EPERM);
+  TRY(__NR_get_robust_list, EPERM);
   TRY_COMMAND(__NR_fcntl, F_SETOWN);
   TRY_COMMAND(__NR_fcntl, F_SETOWN_EX);
   TRY_COMMAND(__NR_fcntl, F_SETSIG);

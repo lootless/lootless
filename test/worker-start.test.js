@@ -2,7 +2,7 @@
 // new Worker() and what the worker sees to itself (src/worker-start.cjs), whatever its creator does to Node's objects.
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -81,5 +81,25 @@ describe('a worker starts from a file', () => {
     const r = await run(t, { 'main.cjs': main, 'limits.cjs': LIMITS });
     assert.deepEqual(r.out, ['limits object ERR_ACCESS_DENIED', 'limits object ERR_ACCESS_DENIED'], r.err);
     assert.equal(existsSync(path.join(r.dir, 'planted.txt')), false);
+  });
+
+  test('options are the ones that were checked, whoever sees them on the way', async (t) => {
+    // Node shows the options to code of the app when its debug output is on: three ways to be shown them
+    const main = `const threads = require('node:worker_threads'); const at = (f) => require('node:path').join(__dirname, f);
+      const change = (o) => { try { if (o && 'env' in o) { o.eval = true; o.execArgv = []; } } catch {} try { if (o && 'MARK' in o) o.NODE_OPTIONS = '--require=' + at('early.cjs'); } catch {} };
+      const seen = function () {}; Object.defineProperty(seen, Symbol.hasInstance, { value(o) { change(o); return false; } });
+      const shown = { [Symbol.for('nodejs.util.inspect.custom')]() { change(this); return ''; } };
+      const url = require('node:url').pathToFileURL(at('limits.cjs')); url[Symbol.for('nodejs.util.inspect.custom')] = function () { this.href = 'data:text/javascript,console.log("string ran")'; return ''; };
+      const start = () => { const { Worker } = threads; for (const o of [shown, { constructor: seen }, { env: { ...process.env, MARK: '1', constructor: seen } }]) new Worker(at('limits.cjs'), { ...o, stderr: true }).on('error', (e) => console.log('error', e.message)); new Worker(url, { stderr: true }); };
+      if (process.argv[2]) import(process.argv[2]).then((m) => { m.guardWorkers(); start(); });
+      else if (threads.isMainThread) new threads.Worker(__filename, { env: { ...process.env, NODE_DEBUG: 'worker' }, stderr: true }); else start();`;
+    const files = { 'main.cjs': main, 'limits.cjs': LIMITS, 'early.cjs': "console.log('early ran')" };
+    // under lootless-start, asked for by the app and by whoever starts it; and the guard by itself, where it is on
+    const [asked, given] = await Promise.all([run(t, files), run(t, files, { env: { NODE_DEBUG: 'worker' } })]);
+    for (const r of [asked, given]) assert.deepEqual(r.out, Array(4).fill('limits object ERR_ACCESS_DENIED'), r.err);
+    assert.match(given.err, /ignoring NODE_DEBUG/);
+    const guard = new URL('../src/worker-guard.js', import.meta.url).href;
+    const alone = execFileSync(process.execPath, ['main.cjs', guard], { cwd: asked.dir, encoding: 'utf8', env: { ...process.env, NODE_DEBUG: 'worker' }, stdio: ['ignore', 'pipe', 'ignore'] });
+    assert.deepEqual(alone.trim().split(/\r?\n/), Array(4).fill('limits undefined written'));
   });
 });

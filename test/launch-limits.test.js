@@ -102,6 +102,35 @@ describe('processes the app forks', () => {
     });
   }
 
+  test('options that a worker was told of later do not reach a process it forks', async (t) => {
+    const main = `const { Worker, MessagePort, isMainThread } = require('node:worker_threads'); const post = MessagePort.prototype.postMessage;
+      if (isMainThread) {
+        MessagePort.prototype.postMessage = function (m, list) {
+          if (m?.type === 'loadScript') Reflect.apply(post, this, [{ type: 'stdioPayload', stream: 'execArgv', chunks: [{ chunk: '--allow-fs-write=*', encoding: '--require=' + __dirname + '/early.cjs' }] }]);
+          return Reflect.apply(post, this, [m, list]);
+        };
+        new Worker(__filename);
+      } else {
+        console.log('told = ' + process.execArgv.includes('--allow-fs-write=*'));
+        require('node:child_process').fork(__dirname + '/child.cjs');
+      }`;
+    const child = "console.log('write = ' + process.permission.has('fs.write', __dirname)); console.log('more = ' + process.execArgv.includes('--allow-fs-write=*'));";
+    const dir = project(t, { 'main.cjs': main, 'child.cjs': child, 'early.cjs': "console.log('early = ran')" }, { allow: { worker: { reason: 'threads' }, childProcess: { reason: 'jobs' } } });
+    const r = await start(dir, ['main.cjs']);
+    assert.deepEqual(lines(r), { told: 'true', write: 'false', more: 'false' }, r.err);
+  });
+
+  test('fork passes on the options that Node knows, and no others', (t) => {
+    const main = `import { fork } from 'node:child_process'; import { guardFork } from ${JSON.stringify(new URL('../src/fork-guard.js', import.meta.url).href)};
+      guardFork(); let seen = 0; const seenBy = function () {}; Object.defineProperty(seenBy, Symbol.hasInstance, { value() { seen++; return false; } });
+      const cp = (await import('node:child_process')).default;
+      const child = cp.fork('./child.cjs', ['a'], { constructor: seenBy, [Symbol.for('nodejs.util.inspect.custom')]() { seen++; return ''; }, silent: true, env: { ...process.env, KEPT: '1' } });
+      child.stdout.pipe(process.stdout); child.on('exit', () => console.log('seen = ' + seen));`;
+    const dir = project(t, { 'main.mjs': main, 'child.cjs': "console.log('kept = ' + process.env.KEPT + process.argv[2])" });
+    const out = execFileSync(process.execPath, ['main.mjs'], { cwd: dir, encoding: 'utf8', env: { ...process.env, NODE_DEBUG: 'child_process' }, stdio: ['ignore', 'pipe', 'ignore'] });
+    assert.deepEqual(lines({ out }), { kept: '1a', seen: '0' });
+  });
+
   test('a process with the options of the app and none of its environment does not start', async (t) => {
     const main = `const { spawnSync } = require('node:child_process');
       const r = spawnSync(process.execPath, [...process.execArgv, __dirname + '/child.cjs', 'spawned'], { encoding: 'utf8', env: { SystemRoot: process.env.SystemRoot } });

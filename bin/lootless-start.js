@@ -193,6 +193,15 @@ env.LOOTLESS_PRELOAD = '1';
 // then does nothing, and says so)
 for (const k of Object.keys(env)) if (/^NODE_COMPILE_CACHE$/i.test(k)) delete env[k];
 env.NODE_DISABLE_COMPILE_CACHE = '1';
+// Node's own debug output prints what Node works with, and printing an object can run code of the app's: options that
+// were checked would be in its hands before Node reads them. A worker or a forked process cannot turn it on either.
+if (!learn) {
+  for (const k of Object.keys(env)) {
+    if (!/^NODE_DEBUG$/i.test(k)) continue;
+    if (env[k]) process.stderr.write('[lootless-start] ignoring NODE_DEBUG: it hands objects of Node to code of the app\n');
+    delete env[k];
+  }
+}
 delete env.LOOTLESS_CODEGEN;
 delete env.LOOTLESS_CODEGEN_FD;
 delete env.LOOTLESS_CODEGEN_KEY;

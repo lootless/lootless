@@ -51,6 +51,13 @@ export class Refusal {
 /** Node keeps this many headers of a request in `headers` (server.maxHeadersCount changes it). */
 const MAX_HEADERS = 1000;
 
+/** A host as it is compared: in lower case, and without the port that its scheme stands for. */
+function hostName(host, scheme) {
+  const name = StringPrototypeToLowerCase(host);
+  const port = scheme === 'https' ? ':443' : scheme === 'http' ? ':80' : null;
+  return port !== null && name.length > port.length && StringPrototypeSlice(name, -port.length) === port ? StringPrototypeSlice(name, 0, -port.length) : name;
+}
+
 /**
  * Where the body ends, and which host is asked, must have one reading, whatever parser is in front of this server or
  * behind it. Null when they have.
@@ -71,7 +78,7 @@ export function checkFraming(headers, raw = null, max = MAX_HEADERS) {
   // HTTP/2 has a name for it of its own, and may bring the old one along: apps and proxies differ in which they go by
   const authority = headers[':authority'];
   const { host } = headers;
-  if (authority !== undefined && host !== undefined && (typeof host !== 'string' || StringPrototypeToLowerCase(authority) !== StringPrototypeToLowerCase(host))) return refused('an :authority and a host that differ');
+  if (authority !== undefined && host !== undefined && (typeof host !== 'string' || hostName(authority, headers[':scheme']) !== hostName(host, headers[':scheme']))) return refused('an :authority and a host that differ');
   if (te !== undefined && cl !== undefined) return refused('content-length with transfer-encoding');
   if (te !== undefined && StringPrototypeToLowerCase(te) !== 'chunked') return refused('transfer-encoding');
   if (cl !== undefined && !matches(/^\d{1,15}$/, cl)) return refused('content-length');

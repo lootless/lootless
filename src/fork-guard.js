@@ -22,8 +22,15 @@ import { launchEnvironment } from './worker-guard.js';
 import { withHint, SEE } from './hints.js';
 
 const URLCtor = URL;
+// what lootless-start gave, which ends with its own --import: in a worker, the list may have grown since
+const LAST = [`--import=${new URLCtor('./preload.js', import.meta.url).href}`, `--import=${new URLCtor('./codegen-refusal.js', import.meta.url).href}`];
 const LAUNCH_ARGS = [];
-for (let i = 0; i < process.execArgv.length; i++) LAUNCH_ARGS[i] = process.execArgv[i];
+for (let i = 0; i < process.execArgv.length; i++) {
+  LAUNCH_ARGS[i] = process.execArgv[i];
+  if (ArrayPrototypeIncludes(LAST, LAUNCH_ARGS[i])) break;
+}
+// what Node's fork takes (and node:cluster passes); anything else a caller adds says nothing to it
+const OPTIONS = ['cwd', 'detached', 'env', 'execPath', 'execArgv', 'gid', 'uid', 'serialization', 'signal', 'killSignal', 'silent', 'stdio', 'timeout', 'argv0', 'windowsHide', 'windowsVerbatimArguments'];
 // memory, stack, warnings, and what node:cluster adds itself: nothing that names code or a file
 const TUNING = /^--(?:max[-_]old[-_]space[-_]size(?:[-_]percentage)?|max[-_]semi[-_]space[-_]size|stack[-_]size|stack-trace-limit|max-http-header-size|dns-result-order|unhandled-rejections|inspect-port|title)=[^\0]*$|^--(?:no-warnings|no-deprecation|trace-warnings|trace-deprecation|trace-uncaught|enable-source-maps|expose[-_]gc|preserve-symlinks)$/;
 
@@ -56,7 +63,9 @@ export function guardFork() {
       else if (ArrayBuffer.isView(modulePath)) file = TextDecoderPrototypeDecode(new SafeTextDecoder(), modulePath);
       else if (typeof modulePath !== 'string') throw ObjectDefineProperty(new TypeError('The "modulePath" argument must be of type string or an instance of Buffer or URL'), 'code', { value: 'ERR_INVALID_ARG_TYPE', writable: true, enumerable: true, configurable: true });
       if (typeof file === 'string' && file[0] === '-') throw refused('forking an option in place of a file', "pass the file's path: ./worker.js", fork_);
-      const opts = ObjectSetPrototypeOf({ ...given }, null); // each option read once, and none from Object.prototype
+      const copy = ObjectSetPrototypeOf({ ...given }, null); // each option read once, and none from Object.prototype
+      const opts = ObjectSetPrototypeOf({}, null);
+      for (let i = 0; i < OPTIONS.length; i++) if (copy[OPTIONS[i]] !== undefined) opts[OPTIONS[i]] = copy[OPTIONS[i]];
       const execArgv = [];
       for (let i = 0; i < LAUNCH_ARGS.length; i++) execArgv[i] = LAUNCH_ARGS[i];
       if (opts.execArgv) {

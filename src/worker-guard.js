@@ -9,7 +9,8 @@
 //
 // A worker's code is also a file, as an app's other modules are: not a string (eval: true), not a data: or http: URL,
 // and not a file in a directory the app may write. The options are copied once and the copy is checked and passed on,
-// so an option read twice (a getter) cannot say one thing to the check and another to Node. The worker sees to it as well
+// so an option read twice (a getter) cannot say one thing to the check and another to Node; what is passed on is frozen,
+// with the file as a string, since Node can hand it to code of the app before it reads it. The worker sees to it as well
 // that it starts from a file (src/worker-start.cjs). Installed from the app's
 // first line by src/preload.js (with a policy that allows workers) and src/codegen-refusal.js (--allow-worker), and
 // by lockdown at listen(). Applies to Worker as imported later and to named imports (synced); a reference taken
@@ -30,6 +31,7 @@ import {
   ReflectOwnKeys,
   StringPrototypeSlice,
   StringPrototypeSplit,
+  StringPrototypeStartsWith,
   RegExpPrototypeExec,
 } from './primordials-core.js';
 import { withHint, SEE } from './hints.js';
@@ -46,9 +48,9 @@ const DELIMITER = path.delimiter;
 // what lootless-start gave this thread, before any app code ran (a worker's own copy comes from its parent's guard)
 export const LAUNCH = Object.freeze({ policy: process.env.LOOTLESS_POLICY || '', writable: process.env.LOOTLESS_WRITABLE || '', nodeOptions: process.env.NODE_OPTIONS || '', gate: process.env.LOOTLESS_GATE || '', started: process.permission !== undefined });
 // Under lootless-start, NODE_OPTIONS too: Node reads a worker's from its env, and --import data:... or --require there
-// is code from a string, or from a folder the app may write, before the worker's first guard. And the compile cache
-// (see bin/lootless-start.js).
-const FIXED_ENV = LAUNCH.started ? /^(LOOTLESS_|NODE_OPTIONS$|NODE_(DISABLE_)?COMPILE_CACHE$)/i : /^LOOTLESS_/i;
+// is code from a string, or from a folder the app may write, before the worker's first guard. And the compile cache and
+// NODE_DEBUG (see bin/lootless-start.js).
+const FIXED_ENV = LAUNCH.started ? /^(LOOTLESS_|NODE_OPTIONS$|NODE_DEBUG$|NODE_(DISABLE_)?COMPILE_CACHE$)/i : /^LOOTLESS_/i;
 // Names that say what native code the process starts with, taken from the launch as well: a file in a folder the app may
 // write is one of them.
 const NATIVE_ENV = /^(LD_|DYLD_|OPENSSL_(CONF|MODULES|ENGINES)$|GCONV_PATH$)/i;
@@ -110,7 +112,9 @@ export function launchEnvironment(source) {
     // the environment is a list of name=value: a name that holds "=" sets another one. And __proto__ would give out names of its own
     if (typeof k !== 'string' || RegExpPrototypeExec(/[=\0]|^__proto__$/, k) || RegExpPrototypeExec(FIXED_ENV, k)) continue;
     if (LAUNCH.started && RegExpPrototypeExec(NATIVE_ENV, k)) continue;
-    out[k] = source[k];
+    // as the text Node would make of it
+    const value = source[k];
+    out[k] = value === undefined ? value : `${value}`;
   }
   if (LAUNCH.started) {
     for (let i = 0; i < NATIVE.length; i++) out[NATIVE[i][0]] = NATIVE[i][1];
@@ -135,11 +139,15 @@ export function guardWorkers({ mode = 'enforce', log = null, preloaded = false }
     log?.(withHint(`[lootless] lockdown (report mode): ${what}; this is refused in production`, fix, see));
   };
   const writable = writableDirs();
-  // what the worker will load, as a string or a fresh URL: checked, then handed to Worker as checked. Anything else
+  // what the worker will load, as a string (a fresh URL when it is not a file's): checked, then handed to Worker as
+  // checked. Anything else
   // (an object with href and protocol, which Worker also takes as a URL) is refused.
   const target = (filename) => {
     if (typeof filename === 'string') return filename;
-    if (filename instanceof URLCtor) return new URLCtor(ReflectApply(hrefOf, filename, []));
+    if (filename instanceof URLCtor) {
+      const href = ReflectApply(hrefOf, filename, []);
+      return StringPrototypeStartsWith(href, 'file:') ? FileURLToPath(href) : new URLCtor(href);
+    }
     refuse('a worker from an object that is not a URL or a path', "new Worker(new URL('./worker.js', import.meta.url)), or a path string");
     return filename;
   };
@@ -162,7 +170,8 @@ export function guardWorkers({ mode = 'enforce', log = null, preloaded = false }
         url = new URLCtor(filename);
       } catch {}
     }
-    if (url && url.protocol !== 'file:') return refuse(`a worker from a ${url.protocol} URL`, "put the worker's code in a file of the project and pass its path or file: URL");
+    const href = url && ReflectApply(hrefOf, url, []);
+    if (url && !StringPrototypeStartsWith(href, 'file:')) return refuse(`a worker from a ${StringPrototypeSplit(href, ':')[0]}: URL`, "put the worker's code in a file of the project and pass its path or file: URL");
     if (!writable.length) return;
     const file = url ? FileURLToPath(url) : pathResolve(String(filename));
     if (inWritable(file, writable)) refuse(`a worker from a writable directory (${canonical(file)})`, 'move the worker file out of the folders in allow.write: the app may not run code it can write', SEE.policy);
@@ -182,6 +191,8 @@ export function guardWorkers({ mode = 'enforce', log = null, preloaded = false }
       // without lootless-start's preload in the worker, the egress guard comes in with its entry (src/egress.js)
       const egress = preloaded ? null : carried();
       if (egress) egress.withEntry(opts);
+      if (opts.env !== null && typeof opts.env === 'object') ObjectFreeze(opts.env);
+      ObjectFreeze(opts);
     }
     return [what, opts];
   }, { fixed: true });
