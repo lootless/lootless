@@ -188,9 +188,14 @@ test('[audit] wasm tier: a request that waits for the broker is not taken for on
   }
 });
 
-test('[audit] the launcher keeps signals inside the sandbox', () => {
-  const c = readFileSync(new URL('../deploy/sandbox/nosocket.c', import.meta.url), 'utf8');
-  for (const nr of ['kill', 'tgkill', 'tkill', 'rt_sigqueueinfo', 'rt_tgsigqueueinfo', 'pidfd_open', 'pidfd_send_signal', 'ptrace', 'process_vm_readv', 'process_vm_writev']) assert.match(c, new RegExp(`__NR_${nr}\\b`), nr);
+// what the filter does is seen where it runs: test/os/launcher.sh, whose probe tries each call by itself
+test('[audit] every call the launcher denies is tried by its probe', () => {
+  const read = (p) => readFileSync(new URL(p, import.meta.url), 'utf8');
+  const names = (text, macro) => [...text.matchAll(new RegExp(`^ *(?:${macro})\\(__NR_(\\w+), *(\\w+)`, 'gm'))].map((m) => `${m[1]} ${m[2]}`).sort();
+  const denied = names(read('../deploy/sandbox/nosocket.c'), 'DENY|DENY_COMMAND');
+  assert.deepEqual(names(read('./os/launcher-probe.c'), 'TRY|TRY_COMMAND'), denied);
+  assert.ok(denied.length >= 39);
+  for (const nr of ['kill', 'tgkill']) assert.match(read('../deploy/sandbox/nosocket.c'), new RegExp(`SELF_ONLY\\(__NR_${nr}, self\\)`));
 });
 
 describe('[audit] isolation, second round', () => {

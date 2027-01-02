@@ -46,6 +46,7 @@ import { LOCK_FILE, SOURCES_DIR, readLock, lockText, hashCanonical, sourceText }
 import { GATE_MODES } from '../src/start-gate.js';
 import { nodeMessages } from '../src/node-version.js';
 import { nodeFlags, pathForms, policyNeeds, dropPermissionOptions, sqliteSwitch } from '../src/node-flags.js';
+import { fixPreloads } from '../src/fix-preloads.js';
 import { propose } from '../src/learn-proposal.js';
 
 const FLAGS = new Set(['--allow-child-process', '--allow-worker', '--allow-addons', '--allow-code-generation', '--allow-proto', '--allow-sqlite']);
@@ -175,6 +176,8 @@ if (!needs.sqlite && !sqliteSwitch()) process.stderr.write(`[lootless-start] Nod
 // packages named in allow.codeGeneration get a realm where strings may become code; the rest keeps V8's refusal).
 // Either way, V8's refusal of strings as code gets a message that names the package and the fix
 // (src/codegen-refusal.js, alone without a policy: it loads in a few milliseconds)
+// (the --require modules come in between, below)
+const first = flags.length;
 flags.push(`--import=${new URL(policy ? '../src/preload.js' : '../src/codegen-refusal.js', import.meta.url).href}`);
 
 // NODE_OPTIONS reaches the child too: permission options there would widen what the flags above grant
@@ -191,6 +194,15 @@ env.LOOTLESS_PRELOAD = '1';
 // then does nothing, and says so)
 for (const k of Object.keys(env)) if (/^NODE_COMPILE_CACHE$/i.test(k)) delete env[k];
 env.NODE_DISABLE_COMPILE_CACHE = '1';
+// Node's own debug output prints what Node works with, and printing an object can run code of the app's: options that
+// were checked would be in its hands before Node reads them. A worker or a forked process cannot turn it on either.
+if (!learn) {
+  for (const k of Object.keys(env)) {
+    if (!/^NODE_DEBUG$/i.test(k)) continue;
+    if (env[k]) process.stderr.write('[lootless-start] ignoring NODE_DEBUG: it hands objects of Node to code of the app\n');
+    delete env[k];
+  }
+}
 delete env.LOOTLESS_CODEGEN;
 delete env.LOOTLESS_CODEGEN_FD;
 delete env.LOOTLESS_CODEGEN_KEY;
@@ -204,6 +216,12 @@ if (codegen === 'record') {
   env.LOOTLESS_CODEGEN_KEY = recordKey;
 }
 if (dropPermissionOptions(env)) process.stderr.write('[lootless-start] ignoring permission options in NODE_OPTIONS\n');
+// before the --require modules of NODE_OPTIONS, nothing loads from the folders the app may write; after them, a worker is
+// held to starting from a file before anything of it runs (--import is not run for one from a string)
+const source = (name) => `--require=${fileURLToPath(new URL(`../src/${name}`, import.meta.url))}`;
+const starts = !learn && (needs.worker || needs.childProcess);
+const requires = await fixPreloads(env, process.cwd(), { takeRequires: starts });
+if (starts) flags.splice(first, 0, source('worker-start.cjs'), ...requires, source('worker-file.cjs'));
 
 // --learn: none of the flags above; src/learn.js notes what the app uses, on the same kind of keyed pipe
 if (learn) {

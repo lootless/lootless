@@ -112,6 +112,7 @@ const ObjectGetPrototypeOf = Object.getPrototypeOf;
 const ObjectSetPrototypeOf = Object.setPrototypeOf;
 const ObjectGetOwnPropertyNames = Object.getOwnPropertyNames;
 const ObjectKeys = Object.keys;
+const ObjectPreventExtensions = Object.preventExtensions;
 const JSONStringify = JSON.stringify;
 const ArrayIsArray = Array.isArray;
 const ReflectConstruct = Reflect.construct;
@@ -203,7 +204,7 @@ function arrayOf(length, at) {
   for (let i = 0; i < length; i++) ReflectDefineProperty(out, i, { value: at(i), writable: true, enumerable: true, configurable: true });
   return out;
 }
-return { ObjectDefineProperty, ObjectFreeze, ObjectGetPrototypeOf, ObjectSetPrototypeOf, ObjectGetOwnPropertyNames, ObjectKeys, JSONStringify, ArrayIsArray, ReflectConstruct, JSONParse, SymbolFor, ErrorCaptureStackTrace, MainError, ReflectDeleteProperty, FsRealpathSync, FsRealpathSyncNative, FsReadFileSync, FsWriteSync, FileURLToPath, StringPrototypeCharCodeAt, StringPrototypeEndsWith, StringPrototypeIncludes, StringPrototypeIndexOf, StringPrototypeSlice, StringPrototypeToLowerCase, StringPrototypeStartsWith, RegExpPrototypeExec, ArrayPrototypeJoin, ArrayPrototypeSome, ArrayPrototypeIncludes, MapPrototypeGet, MapPrototypeSet, MapPrototypeHas, MapPrototypeDelete, SetPrototypeHas, SetPrototypeAdd, WeakMapPrototypeGet, WeakMapPrototypeSet, WeakMapPrototypeHas, BufferPrototypeToString, TextDecoderPrototypeDecode, SafeMap, SafeSet, SafeWeakMap, SafeTextDecoder, StringPrototypeSplit, StringPrototypeReplaceAll, arrayOf, ReflectApply, ReflectDefineProperty, ReflectGetOwnPropertyDescriptor, ReflectOwnKeys };
+return { ObjectDefineProperty, ObjectFreeze, ObjectGetPrototypeOf, ObjectSetPrototypeOf, ObjectGetOwnPropertyNames, ObjectKeys, ObjectPreventExtensions, JSONStringify, ArrayIsArray, ReflectConstruct, JSONParse, SymbolFor, ErrorCaptureStackTrace, MainError, ReflectDeleteProperty, FsRealpathSync, FsRealpathSyncNative, FsReadFileSync, FsWriteSync, FileURLToPath, StringPrototypeCharCodeAt, StringPrototypeEndsWith, StringPrototypeIncludes, StringPrototypeIndexOf, StringPrototypeSlice, StringPrototypeToLowerCase, StringPrototypeStartsWith, RegExpPrototypeExec, ArrayPrototypeJoin, ArrayPrototypeSome, ArrayPrototypeIncludes, MapPrototypeGet, MapPrototypeSet, MapPrototypeHas, MapPrototypeDelete, SetPrototypeHas, SetPrototypeAdd, WeakMapPrototypeGet, WeakMapPrototypeSet, WeakMapPrototypeHas, BufferPrototypeToString, TextDecoderPrototypeDecode, SafeMap, SafeSet, SafeWeakMap, SafeTextDecoder, StringPrototypeSplit, StringPrototypeReplaceAll, arrayOf, ReflectApply, ReflectDefineProperty, ReflectGetOwnPropertyDescriptor, ReflectOwnKeys };
 })();
 
 // ---- src/paths.js
@@ -233,19 +234,27 @@ const $worker_guard = (() => {
 //
 // A worker's code is also a file, as an app's other modules are: not a string (eval: true), not a data: or http: URL,
 // and not a file in a directory the app may write. The options are copied once and the copy is checked and passed on,
-// so an option read twice (a getter) cannot say one thing to the check and another to Node. Installed from the app's
+// so an option read twice (a getter) cannot say one thing to the check and another to Node; what is passed on is frozen,
+// with the file as a string, since Node can hand it to code of the app before it reads it. The worker sees to it as well
+// that it starts from a file (src/worker-file.cjs). Installed from the app's
 // first line by src/preload.js (with a policy that allows workers) and src/codegen-refusal.js (--allow-worker), and
 // by lockdown at listen(). Applies to Worker as imported later and to named imports (synced); a reference taken
 // before keeps the original.
 const { leaves } = $paths;
-const { ArrayPrototypeSome, ObjectFreeze, ObjectGetPrototypeOf, ObjectSetPrototypeOf, ReflectGetOwnPropertyDescriptor, SymbolFor, FileURLToPath, FsRealpathSyncNative, ObjectDefineProperty, ReflectApply, ReflectConstruct, ReflectOwnKeys, StringPrototypeSlice, StringPrototypeSplit, RegExpPrototypeExec } = $primordials_core;
+const { ArrayPrototypeSome, ObjectFreeze, ObjectGetPrototypeOf, ObjectPreventExtensions, ObjectSetPrototypeOf, ReflectGetOwnPropertyDescriptor, SymbolFor, FileURLToPath, FsRealpathSyncNative, ObjectDefineProperty, ReflectApply, ReflectConstruct, ReflectOwnKeys, StringPrototypeSlice, StringPrototypeSplit, StringPrototypeStartsWith, RegExpPrototypeExec } = $primordials_core;
 const { withHint, SEE } = $hints;
 
 const workerThreads = process.getBuiltinModule('node:worker_threads');
 const nodeModule = process.getBuiltinModule('node:module');
 const path = process.getBuiltinModule('node:path');
 const URLCtor = URL;
-const hrefOf = Object.getOwnPropertyDescriptor(URL.prototype, 'href').get;
+const hrefGetter = Object.getOwnPropertyDescriptor(URL.prototype, 'href').get;
+/** The href of a URL, whatever the app made of URL.prototype. */
+const hrefOf = (url) => ReflectApply(hrefGetter, url, []);
+/** Adds to the end of a list by definition: an assignment would ask a setter on Array.prototype. */
+const append = (list, value) => ObjectDefineProperty(list, list.length, { value, writable: true, enumerable: true, configurable: true });
+const EventEmitter = process.getBuiltinModule('node:events');
+const ObjectPrototype = Object.prototype;
 const pathRelative = path.relative;
 const pathResolve = path.resolve;
 const DELIMITER = path.delimiter;
@@ -253,9 +262,9 @@ const DELIMITER = path.delimiter;
 // what lootless-start gave this thread, before any app code ran (a worker's own copy comes from its parent's guard)
 const LAUNCH = Object.freeze({ policy: process.env.LOOTLESS_POLICY || '', writable: process.env.LOOTLESS_WRITABLE || '', nodeOptions: process.env.NODE_OPTIONS || '', gate: process.env.LOOTLESS_GATE || '', started: process.permission !== undefined });
 // Under lootless-start, NODE_OPTIONS too: Node reads a worker's from its env, and --import data:... or --require there
-// is code from a string, or from a folder the app may write, before the worker's first guard. And the compile cache
-// (see bin/lootless-start.js).
-const FIXED_ENV = LAUNCH.started ? /^(LOOTLESS_|NODE_OPTIONS$|NODE_(DISABLE_)?COMPILE_CACHE$)/i : /^LOOTLESS_/i;
+// is code from a string, or from a folder the app may write, before the worker's first guard. And the compile cache and
+// NODE_DEBUG (see bin/lootless-start.js).
+const FIXED_ENV = LAUNCH.started ? /^(LOOTLESS_|NODE_OPTIONS$|NODE_DEBUG$|NODE_(DISABLE_)?COMPILE_CACHE$)/i : /^LOOTLESS_/i;
 // Names that say what native code the process starts with, taken from the launch as well: a file in a folder the app may
 // write is one of them.
 const NATIVE_ENV = /^(LD_|DYLD_|OPENSSL_(CONF|MODULES|ENGINES)$|GCONV_PATH$)/i;
@@ -274,10 +283,28 @@ const inside = (p, d) => {
   const rel = pathRelative(d, p);
   return rel === '' || !leaves(rel);
 };
+// what Node reads of a worker's options
+const OPTIONS = ['argv', 'env', 'eval', 'execArgv', 'name', 'resourceLimits', 'stderr', 'stdin', 'stdout', 'trackUnmanagedFds', 'transferList', 'workerData'];
+/**
+ * A worker's options as one plain copy, whatever was given: each read once, and none from Object.prototype, which Node
+ * would ask again. Node reads a function's properties as an object's, and nothing of any other value.
+ */
+function copyOptions(options) {
+  const out = ObjectSetPrototypeOf({}, null);
+  if (options === null || (typeof options !== 'object' && typeof options !== 'function')) return out;
+  const own = ReflectOwnKeys(options);
+  for (let i = 0; i < own.length; i++) out[own[i]] = options[own[i]];
+  // inherited ones (a class's getters, Object.create(defaults)), by the names Node knows
+  for (let from = ObjectGetPrototypeOf(options); from !== null && from !== ObjectPrototype; from = ObjectGetPrototypeOf(from)) {
+    for (let i = 0; i < OPTIONS.length; i++) if (!(OPTIONS[i] in out) && ReflectGetOwnPropertyDescriptor(from, OPTIONS[i])) out[OPTIONS[i]] = options[OPTIONS[i]];
+  }
+  if (out.execArgv === null) out.execArgv = undefined; // the same to Node
+  return out;
+}
 /** The folders the app may write, canonical. */
 function writableDirs() {
   const out = [];
-  for (const p of StringPrototypeSplit(LAUNCH.writable, DELIMITER)) if (p) out[out.length] = canonical(p);
+  for (const p of StringPrototypeSplit(LAUNCH.writable, DELIMITER)) if (p) append(out, canonical(p));
   return out;
 }
 /** Whether a file is in a folder the app may write. */
@@ -317,7 +344,10 @@ function launchEnvironment(source) {
     // the environment is a list of name=value: a name that holds "=" sets another one. And __proto__ would give out names of its own
     if (typeof k !== 'string' || RegExpPrototypeExec(/[=\0]|^__proto__$/, k) || RegExpPrototypeExec(FIXED_ENV, k)) continue;
     if (LAUNCH.started && RegExpPrototypeExec(NATIVE_ENV, k)) continue;
-    out[k] = source[k];
+    if (!ReflectGetOwnPropertyDescriptor(source, k)?.enumerable) continue; // as Node
+    // as the text Node would make of it
+    const value = source[k];
+    out[k] = value === undefined ? value : `${value}`;
   }
   if (LAUNCH.started) {
     for (let i = 0; i < NATIVE.length; i++) out[NATIVE[i][0]] = NATIVE[i][1];
@@ -342,21 +372,18 @@ function guardWorkers({ mode = 'enforce', log = null, preloaded = false } = {}) 
     log?.(withHint(`[lootless] lockdown (report mode): ${what}; this is refused in production`, fix, see));
   };
   const writable = writableDirs();
-  // what the worker will load, as a string or a fresh URL: checked, then handed to Worker as checked. Anything else
+  // what the worker will load, as a string (a fresh URL when it is not a file's): checked, then handed to Worker as
+  // checked. Anything else
   // (an object with href and protocol, which Worker also takes as a URL) is refused.
   const target = (filename) => {
     if (typeof filename === 'string') return filename;
-    if (filename instanceof URLCtor) return new URLCtor(ReflectApply(hrefOf, filename, []));
+    if (filename instanceof URLCtor) {
+      const href = hrefOf(filename);
+      return StringPrototypeStartsWith(href, 'file:') ? FileURLToPath(href) : new URLCtor(href);
+    }
+    if (filename === null || (typeof filename !== 'object' && typeof filename !== 'function')) return filename; // Node's own error
     refuse('a worker from an object that is not a URL or a path', "new Worker(new URL('./worker.js', import.meta.url)), or a path string");
     return filename;
-  };
-  // the options as one plain copy: each read once
-  const copy = (options) => {
-    if (options === undefined || options === null) return {};
-    if (typeof options !== 'object') return options;
-    const out = {};
-    for (const k of ReflectOwnKeys(options)) out[k] = options[k];
-    return out;
   };
   const check = (filename, options) => {
     if (options.eval) refuse('a worker from a string (eval: true)', "put the worker's code in a file and pass its path or file: URL");
@@ -369,12 +396,15 @@ function guardWorkers({ mode = 'enforce', log = null, preloaded = false } = {}) 
         url = new URLCtor(filename);
       } catch {}
     }
-    if (url && url.protocol !== 'file:') return refuse(`a worker from a ${url.protocol} URL`, "put the worker's code in a file of the project and pass its path or file: URL");
+    const href = url && hrefOf(url);
+    if (url && !StringPrototypeStartsWith(href, 'file:')) return refuse(`a worker from a ${StringPrototypeSplit(href, ':')[0]}: URL`, "put the worker's code in a file of the project and pass its path or file: URL");
     if (!writable.length) return;
     const file = url ? FileURLToPath(url) : pathResolve(String(filename));
     if (inWritable(file, writable)) refuse(`a worker from a writable directory (${canonical(file)})`, 'move the worker file out of the folders in allow.write: the app may not run code it can write', SEE.policy);
   };
   const environment = (env) => {
+    // Node's own refusal, which it would not come to: what it gets is always an object
+    if (env !== undefined && env !== null && typeof env !== 'object') throw ObjectDefineProperty(new TypeError('The "options.env" property must be of type object or one of undefined, null, or worker_threads.SHARE_ENV'), 'code', { value: 'ERR_INVALID_ARG_TYPE', writable: true, enumerable: true, configurable: true });
     const out = launchEnvironment(env === undefined || env === null ? process.env : env);
     const egress = carried();
     if (egress) out.LOOTLESS_EGRESS = typeof egress.options === 'function' ? egress.options() : egress.options;
@@ -382,16 +412,15 @@ function guardWorkers({ mode = 'enforce', log = null, preloaded = false } = {}) 
   };
   const Worker = replaceWorker((filename, options) => {
     const what = target(filename);
-    const opts = copy(options);
-    if (opts !== null && typeof opts === 'object') {
-      check(what, opts);
-      opts.env = environment(opts.env);
-      // without lootless-start's preload in the worker, the egress guard comes in with its entry (src/egress.js)
-      const egress = preloaded ? null : carried();
-      if (egress) egress.withEntry(opts);
-    }
-    return [what, opts];
-  }, { fixed: true });
+    const opts = copyOptions(options);
+    check(what, opts);
+    opts.env = environment(opts.env);
+    // without lootless-start's preload in the worker, the egress guard comes in with its entry (src/egress.js)
+    const egress = preloaded ? null : carried();
+    if (egress) egress.withEntry(opts);
+    ObjectFreeze(opts.env);
+    return [what, ObjectFreeze(opts)];
+  }, { fixed: true, only: preloaded });
   define(Worker, TAMED, true);
   nodeModule.syncBuiltinESMExports();
 }
@@ -399,23 +428,45 @@ function guardWorkers({ mode = 'enforce', log = null, preloaded = false } = {}) 
 /**
  * worker_threads.Worker replaced by one that hands Node the arguments prepare(filename, options) returns. Not a
  * subclass: the class it replaces would be its prototype, and the constructor of every worker's, for the asking.
+ * With `only`, Node's own class starts nothing for anyone else who comes by it (the worker Node keeps for
+ * module.register() is of a class that extends it): its super() is a class that asks who called.
  */
-function replaceWorker(prepare, { fixed }) {
+function replaceWorker(prepare, { fixed, only = false }) {
   const Original = workerThreads.Worker;
+  let ours = false;
   const Worker = function (filename, options) {
     if (!new.target) throw new TypeError("Class constructor Worker cannot be invoked without 'new'");
-    return ReflectConstruct(Original, prepare(filename, options), new.target);
+    const args = prepare(filename, options);
+    try {
+      ours = true;
+      return ReflectConstruct(Original, args, new.target);
+    } finally {
+      ours = false;
+    }
   };
   ObjectSetPrototypeOf(Worker, ObjectGetPrototypeOf(Original));
   ObjectDefineProperty(Worker, 'name', { value: 'Worker', writable: false, configurable: true, enumerable: false });
   ObjectDefineProperty(Worker, 'length', { value: Original.length, writable: false, configurable: true, enumerable: false });
   ObjectDefineProperty(Worker, 'prototype', { value: Original.prototype, writable: false, configurable: false, enumerable: false });
   ObjectDefineProperty(Original.prototype, 'constructor', { value: Worker, writable: !fixed, configurable: !fixed, enumerable: false });
+  if (only) {
+    // a class with a parent, so that nothing of new.target is read before this runs; Node calls super() before it looks
+    // at what it was given, and module hooks, whose worker starts this way too, are registered before this or not at all
+    class Only extends EventEmitter {
+      constructor() {
+        if (!ours) throw refusal("a worker made with Node's own class, past the guard", "new Worker(...) from node:worker_threads", SEE.policy);
+        ours = false;
+        super();
+      }
+    }
+    ObjectSetPrototypeOf(Original, Only);
+    ObjectPreventExtensions(Original); // its prototype stays
+  }
   // enumerable, as Node's own: an ES module facade made after this (import { Worker }) exports enumerable keys only
   ObjectDefineProperty(workerThreads, 'Worker', { value: Worker, writable: false, configurable: !fixed, enumerable: true });
   return Worker;
 }
-return { LAUNCH, writableDirs, inWritable, workersGuarded, carryEgress, launchEnvironment, guardWorkers, replaceWorker };
+return { hrefOf, append, LAUNCH, copyOptions, writableDirs, inWritable, workersGuarded, carryEgress, launchEnvironment, guardWorkers, replaceWorker };
 })();
 
 // ---- src/egress-guard.js
@@ -428,7 +479,8 @@ const $egress_guard = (() => {
 // stay in the forms the generator reads.
 const { withHint, SEE, FIX_LINE } = $hints;
 const { parseEgressEntry } = $egress_entry;
-const { carryEgress, replaceWorker, workersGuarded } = $worker_guard;
+const { ReflectApply } = $primordials_core;
+const { carryEgress, copyOptions, replaceWorker, workersGuarded } = $worker_guard;
 const net = process.getBuiltinModule('node:net');
 const dns = process.getBuiltinModule('node:dns');
 const dgram = process.getBuiltinModule('node:dgram');
@@ -689,13 +741,13 @@ function install({ allow, allowMetadata, mode, log, onRefused, policyFile, takeO
       // refuses (no port, a bad port, a host with a NUL, a lookup that is not a function) goes to Node as it is, so it
       // throws what it throws. Node's own net tests run against this guard (test/node-conformance).
       const normalized = Array.isArray(args[0]) ? args[0] : null;
-      if (!normalized && args.length === 0) return connect.apply(this, args);
+      if (!normalized && args.length === 0) return ReflectApply(connect, this, args);
       let options = normalized ? normalized[0] : args[0];
       let rest = null;
       if (options === null || typeof options !== 'object') {
         // connect(port[, host][, cb]) or connect(path[, cb])
         // a pipe or socket path, by net's own rule (isPipeName): '0x50', ' 80', or '8e1' are TCP ports
-        if (typeof options === 'string' && !(Number(options) >= 0)) return connect.apply(this, args);
+        if (typeof options === 'string' && !(Number(options) >= 0)) return ReflectApply(connect, this, args);
         const last = args[args.length - 1];
         options = { port: options, ...(args.length > 1 && typeof args[1] === 'string' ? { host: args[1] } : {}) };
         rest = typeof last === 'function' ? [last] : [];
@@ -703,10 +755,10 @@ function install({ allow, allowMetadata, mode, log, onRefused, policyFile, takeO
       // read once: a getter could name one host to the check and another to Node
       options = { ...options };
       // a pipe or Unix socket, by the same test net uses (http agents pass path: null for TCP)
-      if (options.path) return connect.apply(this, args);
+      if (options.path) return ReflectApply(connect, this, args);
       const validPort = (p) => (typeof p === 'number' || (typeof p === 'string' && p.trim().length > 0)) && +p === +p >>> 0 && +p <= 0xffff;
       if (options.port === undefined || !validPort(options.port) || (options.host != null && options.host !== '' && (typeof options.host !== 'string' || options.host.includes('\u0000'))) || (options.lookup !== undefined && typeof options.lookup !== 'function')) {
-        return connect.apply(this, args);
+        return ReflectApply(connect, this, args);
       }
       const host = options.host || 'localhost';
       const port = Number(options.port);
@@ -746,9 +798,9 @@ function install({ allow, allowMetadata, mode, log, onRefused, policyFile, takeO
         const copy = normalized.slice();
         for (const sym of Object.getOwnPropertySymbols(normalized)) copy[sym] = normalized[sym];
         copy[0] = guarded;
-        return connect.call(this, copy, ...args.slice(1));
+        return ReflectApply(connect, this, [copy, ...args.slice(1)]);
       }
-      return connect.call(this, guarded, ...(rest ?? args.slice(1)));
+      return ReflectApply(connect, this, [guarded, ...(rest ?? args.slice(1))]);
     },
     // before the app, left open for a tracing tool that wraps sockets as the app loads; the handle's check holds either way
     writable: takeOver,
@@ -757,7 +809,10 @@ function install({ allow, allowMetadata, mode, log, onRefused, policyFile, takeO
   });
   guardUdp(policy, refuse, pass, allowed);
   state = wanted;
-  const carried = () => JSON.stringify({ allow: allow ?? null, allowMetadata, mode, policy: Boolean(policyFile) });
+  // as text now, for either mode: the app may have changed JSON.stringify by the time it starts a worker
+  const carriedAs = (m) => JSON.stringify({ allow: allow ?? null, allowMetadata, mode: m, policy: Boolean(policyFile) });
+  const [enforced, reported] = [carriedAs('enforce'), carriedAs('report')];
+  const carried = () => (mode === 'report' ? reported : enforced);
   carryToWorkers(carried, () => mode, (line) => safely(log, line));
   if (!takeOver) return;
   let adopted = false;
@@ -788,7 +843,7 @@ const refusedCode = () => [...getSystemErrorMap()].find(([, [name]]) => name ===
 function guardHandle(connect, allowed) {
   const socket = new net.Socket();
   socket.on('error', () => {});
-  Reflect.apply(connect, socket, [{ host: '127.0.0.1', port: 9 }]);
+  ReflectApply(connect, socket, [{ host: '127.0.0.1', port: 9 }]);
   const proto = socket._handle && Object.getPrototypeOf(socket._handle);
   socket.destroy();
   const refused = refusedCode();
@@ -801,7 +856,7 @@ function guardHandle(connect, allowed) {
         const at = Number(port);
         const owner = Object.getOwnPropertySymbols(this).find((s) => s.description === 'owner_symbol');
         const host = owner && this[owner]?._host;
-        return allowed(to, at, typeof host === 'string' ? host : null) ? Reflect.apply(original, this, [req, to, at, ...rest]) : refused;
+        return allowed(to, at, typeof host === 'string' ? host : null) ? ReflectApply(original, this, [req, to, at, ...rest]) : refused;
       },
       writable: false,
       configurable: false,
@@ -850,12 +905,7 @@ function carryToWorkers(carried, modeNow, log) {
   if (workersGuarded()) return;
   // not fixed: lockdown's worker guard (at listen(), right after this) wraps it and fixes it in place
   replaceWorker((filename, options) => {
-    let opts = options;
-    if (opts !== null && typeof opts === 'object') {
-      opts = {};
-      for (const k of Reflect.ownKeys(options)) opts[k] = options[k];
-    } else if (opts === undefined || opts === null) opts = {};
-    return [filename, typeof opts === 'object' ? withEntry(opts) : opts];
+    return [filename, withEntry(copyOptions(options))];
   }, { fixed: false });
   nodeModule.syncBuiltinESMExports();
 }
@@ -905,7 +955,7 @@ function guardUdp(policy, refuse, pass, allowed) {
   const originalCreate = dgram.createSocket;
   Object.defineProperty(dgram, 'createSocket', {
     value: function createSocket(type, listener) {
-      const socket = Reflect.apply(originalCreate, dgram, [type, listener]);
+      const socket = ReflectApply(originalCreate, dgram, [type, listener]);
       if (type && typeof type === 'object' && typeof type.lookup === 'function') lookups.set(socket, type.lookup);
       return socket;
     },
@@ -945,7 +995,7 @@ function guardUdp(policy, refuse, pass, allowed) {
   Object.defineProperty(proto, 'close', {
     value: function close(...args) {
       closed.add(this);
-      return Reflect.apply(originalClose, this, args);
+      return ReflectApply(originalClose, this, args);
     },
     writable: false,
     configurable: false,
@@ -988,7 +1038,7 @@ function guardUdp(policy, refuse, pass, allowed) {
   Object.defineProperty(proto, 'send', {
     value: function send(...args) {
       // a connected socket's send (any form) goes where connect() went, which was checked
-      if (connected(this)) return Reflect.apply(originalSend, this, args);
+      if (connected(this)) return ReflectApply(originalSend, this, args);
       // the two forms Node accepts, told apart as Node does: (msg, offset, length, port, address, cb) or (msg, port, address, cb)
       const [, , , port, address] = args;
       const long = Boolean(address || (port && typeof port !== 'function'));
@@ -996,11 +1046,11 @@ function guardUdp(policy, refuse, pass, allowed) {
       let addressAt = long ? 4 : 2;
       if (typeof args[addressAt] === 'function') addressAt = -1; // (msg, port, cb): no address, the loopback
       const addr = addressAt === -1 ? undefined : args[addressAt];
-      if (!message(args[0], args[1], args[2], long) || !validPort(args[portAt]) || (addr !== undefined && addr !== null && typeof addr !== 'string') || closed.has(this)) return Reflect.apply(originalSend, this, args);
+      if (!message(args[0], args[1], args[2], long) || !validPort(args[portAt]) || (addr !== undefined && addr !== null && typeof addr !== 'string') || closed.has(this)) return ReflectApply(originalSend, this, args);
       const cb = args.find((a, i) => i > portAt && typeof a === 'function');
       return check(this, args[portAt], addr, (err) => deliver(this, cb, err), (checked) => {
         if (addressAt !== -1 && checked !== undefined) args[addressAt] = checked;
-        Reflect.apply(originalSend, this, args);
+        ReflectApply(originalSend, this, args);
       });
     },
     writable: false,
@@ -1011,7 +1061,7 @@ function guardUdp(policy, refuse, pass, allowed) {
     value: function connect(port, address, callback) {
       const cb = typeof address === 'function' ? address : callback;
       const addr = typeof address === 'function' ? undefined : address;
-      if (!validPort(port) || connected(this) || (addr !== undefined && addr !== null && typeof addr !== 'string') || closed.has(this)) return Reflect.apply(originalConnect, this, [port, address, callback].filter((a) => a !== undefined));
+      if (!validPort(port) || connected(this) || (addr !== undefined && addr !== null && typeof addr !== 'string') || closed.has(this)) return ReflectApply(originalConnect, this, [port, address, callback].filter((a) => a !== undefined));
       // Node marks the socket as connecting at once: a second connect while a name is looked up throws, as it would
       if (connecting.has(this)) throw Object.assign(new Error('Already connected'), { code: 'ERR_SOCKET_DGRAM_IS_CONNECTED' });
       connecting.add(this);
@@ -1027,7 +1077,7 @@ function guardUdp(policy, refuse, pass, allowed) {
         },
         (checked) => {
           done();
-          Reflect.apply(originalConnect, this, [port, checked ?? addr, cb].filter((a) => a !== undefined));
+          ReflectApply(originalConnect, this, [port, checked ?? addr, cb].filter((a) => a !== undefined));
         },
       );
     },
@@ -1056,7 +1106,7 @@ function guardUdpHandle(allowed) {
       fix(name, function (address, port) {
         const to = String(address);
         const at = Number(port);
-        return allowed(to, at, null) ? Reflect.apply(original, this, [to, at]) : refused;
+        return allowed(to, at, null) ? ReflectApply(original, this, [to, at]) : refused;
       });
     } else {
       // (req, list, count, port, address, callback), or (req, list, count, callback) on a connected socket
@@ -1066,7 +1116,7 @@ function guardUdpHandle(allowed) {
           args[4] = String(args[4]);
           if (!allowed(args[4], args[3], null)) return refused;
         }
-        return Reflect.apply(original, this, args);
+        return ReflectApply(original, this, args);
       });
     }
   }

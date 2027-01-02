@@ -9,8 +9,10 @@
 //
 // spawn and exec start any program: what allow.childProcess grants, and under none of these limits (docs/LOCKDOWN.md).
 import {
+  ArrayIsArray,
   ArrayPrototypeIncludes,
   ErrorCaptureStackTrace,
+  FileURLToPath,
   ObjectDefineProperty,
   ObjectSetPrototypeOf,
   ReflectApply,
@@ -18,12 +20,20 @@ import {
   SafeTextDecoder,
   TextDecoderPrototypeDecode,
 } from './primordials-core.js';
-import { launchEnvironment } from './worker-guard.js';
+import { append, hrefOf, launchEnvironment } from './worker-guard.js';
 import { withHint, SEE } from './hints.js';
 
 const URLCtor = URL;
+const isView = ArrayBuffer.isView;
+// what lootless-start gave, which ends with its own --import: in a worker, the list may have grown since
+const LAST = [`--import=${new URLCtor('./preload.js', import.meta.url).href}`, `--import=${new URLCtor('./codegen-refusal.js', import.meta.url).href}`];
 const LAUNCH_ARGS = [];
-for (let i = 0; i < process.execArgv.length; i++) LAUNCH_ARGS[i] = process.execArgv[i];
+for (let i = 0; i < process.execArgv.length; i++) {
+  LAUNCH_ARGS[i] = process.execArgv[i];
+  if (ArrayPrototypeIncludes(LAST, LAUNCH_ARGS[i])) break;
+}
+// what Node's fork takes (and node:cluster passes); anything else a caller adds says nothing to it
+const OPTIONS = ['cwd', 'detached', 'env', 'execPath', 'execArgv', 'gid', 'uid', 'serialization', 'signal', 'killSignal', 'silent', 'stdio', 'timeout', 'argv0', 'windowsHide', 'windowsVerbatimArguments'];
 // memory, stack, warnings, and what node:cluster adds itself: nothing that names code or a file
 const TUNING = /^--(?:max[-_]old[-_]space[-_]size(?:[-_]percentage)?|max[-_]semi[-_]space[-_]size|stack[-_]size|stack-trace-limit|max-http-header-size|dns-result-order|unhandled-rejections|inspect-port|title)=[^\0]*$|^--(?:no-warnings|no-deprecation|trace-warnings|trace-deprecation|trace-uncaught|enable-source-maps|expose[-_]gc|preserve-symlinks)$/;
 
@@ -45,27 +55,29 @@ export function guardFork() {
       // the argument forms Node takes: (file), (file, args), (file, options), (file, args, options)
       let list = args;
       let given = options;
-      if (args !== null && typeof args === 'object' && !Array.isArray(args)) {
+      if (args !== null && typeof args === 'object' && !ArrayIsArray(args)) {
         given = args;
         list = [];
       }
-      if (given !== undefined && given !== null && (typeof given !== 'object' || Array.isArray(given))) return ReflectApply(original, childProcess, [modulePath, list, given]); // Node's own error
+      if (given !== undefined && given !== null && (typeof given !== 'object' || ArrayIsArray(given))) return ReflectApply(original, childProcess, [modulePath, list, given]); // Node's own error
       // it goes on the command line where the file is: "-e" there makes the next argument code
       let file = modulePath;
-      if (modulePath instanceof URLCtor) file = new URLCtor(`${modulePath.href}`);
-      else if (ArrayBuffer.isView(modulePath)) file = TextDecoderPrototypeDecode(new SafeTextDecoder(), modulePath);
+      if (modulePath instanceof URLCtor) file = FileURLToPath(hrefOf(modulePath)); // the path Node would make of it
+      else if (isView(modulePath)) file = TextDecoderPrototypeDecode(new SafeTextDecoder(), modulePath);
       else if (typeof modulePath !== 'string') throw ObjectDefineProperty(new TypeError('The "modulePath" argument must be of type string or an instance of Buffer or URL'), 'code', { value: 'ERR_INVALID_ARG_TYPE', writable: true, enumerable: true, configurable: true });
       if (typeof file === 'string' && file[0] === '-') throw refused('forking an option in place of a file', "pass the file's path: ./worker.js", fork_);
-      const opts = ObjectSetPrototypeOf({ ...given }, null); // each option read once, and none from Object.prototype
+      const copy = ObjectSetPrototypeOf({ ...given }, null); // each option read once, and none from Object.prototype
+      const opts = ObjectSetPrototypeOf({}, null);
+      for (let i = 0; i < OPTIONS.length; i++) if (copy[OPTIONS[i]] !== undefined) opts[OPTIONS[i]] = copy[OPTIONS[i]];
       const execArgv = [];
-      for (let i = 0; i < LAUNCH_ARGS.length; i++) execArgv[i] = LAUNCH_ARGS[i];
+      for (let i = 0; i < LAUNCH_ARGS.length; i++) append(execArgv, LAUNCH_ARGS[i]);
       if (opts.execArgv) {
-        const own = [...opts.execArgv];
-        for (let i = 0; i < own.length; i++) {
-          const a = own[i];
+        if (!ArrayIsArray(opts.execArgv)) throw refused('fork with execArgv that is not an array', "execArgv: ['--max-old-space-size=512']", fork_);
+        for (let i = 0; i < opts.execArgv.length; i++) {
+          const a = opts.execArgv[i]; // read once
           if (ArrayPrototypeIncludes(LAUNCH_ARGS, a)) continue;
           if (typeof a !== 'string' || !RegExpPrototypeExec(TUNING, a)) throw refused(`fork with the option ${JSON.stringify(String(a)).slice(0, 100)}`, 'a forked process gets the options of this one; memory limits and the like are passed on (--max-old-space-size=512), written with =. What a loader needs goes in NODE_OPTIONS before lootless-start', fork_);
-          execArgv[execArgv.length] = a;
+          append(execArgv, a);
         }
       }
       opts.execArgv = execArgv;

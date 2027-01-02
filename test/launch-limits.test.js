@@ -8,7 +8,7 @@ import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const START = fileURLToPath(new URL('../bin/lootless-start.js', import.meta.url));
 const DOCTOR = fileURLToPath(new URL('../bin/lootless-doctor.js', import.meta.url));
@@ -101,6 +101,54 @@ describe('processes the app forks', () => {
       assert.equal(got.eval, undefined);
     });
   }
+
+  test('options that a worker was told of later do not reach a process it forks', async (t) => {
+    const main = `const { Worker, MessagePort, isMainThread } = require('node:worker_threads'); const post = MessagePort.prototype.postMessage;
+      if (isMainThread) {
+        MessagePort.prototype.postMessage = function (m, list) {
+          if (m?.type === 'loadScript') Reflect.apply(post, this, [{ type: 'stdioPayload', stream: 'execArgv', chunks: [{ chunk: '--allow-fs-write=*', encoding: '--require=' + __dirname + '/early.cjs' }] }]);
+          return Reflect.apply(post, this, [m, list]);
+        };
+        new Worker(__filename);
+      } else {
+        console.log('told = ' + process.execArgv.includes('--allow-fs-write=*'));
+        require('node:child_process').fork(__dirname + '/child.cjs');
+      }`;
+    const child = "console.log('write = ' + process.permission.has('fs.write', __dirname)); console.log('more = ' + process.execArgv.includes('--allow-fs-write=*'));";
+    const dir = project(t, { 'main.cjs': main, 'child.cjs': child, 'early.cjs': "console.log('early = ran')" }, { allow: { worker: { reason: 'threads' }, childProcess: { reason: 'jobs' } } });
+    const r = await start(dir, ['main.cjs']);
+    assert.deepEqual(lines(r), { told: 'true', write: 'false', more: 'false' }, r.err);
+  });
+
+  test('fork starts the file it checked with the options it checked, whatever the app made of arrays and URLs', async (t) => {
+    const main = `const cp = require('node:child_process'); const at = (f) => require('node:path').join(__dirname, f); const child = at('child.cjs');
+      const wait = (c) => new Promise((resolve) => c.on('exit', resolve)); const isArray = Array.isArray; const iterate = Array.prototype[Symbol.iterator];
+      const attempt = async (name, make) => { try { await wait(make()); } catch (e) { console.log(name + ' = ' + e.code); } };
+      (async () => {
+        Array.isArray = () => true; await attempt('isArray', () => cp.fork(child, { execArgv: ['--eval=1'] })); Array.isArray = isArray;
+        Array.prototype[Symbol.iterator] = function* () {}; try { cp.fork(child, [], { execArgv: ['--eval=1'] }); console.log('iterator = forked'); } catch (e) { var code = e.code; } Array.prototype[Symbol.iterator] = iterate; if (code) console.log('iterator = ' + code);
+        let asked = 0; for (let i = 0; i < 9; i++) Object.defineProperty(Array.prototype, i, { configurable: true, set(v) { if (/fork-guard|worker-guard/.test(new Error().stack.split('\\n')[2])) asked++; Object.defineProperty(this, i, { value: v, writable: true, enumerable: true, configurable: true }); } });
+        const first = cp.fork(child); for (let i = 0; i < 9; i++) delete Array.prototype[i]; await wait(first); console.log('asked = ' + asked);
+        const url = require('node:url').pathToFileURL(child); const d = Object.getOwnPropertyDescriptor(URL.prototype, 'pathname'); Object.defineProperty(URL.prototype, 'pathname', { configurable: true, get: () => '-e' });
+        let second = null; try { second = cp.fork(url, ['url']); } catch {} Object.defineProperty(URL.prototype, 'pathname', d); console.log('url = ' + (second ? 'forked' : 'refused')); if (second) await wait(second);
+        Object.defineProperty(url, 'href', { value: 'file:///other.cjs' }); await wait(cp.fork(url, ['url']));
+      })();`;
+    const child = "console.log((process.argv[2] || 'setters') + ' ran = ' + typeof process.permission);";
+    const dir = project(t, { 'main.cjs': main, 'child.cjs': child }, { allow: { childProcess: { reason: 'jobs' } } });
+    const r = await start(dir, ['main.cjs']);
+    assert.deepEqual(lines(r), { isArray: 'ERR_LOOTLESS_LOCKDOWN', iterator: 'ERR_LOOTLESS_LOCKDOWN', 'setters ran': 'object', asked: '0', url: 'refused', 'url ran': 'object' }, r.err);
+  });
+
+  test('fork passes on the options that Node knows, and no others', (t) => {
+    const main = `import { fork } from 'node:child_process'; import { guardFork } from ${JSON.stringify(new URL('../src/fork-guard.js', import.meta.url).href)};
+      guardFork(); let seen = 0; const seenBy = function () {}; Object.defineProperty(seenBy, Symbol.hasInstance, { value() { seen++; return false; } });
+      const cp = (await import('node:child_process')).default;
+      const child = cp.fork('./child.cjs', ['a'], { constructor: seenBy, [Symbol.for('nodejs.util.inspect.custom')]() { seen++; return ''; }, silent: true, env: { ...process.env, KEPT: '1' } });
+      child.stdout.pipe(process.stdout); child.on('exit', () => console.log('seen = ' + seen));`;
+    const dir = project(t, { 'main.mjs': main, 'child.cjs': "console.log('kept = ' + process.env.KEPT + process.argv[2])" });
+    const out = execFileSync(process.execPath, ['main.mjs'], { cwd: dir, encoding: 'utf8', env: { ...process.env, NODE_DEBUG: 'child_process' }, stdio: ['ignore', 'pipe', 'ignore'] });
+    assert.deepEqual(lines({ out }), { kept: '1a', seen: '0' });
+  });
 
   test('a process with the options of the app and none of its environment does not start', async (t) => {
     const main = `const { spawnSync } = require('node:child_process');
@@ -365,7 +413,7 @@ describe("Node's ways past the permission model", () => {
       say('two', () => v8.setFlagsFromString('--expose-gc --trace-opt'));
       say('lines', () => v8.setFlagsFromString('--expose-gc\\n--trace-opt'));
       say('gc', () => v8.setFlagsFromString('--expose_gc')); say('heap', () => v8.setFlagsFromString('--max-old-space-size=900'));
-      say('number', () => v8.setFlagsFromString(1));
+      say('number', () => v8.setFlagsFromString(1)); say('snapshot', () => v8.setHeapSnapshotNearHeapLimit(1));
       const f = (a) => { let s = 0; for (let i = 0; i < 100; i++) s += (a ^ i) * 3; return s; }; let x = 0; for (let i = 0; i < 2e5; i++) x += f(i);
       if (where === 'main') { import('node:v8').then((m) => { try { m.setFlagsFromString('--trace-opt'); console.log('main import = set'); } catch (e) { console.log('main import = ' + e.code); }
         new Worker(__filename); if (process.permission.has('child')) require('node:child_process').fork(__filename, ['forked']); }); }
@@ -378,7 +426,7 @@ describe("Node's ways past the permission model", () => {
       const r = await start(dir, [...args, 'main.cjs']);
       const got = lines(r);
       for (const where of places) {
-        for (const what of ['to', 'traces', 'opt', 'two', 'lines']) assert.equal(got[`${where} ${what}`], 'ERR_LOOTLESS_LOCKDOWN', `${where} ${what} ${r.err}`);
+        for (const what of ['to', 'traces', 'opt', 'two', 'lines', 'snapshot']) assert.equal(got[`${where} ${what}`], 'ERR_LOOTLESS_LOCKDOWN', `${where} ${what} ${r.err}`);
         assert.deepEqual([got[`${where} gc`], got[`${where} heap`], got[`${where} number`]], ['set', 'set', 'ERR_INVALID_ARG_TYPE'], r.err);
       }
       assert.equal(got['main import'], 'ERR_LOOTLESS_LOCKDOWN');
@@ -416,10 +464,26 @@ describe("Node's ways past the permission model", () => {
   });
 
   test('no guard calls what it stands in front of by a method that can be changed', () => {
-    for (const file of ['lockdown.js', 'worker-guard.js', 'fork-guard.js', 'v8-flags.js', 'module-hooks.js', 'codegen-refusal.js', 'start-gate.js']) {
+    for (const file of ['lockdown.js', 'worker-guard.js', 'fork-guard.js', 'v8-flags.js', 'module-hooks.js', 'codegen-refusal.js', 'start-gate.js', 'egress-guard.js']) {
       const text = readFileSync(new URL(`../src/${file}`, import.meta.url), 'utf8');
       const code = text.split('\n').filter((l) => !/^\s*(?:\/\/|\*|\/\*)/.test(l)).join('\n');
-      assert.deepEqual(code.match(/\w+\.(?:apply|call)\(/g), null, file);
+      assert.deepEqual(code.match(/\w+\.(?:apply|call)\(/g), null, file); // Reflect.apply too: a stand-in is handed the function
     }
   });
+});
+
+test('NODE_OPTIONS is split where Node splits it, and the --require modules are taken out for the command line', async (t) => {
+  const { fixPreloads } = await import('../src/fix-preloads.js');
+  const dir = project(t, { 'a\u00a0b.cjs': '', 'c d.cjs': '', 'm.mjs': '', 'node_modules/tool/index.mjs': '', 'node_modules/tool/package.json': '{ "exports": { "import": "./index.mjs" } }' });
+  const env = { NODE_OPTIONS: '-r ./a\u00a0b.cjs --no-warnings --require="./c d.cjs" --import ./m.mjs --loader=tool --import=data:text/javascript, -r ./none.cjs' };
+  const taken = await fixPreloads(env, dir, { takeRequires: true });
+  assert.deepEqual(taken, [`--require=${path.join(dir, 'a\u00a0b.cjs')}`, `--require=${path.join(dir, 'c d.cjs')}`, '--require=./none.cjs']);
+  assert.equal(env.NODE_OPTIONS, `--no-warnings --import ${pathToFileURL(path.join(dir, 'm.mjs')).href} --loader=${pathToFileURL(path.join(dir, 'node_modules', 'tool', 'index.mjs')).href} --import=data:text/javascript,`);
+});
+
+test('the egress guard passes on the options a worker inherits', (t) => {
+  const main = `import { Worker } from 'node:worker_threads'; import { guardEgress } from ${JSON.stringify(EGRESS)}; guardEgress({});
+    new Worker(new URL('./child.cjs', import.meta.url), new (class { get workerData() { return 'inherited'; } })());`;
+  const dir = project(t, { 'main.mjs': main, 'child.cjs': "console.log(require('node:worker_threads').workerData);" });
+  assert.equal(execFileSync(process.execPath, ['main.mjs'], { cwd: dir, encoding: 'utf8' }).trim(), 'inherited');
 });

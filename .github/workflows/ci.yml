@@ -73,6 +73,9 @@ jobs:
       - run: npm run test:os
       # what the launcher refuses (signals to other processes) and what still works, in the same image
       - run: docker run --rm -v "$PWD/test/os/launcher.sh:/launcher.sh:ro" lootless-os-test-app sh /launcher.sh
+      # each call it denies, tried by itself; without Docker's own filter, whose refusals would hide a missing one
+      - run: gcc -O2 -Wall -Werror -static -o "$RUNNER_TEMP/launcher-probe" test/os/launcher-probe.c
+      - run: docker run --rm --security-opt seccomp=unconfined -v "$RUNNER_TEMP/launcher-probe:/probe:ro" lootless-os-test-app sh -c '/probe open && /usr/local/bin/lootless-nosocket /probe denied && echo ok'
       - if: always()
         run: docker compose -f test/os/compose.yaml down -v
 
@@ -87,6 +90,9 @@ jobs:
       - run: npm run test:os
       # what the launcher refuses (signals to other processes) and what still works, in the same image
       - run: docker run --rm -v "$PWD/test/os/launcher.sh:/launcher.sh:ro" lootless-os-test-app sh /launcher.sh
+      # each call it denies, tried by itself; without Docker's own filter, whose refusals would hide a missing one
+      - run: gcc -O2 -Wall -Werror -static -o "$RUNNER_TEMP/launcher-probe" test/os/launcher-probe.c
+      - run: docker run --rm --security-opt seccomp=unconfined -v "$RUNNER_TEMP/launcher-probe:/probe:ro" lootless-os-test-app sh -c '/probe open && /usr/local/bin/lootless-nosocket /probe denied && echo ok'
       - if: always()
         run: docker compose -f test/os/compose.yaml down -v
 

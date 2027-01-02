@@ -137,6 +137,8 @@ describe('[egress] worker threads', () => {
     const { build } = await import('../scripts/build-egress-worker.js');
     const file = readFileSync(new URL('../src/egress-worker.cjs', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
     assert.ok(file === build(), 'src/egress-worker.cjs is out of step with its sources: npm run build:egress-worker');
+    const loader = readFileSync(new URL('../src/loader-thread.cjs', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+    assert.ok(loader === build('loader-thread-entry.js'), 'src/loader-thread.cjs is out of step with its sources: npm run build:egress-worker');
   });
 
   test('the worker gets the same options: an allowed address stays allowed', () => {

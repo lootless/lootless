@@ -80,8 +80,8 @@ export const policyNeeds = (policy) => ({
   webStorage: true,
 });
 
-/** NODE_OPTIONS split as Node splits it: on spaces, with "double quotes" grouping and \ escaping inside them. */
-function split(text) {
+/** NODE_OPTIONS split as Node splits it: on spaces (and nothing else), with "double quotes" grouping and \ escaping inside them. */
+export function split(text) {
   const out = [];
   let cur = null;
   for (let k = 0; k < text.length; k++) {
@@ -89,7 +89,7 @@ function split(text) {
     if (c === '"') {
       cur ??= '';
       for (k++; k < text.length && text[k] !== '"'; k++) cur += text[k] === '\\' && k + 1 < text.length ? text[++k] : text[k];
-    } else if (/\s/.test(c)) {
+    } else if (c === ' ') {
       if (cur !== null) out.push(cur);
       cur = null;
     } else cur = (cur ?? '') + c;
@@ -110,6 +110,9 @@ export function withoutPermissions(execArgv) {
   return out;
 }
 
+/** An option as it is written in NODE_OPTIONS. */
+export const quote = (o) => (/[\s"\\]/.test(o) ? `"${o.replace(/(["\\])/g, '\\$1')}"` : o);
+
 /**
  * Takes permission options out of env.NODE_OPTIONS, which would add to what nodeFlags() grants. As Node reads them:
  * quotes removed, and _ in an option's name the same as -. Returns whether there were any.
@@ -118,7 +121,7 @@ export function dropPermissionOptions(env) {
   if (!env.NODE_OPTIONS) return false;
   const all = split(env.NODE_OPTIONS);
   const kept = all.filter((o) => !isPermission(o));
-  if (kept.length) env.NODE_OPTIONS = kept.map((o) => (/[\s"\\]/.test(o) ? `"${o.replace(/(["\\])/g, '\\$1')}"` : o)).join(' ');
+  if (kept.length) env.NODE_OPTIONS = kept.map(quote).join(' ');
   else delete env.NODE_OPTIONS;
   return kept.length !== all.length;
 }

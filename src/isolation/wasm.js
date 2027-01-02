@@ -19,6 +19,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { HttpError } from '../errors.js';
 import { positiveInt } from '../ratelimit.js';
+import { sandboxUser } from '../identity.js';
 import { engineModule } from './wasm-engine.js';
 import { remoteLauncher } from './remote.js';
 import { startSandbox } from './child.js';
@@ -288,6 +289,7 @@ export class WasmPool {
   }
 
   async run({ user, session, handler, ops, request, label }) {
+    const known = sandboxUser(user);
     if (this.#closed) throw new HttpError(503, 'Service unavailable');
     const until = this.#refused.get(session);
     if (until !== undefined) {
@@ -306,7 +308,7 @@ export class WasmPool {
     if (runner.loadError) throw new HttpError(500, 'Internal Server Error'); // logged when the runner loaded the file
     // The capability stays in this process: runners only see op names. No ops (a transformer): no token at all, and
     // broker calls are refused here without reaching the broker.
-    const cap = ops.length ? this.#issue({ sub: user.id, sid: session, ops, aud: 'data-broker', ttlMs: this.#cfg.timeoutMs + 1_000 }) : null;
+    const cap = ops.length ? this.#issue({ sub: known.id, sid: session, ops, aud: 'data-broker', ttlMs: this.#cfg.timeoutMs + 1_000 }) : null;
     const id = ++this.#seq;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -318,7 +320,7 @@ export class WasmPool {
       }, this.#cfg.timeoutMs + 1_000);
       runner.pending.set(id, { resolve, reject, timer, cap, session, handler, label: label === undefined ? null : sanitizeLogText(String(label)).slice(0, 100) });
       // ttl: the runner drops a request that waited past it in its queue instead of running it for nobody
-      if (!this.#send(runner, { t: 'req', id, handler, user: { id: user.id }, request, ttl: this.#cfg.timeoutMs, deadline: Date.now() + this.#cfg.timeoutMs })) {
+      if (!this.#send(runner, { t: 'req', id, handler, user: known, request, ttl: this.#cfg.timeoutMs, deadline: Date.now() + this.#cfg.timeoutMs })) {
         clearTimeout(timer);
         runner.pending.delete(id);
         reject(new HttpError(503, 'Service unavailable'));

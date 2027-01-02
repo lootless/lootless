@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { HttpError } from '../errors.js';
 import { positiveInt } from '../ratelimit.js';
+import { sandboxUser } from '../identity.js';
 import { problems as collectProblems, didYouMean } from '../errors.js';
 import { assertNoSecretsReadable, sandboxStatus, sanitizeLogText, minimalEnv } from './util.js';
 import { remoteLauncher } from './remote.js';
@@ -213,6 +214,7 @@ export class SandboxPool {
    * user: the authenticated user. Only the id is passed to the sandbox (other user-object fields such as hashes or tokens are not).
    */
   async run({ user, session, handler, ops, request }) {
+    const known = sandboxUser(user);
     if (this.#closed) throw new HttpError(503, 'Service unavailable');
     if (Date.now() < this.#backoffUntil && !this.#bySession.get(session)) throw new HttpError(503, 'Service unavailable');
     const sb = this.#acquire(session);
@@ -226,7 +228,7 @@ export class SandboxPool {
       sb.waiting--;
     }
     // the token lives as long as the request may (a broker call after a slow step must not find it expired)
-    const cap = this.#issue({ sub: user.id, sid: session, ops, aud: 'data-broker', ttlMs: this.#opts.timeoutMs + 1_000 });
+    const cap = this.#issue({ sub: known.id, sid: session, ops, aud: 'data-broker', ttlMs: this.#opts.timeoutMs + 1_000 });
     const id = ++this.#reqSeq;
     sb.requests++;
     sb.lastUsed = Date.now();
@@ -240,7 +242,7 @@ export class SandboxPool {
       }, this.#opts.timeoutMs);
       sb.pending.set(id, { resolve, reject, timer });
       try {
-        sb.child.send({ t: 'req', id, cap, payload: { handler, user: { id: user.id }, ...request } });
+        sb.child.send({ t: 'req', id, cap, payload: { handler, user: known, ...request } });
       } catch (e) {
         clearTimeout(timer);
         sb.pending.delete(id);
