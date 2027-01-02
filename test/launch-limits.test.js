@@ -120,6 +120,25 @@ describe('processes the app forks', () => {
     assert.deepEqual(lines(r), { told: 'true', write: 'false', more: 'false' }, r.err);
   });
 
+  test('fork starts the file it checked with the options it checked, whatever the app made of arrays and URLs', async (t) => {
+    const main = `const cp = require('node:child_process'); const at = (f) => require('node:path').join(__dirname, f); const child = at('child.cjs');
+      const wait = (c) => new Promise((resolve) => c.on('exit', resolve)); const isArray = Array.isArray; const iterate = Array.prototype[Symbol.iterator];
+      const attempt = async (name, make) => { try { await wait(make()); } catch (e) { console.log(name + ' = ' + e.code); } };
+      (async () => {
+        Array.isArray = () => true; await attempt('isArray', () => cp.fork(child, { execArgv: ['--eval=1'] })); Array.isArray = isArray;
+        Array.prototype[Symbol.iterator] = function* () {}; try { cp.fork(child, [], { execArgv: ['--eval=1'] }); console.log('iterator = forked'); } catch (e) { var code = e.code; } Array.prototype[Symbol.iterator] = iterate; if (code) console.log('iterator = ' + code);
+        let asked = 0; for (let i = 0; i < 9; i++) Object.defineProperty(Array.prototype, i, { configurable: true, set(v) { if (/fork-guard|worker-guard/.test(new Error().stack.split('\\n')[2])) asked++; Object.defineProperty(this, i, { value: v, writable: true, enumerable: true, configurable: true }); } });
+        const first = cp.fork(child); for (let i = 0; i < 9; i++) delete Array.prototype[i]; await wait(first); console.log('asked = ' + asked);
+        const url = require('node:url').pathToFileURL(child); const d = Object.getOwnPropertyDescriptor(URL.prototype, 'pathname'); Object.defineProperty(URL.prototype, 'pathname', { configurable: true, get: () => '-e' });
+        let second = null; try { second = cp.fork(url, ['url']); } catch {} Object.defineProperty(URL.prototype, 'pathname', d); console.log('url = ' + (second ? 'forked' : 'refused')); if (second) await wait(second);
+        Object.defineProperty(url, 'href', { value: 'file:///other.cjs' }); await wait(cp.fork(url, ['url']));
+      })();`;
+    const child = "console.log((process.argv[2] || 'setters') + ' ran = ' + typeof process.permission);";
+    const dir = project(t, { 'main.cjs': main, 'child.cjs': child }, { allow: { childProcess: { reason: 'jobs' } } });
+    const r = await start(dir, ['main.cjs']);
+    assert.deepEqual(lines(r), { isArray: 'ERR_LOOTLESS_LOCKDOWN', iterator: 'ERR_LOOTLESS_LOCKDOWN', 'setters ran': 'object', asked: '0', url: 'refused', 'url ran': 'object' }, r.err);
+  });
+
   test('fork passes on the options that Node knows, and no others', (t) => {
     const main = `import { fork } from 'node:child_process'; import { guardFork } from ${JSON.stringify(new URL('../src/fork-guard.js', import.meta.url).href)};
       guardFork(); let seen = 0; const seenBy = function () {}; Object.defineProperty(seenBy, Symbol.hasInstance, { value() { seen++; return false; } });

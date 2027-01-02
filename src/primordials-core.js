@@ -21,6 +21,7 @@ export const ObjectGetPrototypeOf = Object.getPrototypeOf;
 export const ObjectSetPrototypeOf = Object.setPrototypeOf;
 export const ObjectGetOwnPropertyNames = Object.getOwnPropertyNames;
 export const ObjectKeys = Object.keys;
+export const ObjectPreventExtensions = Object.preventExtensions;
 export const JSONStringify = JSON.stringify;
 export const ArrayIsArray = Array.isArray;
 export const ReflectConstruct = Reflect.construct;

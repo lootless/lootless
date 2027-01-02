@@ -46,6 +46,7 @@ import { LOCK_FILE, SOURCES_DIR, readLock, lockText, hashCanonical, sourceText }
 import { GATE_MODES } from '../src/start-gate.js';
 import { nodeMessages } from '../src/node-version.js';
 import { nodeFlags, pathForms, policyNeeds, dropPermissionOptions, sqliteSwitch } from '../src/node-flags.js';
+import { fixPreloads } from '../src/fix-preloads.js';
 import { propose } from '../src/learn-proposal.js';
 
 const FLAGS = new Set(['--allow-child-process', '--allow-worker', '--allow-addons', '--allow-code-generation', '--allow-proto', '--allow-sqlite']);
@@ -215,6 +216,7 @@ if (codegen === 'record') {
   env.LOOTLESS_CODEGEN_KEY = recordKey;
 }
 if (dropPermissionOptions(env)) process.stderr.write('[lootless-start] ignoring permission options in NODE_OPTIONS\n');
+fixPreloads(env, process.cwd());
 
 // --learn: none of the flags above; src/learn.js notes what the app uses, on the same kind of keyed pipe
 if (learn) {

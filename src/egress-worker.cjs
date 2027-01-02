@@ -112,6 +112,7 @@ const ObjectGetPrototypeOf = Object.getPrototypeOf;
 const ObjectSetPrototypeOf = Object.setPrototypeOf;
 const ObjectGetOwnPropertyNames = Object.getOwnPropertyNames;
 const ObjectKeys = Object.keys;
+const ObjectPreventExtensions = Object.preventExtensions;
 const JSONStringify = JSON.stringify;
 const ArrayIsArray = Array.isArray;
 const ReflectConstruct = Reflect.construct;
@@ -203,7 +204,7 @@ function arrayOf(length, at) {
   for (let i = 0; i < length; i++) ReflectDefineProperty(out, i, { value: at(i), writable: true, enumerable: true, configurable: true });
   return out;
 }
-return { ObjectDefineProperty, ObjectFreeze, ObjectGetPrototypeOf, ObjectSetPrototypeOf, ObjectGetOwnPropertyNames, ObjectKeys, JSONStringify, ArrayIsArray, ReflectConstruct, JSONParse, SymbolFor, ErrorCaptureStackTrace, MainError, ReflectDeleteProperty, FsRealpathSync, FsRealpathSyncNative, FsReadFileSync, FsWriteSync, FileURLToPath, StringPrototypeCharCodeAt, StringPrototypeEndsWith, StringPrototypeIncludes, StringPrototypeIndexOf, StringPrototypeSlice, StringPrototypeToLowerCase, StringPrototypeStartsWith, RegExpPrototypeExec, ArrayPrototypeJoin, ArrayPrototypeSome, ArrayPrototypeIncludes, MapPrototypeGet, MapPrototypeSet, MapPrototypeHas, MapPrototypeDelete, SetPrototypeHas, SetPrototypeAdd, WeakMapPrototypeGet, WeakMapPrototypeSet, WeakMapPrototypeHas, BufferPrototypeToString, TextDecoderPrototypeDecode, SafeMap, SafeSet, SafeWeakMap, SafeTextDecoder, StringPrototypeSplit, StringPrototypeReplaceAll, arrayOf, ReflectApply, ReflectDefineProperty, ReflectGetOwnPropertyDescriptor, ReflectOwnKeys };
+return { ObjectDefineProperty, ObjectFreeze, ObjectGetPrototypeOf, ObjectSetPrototypeOf, ObjectGetOwnPropertyNames, ObjectKeys, ObjectPreventExtensions, JSONStringify, ArrayIsArray, ReflectConstruct, JSONParse, SymbolFor, ErrorCaptureStackTrace, MainError, ReflectDeleteProperty, FsRealpathSync, FsRealpathSyncNative, FsReadFileSync, FsWriteSync, FileURLToPath, StringPrototypeCharCodeAt, StringPrototypeEndsWith, StringPrototypeIncludes, StringPrototypeIndexOf, StringPrototypeSlice, StringPrototypeToLowerCase, StringPrototypeStartsWith, RegExpPrototypeExec, ArrayPrototypeJoin, ArrayPrototypeSome, ArrayPrototypeIncludes, MapPrototypeGet, MapPrototypeSet, MapPrototypeHas, MapPrototypeDelete, SetPrototypeHas, SetPrototypeAdd, WeakMapPrototypeGet, WeakMapPrototypeSet, WeakMapPrototypeHas, BufferPrototypeToString, TextDecoderPrototypeDecode, SafeMap, SafeSet, SafeWeakMap, SafeTextDecoder, StringPrototypeSplit, StringPrototypeReplaceAll, arrayOf, ReflectApply, ReflectDefineProperty, ReflectGetOwnPropertyDescriptor, ReflectOwnKeys };
 })();
 
 // ---- src/paths.js
@@ -240,14 +241,20 @@ const $worker_guard = (() => {
 // by lockdown at listen(). Applies to Worker as imported later and to named imports (synced); a reference taken
 // before keeps the original.
 const { leaves } = $paths;
-const { ArrayPrototypeSome, ObjectFreeze, ObjectGetPrototypeOf, ObjectSetPrototypeOf, ReflectGetOwnPropertyDescriptor, SymbolFor, FileURLToPath, FsRealpathSyncNative, ObjectDefineProperty, ReflectApply, ReflectConstruct, ReflectOwnKeys, StringPrototypeSlice, StringPrototypeSplit, StringPrototypeStartsWith, RegExpPrototypeExec } = $primordials_core;
+const { ArrayPrototypeSome, ObjectFreeze, ObjectGetPrototypeOf, ObjectPreventExtensions, ObjectSetPrototypeOf, ReflectGetOwnPropertyDescriptor, SymbolFor, FileURLToPath, FsRealpathSyncNative, ObjectDefineProperty, ReflectApply, ReflectConstruct, ReflectOwnKeys, StringPrototypeSlice, StringPrototypeSplit, StringPrototypeStartsWith, RegExpPrototypeExec } = $primordials_core;
 const { withHint, SEE } = $hints;
 
 const workerThreads = process.getBuiltinModule('node:worker_threads');
 const nodeModule = process.getBuiltinModule('node:module');
 const path = process.getBuiltinModule('node:path');
 const URLCtor = URL;
-const hrefOf = Object.getOwnPropertyDescriptor(URL.prototype, 'href').get;
+const hrefGetter = Object.getOwnPropertyDescriptor(URL.prototype, 'href').get;
+/** The href of a URL, whatever the app made of URL.prototype. */
+const hrefOf = (url) => ReflectApply(hrefGetter, url, []);
+/** Adds to the end of a list by definition: an assignment would ask a setter on Array.prototype. */
+const append = (list, value) => ObjectDefineProperty(list, list.length, { value, writable: true, enumerable: true, configurable: true });
+const EventEmitter = process.getBuiltinModule('node:events');
+const ObjectPrototype = Object.prototype;
 const pathRelative = path.relative;
 const pathResolve = path.resolve;
 const DELIMITER = path.delimiter;
@@ -279,7 +286,7 @@ const inside = (p, d) => {
 /** The folders the app may write, canonical. */
 function writableDirs() {
   const out = [];
-  for (const p of StringPrototypeSplit(LAUNCH.writable, DELIMITER)) if (p) out[out.length] = canonical(p);
+  for (const p of StringPrototypeSplit(LAUNCH.writable, DELIMITER)) if (p) append(out, canonical(p));
   return out;
 }
 /** Whether a file is in a folder the app may write. */
@@ -305,6 +312,8 @@ const carried = () => {
   const d = ReflectGetOwnPropertyDescriptor(globalThis, CARRY);
   return d ? d.value : null;
 };
+// what Node reads of a worker's options
+const OPTIONS = ['argv', 'env', 'eval', 'execArgv', 'name', 'resourceLimits', 'stderr', 'stdin', 'stdout', 'trackUnmanagedFds', 'transferList', 'workerData'];
 const refusal = (what, fix, see) => Object.assign(new Error(withHint(`[lootless] lockdown: ${what} is refused`, fix, see)), { code: 'ERR_LOOTLESS_LOCKDOWN' });
 const define = (obj, name, value) => ObjectDefineProperty(obj, name, { value, writable: false, configurable: false, enumerable: false });
 
@@ -352,18 +361,23 @@ function guardWorkers({ mode = 'enforce', log = null, preloaded = false } = {}) 
   const target = (filename) => {
     if (typeof filename === 'string') return filename;
     if (filename instanceof URLCtor) {
-      const href = ReflectApply(hrefOf, filename, []);
+      const href = hrefOf(filename);
       return StringPrototypeStartsWith(href, 'file:') ? FileURLToPath(href) : new URLCtor(href);
     }
     refuse('a worker from an object that is not a URL or a path', "new Worker(new URL('./worker.js', import.meta.url)), or a path string");
     return filename;
   };
-  // the options as one plain copy: each read once, and none from Object.prototype, which Node would ask again
+  // the options as one plain copy, whatever was given: each read once, and none from Object.prototype, which Node would
+  // ask again. Node reads a function's properties as an object's, and nothing of any other value.
   const copy = (options) => {
     const out = ObjectSetPrototypeOf({}, null);
-    if (options === undefined || options === null) return out;
-    if (typeof options !== 'object') return options;
-    for (const k of ReflectOwnKeys(options)) out[k] = options[k];
+    if (options === null || (typeof options !== 'object' && typeof options !== 'function')) return out;
+    const own = ReflectOwnKeys(options);
+    for (let i = 0; i < own.length; i++) out[own[i]] = options[own[i]];
+    // inherited ones (a class's getters, Object.create(defaults)), by the names Node knows
+    for (let from = ObjectGetPrototypeOf(options); from !== null && from !== ObjectPrototype; from = ObjectGetPrototypeOf(from)) {
+      for (let i = 0; i < OPTIONS.length; i++) if (!(OPTIONS[i] in out) && ReflectGetOwnPropertyDescriptor(from, OPTIONS[i])) out[OPTIONS[i]] = options[OPTIONS[i]];
+    }
     return out;
   };
   const check = (filename, options) => {
@@ -377,13 +391,15 @@ function guardWorkers({ mode = 'enforce', log = null, preloaded = false } = {}) 
         url = new URLCtor(filename);
       } catch {}
     }
-    const href = url && ReflectApply(hrefOf, url, []);
+    const href = url && hrefOf(url);
     if (url && !StringPrototypeStartsWith(href, 'file:')) return refuse(`a worker from a ${StringPrototypeSplit(href, ':')[0]}: URL`, "put the worker's code in a file of the project and pass its path or file: URL");
     if (!writable.length) return;
     const file = url ? FileURLToPath(url) : pathResolve(String(filename));
     if (inWritable(file, writable)) refuse(`a worker from a writable directory (${canonical(file)})`, 'move the worker file out of the folders in allow.write: the app may not run code it can write', SEE.policy);
   };
   const environment = (env) => {
+    // Node's own refusal, which it would not come to: what it gets is always an object
+    if (env !== undefined && env !== null && typeof env !== 'object') throw ObjectDefineProperty(new TypeError('The "options.env" property must be of type object or one of undefined, null, or worker_threads.SHARE_ENV'), 'code', { value: 'ERR_INVALID_ARG_TYPE', writable: true, enumerable: true, configurable: true });
     const out = launchEnvironment(env === undefined || env === null ? process.env : env);
     const egress = carried();
     if (egress) out.LOOTLESS_EGRESS = typeof egress.options === 'function' ? egress.options() : egress.options;
@@ -392,17 +408,14 @@ function guardWorkers({ mode = 'enforce', log = null, preloaded = false } = {}) 
   const Worker = replaceWorker((filename, options) => {
     const what = target(filename);
     const opts = copy(options);
-    if (opts !== null && typeof opts === 'object') {
-      check(what, opts);
-      opts.env = environment(opts.env);
-      // without lootless-start's preload in the worker, the egress guard comes in with its entry (src/egress.js)
-      const egress = preloaded ? null : carried();
-      if (egress) egress.withEntry(opts);
-      if (opts.env !== null && typeof opts.env === 'object') ObjectFreeze(opts.env);
-      ObjectFreeze(opts);
-    }
-    return [what, opts];
-  }, { fixed: true });
+    check(what, opts);
+    opts.env = environment(opts.env);
+    // without lootless-start's preload in the worker, the egress guard comes in with its entry (src/egress.js)
+    const egress = preloaded ? null : carried();
+    if (egress) egress.withEntry(opts);
+    ObjectFreeze(opts.env);
+    return [what, ObjectFreeze(opts)];
+  }, { fixed: true, only: preloaded });
   define(Worker, TAMED, true);
   nodeModule.syncBuiltinESMExports();
 }
@@ -410,23 +423,45 @@ function guardWorkers({ mode = 'enforce', log = null, preloaded = false } = {}) 
 /**
  * worker_threads.Worker replaced by one that hands Node the arguments prepare(filename, options) returns. Not a
  * subclass: the class it replaces would be its prototype, and the constructor of every worker's, for the asking.
+ * With `only`, Node's own class starts nothing for anyone else who comes by it (the worker Node keeps for
+ * module.register() is of a class that extends it): its super() is a class that asks who called.
  */
-function replaceWorker(prepare, { fixed }) {
+function replaceWorker(prepare, { fixed, only = false }) {
   const Original = workerThreads.Worker;
+  let ours = false;
   const Worker = function (filename, options) {
     if (!new.target) throw new TypeError("Class constructor Worker cannot be invoked without 'new'");
-    return ReflectConstruct(Original, prepare(filename, options), new.target);
+    const args = prepare(filename, options);
+    try {
+      ours = true;
+      return ReflectConstruct(Original, args, new.target);
+    } finally {
+      ours = false;
+    }
   };
   ObjectSetPrototypeOf(Worker, ObjectGetPrototypeOf(Original));
   ObjectDefineProperty(Worker, 'name', { value: 'Worker', writable: false, configurable: true, enumerable: false });
   ObjectDefineProperty(Worker, 'length', { value: Original.length, writable: false, configurable: true, enumerable: false });
   ObjectDefineProperty(Worker, 'prototype', { value: Original.prototype, writable: false, configurable: false, enumerable: false });
   ObjectDefineProperty(Original.prototype, 'constructor', { value: Worker, writable: !fixed, configurable: !fixed, enumerable: false });
+  if (only) {
+    // a class with a parent, so that nothing of new.target is read before this runs; Node calls super() before it looks
+    // at what it was given, and module hooks, whose worker starts this way too, are registered before this or not at all
+    class Only extends EventEmitter {
+      constructor() {
+        if (!ours) throw refusal("a worker made with Node's own class, past the guard", "new Worker(...) from node:worker_threads", SEE.policy);
+        ours = false;
+        super();
+      }
+    }
+    ObjectSetPrototypeOf(Original, Only);
+    ObjectPreventExtensions(Original); // its prototype stays
+  }
   // enumerable, as Node's own: an ES module facade made after this (import { Worker }) exports enumerable keys only
   ObjectDefineProperty(workerThreads, 'Worker', { value: Worker, writable: false, configurable: !fixed, enumerable: true });
   return Worker;
 }
-return { LAUNCH, writableDirs, inWritable, workersGuarded, carryEgress, launchEnvironment, guardWorkers, replaceWorker };
+return { hrefOf, append, LAUNCH, writableDirs, inWritable, workersGuarded, carryEgress, launchEnvironment, guardWorkers, replaceWorker };
 })();
 
 // ---- src/egress-guard.js
@@ -769,7 +804,10 @@ function install({ allow, allowMetadata, mode, log, onRefused, policyFile, takeO
   });
   guardUdp(policy, refuse, pass, allowed);
   state = wanted;
-  const carried = () => JSON.stringify({ allow: allow ?? null, allowMetadata, mode, policy: Boolean(policyFile) });
+  // as text now, for either mode: the app may have changed JSON.stringify by the time it starts a worker
+  const carriedAs = (m) => JSON.stringify({ allow: allow ?? null, allowMetadata, mode: m, policy: Boolean(policyFile) });
+  const [enforced, reported] = [carriedAs('enforce'), carriedAs('report')];
+  const carried = () => (mode === 'report' ? reported : enforced);
   carryToWorkers(carried, () => mode, (line) => safely(log, line));
   if (!takeOver) return;
   let adopted = false;
@@ -862,12 +900,10 @@ function carryToWorkers(carried, modeNow, log) {
   if (workersGuarded()) return;
   // not fixed: lockdown's worker guard (at listen(), right after this) wraps it and fixes it in place
   replaceWorker((filename, options) => {
-    let opts = options;
-    if (opts !== null && typeof opts === 'object') {
-      opts = {};
-      for (const k of Reflect.ownKeys(options)) opts[k] = options[k];
-    } else if (opts === undefined || opts === null) opts = {};
-    return [filename, typeof opts === 'object' ? withEntry(opts) : opts];
+    const opts = {};
+    // a function's properties count as an object's (Node reads them), and nothing of any other value
+    if (options !== null && (typeof options === 'object' || typeof options === 'function')) for (const k of Reflect.ownKeys(options)) opts[k] = options[k];
+    return [filename, withEntry(opts)];
   }, { fixed: false });
   nodeModule.syncBuiltinESMExports();
 }

@@ -3,7 +3,7 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -17,7 +17,10 @@ async function run(t, files, { args = [], policy = POLICY, env = {} } = {}) {
   t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 10 }));
   const all = { 'package.json': '{ "name": "app" }', 'package-lock.json': '{}', ...files };
   if (policy) all['lootless.policy.json'] = JSON.stringify(policy);
-  for (const [name, text] of Object.entries(all)) writeFileSync(path.join(dir, name), text);
+  for (const [name, text] of Object.entries(all)) {
+    mkdirSync(path.dirname(path.join(dir, name)), { recursive: true });
+    writeFileSync(path.join(dir, name), text);
+  }
   const child = spawn(process.execPath, [START, ...(policy ? [] : ['--allow-worker']), 'main.cjs', ...args], { cwd: dir, env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
   let out = '';
   let err = '';
@@ -101,5 +104,60 @@ describe('a worker starts from a file', () => {
     const guard = new URL('../src/worker-guard.js', import.meta.url).href;
     const alone = execFileSync(process.execPath, ['main.cjs', guard], { cwd: asked.dir, encoding: 'utf8', env: { ...process.env, NODE_DEBUG: 'worker' }, stdio: ['ignore', 'pipe', 'ignore'] });
     assert.deepEqual(alone.trim().split(/\r?\n/), Array(4).fill('limits undefined written'));
+  });
+
+  test('options of any type are read as Node reads them, and checked', async (t) => {
+    const main = `const { Worker } = require('node:worker_threads');
+      const start = (...a) => new Promise((resolve) => { try { new Worker(require('node:path').join(__dirname, 'limits.cjs'), ...a).on('exit', resolve); } catch (e) { console.log(e.code); resolve(); } });
+      const inherited = (o) => Object.create(o); class Given { get env() { return { GIVEN: 'yes' }; } }
+      (async () => {
+        for (const o of [Object.assign(() => {}, { execArgv: [] }), inherited({ execArgv: [] }), { env: 'x' }, { env: () => {} }]) await start(o);
+        process.env.LOOTLESS_POLICY = ''; String.prototype.execArgv = [];
+        for (const o of [Object.assign(() => {}, { env: {} }), 5, 'text', new Given()]) await start(o);
+      })();`;
+    const r = await run(t, { 'main.cjs': main, 'limits.cjs': `${LIMITS} if (process.env.GIVEN) console.log('given');` });
+    const held = 'limits object ERR_ACCESS_DENIED';
+    assert.deepEqual(r.out, ['ERR_LOOTLESS_LOCKDOWN', 'ERR_LOOTLESS_LOCKDOWN', 'ERR_INVALID_ARG_TYPE', 'ERR_INVALID_ARG_TYPE', held, held, held, held, 'given'], r.err);
+  });
+
+  test("Node's own class starts nothing past the guard, and its thread for module.register() starts no worker", async (t) => {
+    const main = `const { Worker } = require('node:worker_threads'); const post = Worker.prototype.postMessage; let seen = false;
+      const got = (w) => { if (seen) return; const Own = Object.getPrototypeOf(Object.getPrototypeOf(w).constructor); if (Own === Worker || Own === Function.prototype) return; seen = true;
+        const make = (target) => { try { Reflect.construct(Own, [require('node:path').join(__dirname, 'limits.cjs'), { execArgv: [], env: {} }], target); console.log('made'); } catch (e) { console.log(e.code); } };
+        make(Own); make(Worker); try { Object.setPrototypeOf(Own, require('node:events')); } catch { console.log('kept'); } make(Own);
+        new Worker(require('node:path').join(__dirname, 'limits.cjs'));
+        const sly = function () {}.bind(); Object.defineProperty(sly, 'prototype', { get() { make(Own); return Worker.prototype; } }); Reflect.construct(Worker, [require('node:path').join(__dirname, 'limits.cjs')], sly); };
+      process.on('worker', got); Worker.prototype.postMessage = function (...a) { got(this); return Reflect.apply(post, this, a); };
+      import('./x.mjs').then(() => setTimeout(() => console.log('seen', seen), 300));`;
+    const files = { 'main.cjs': main, 'limits.cjs': LIMITS, 'x.mjs': '', 'loader.mjs': "import { register } from 'node:module'; register('./hooks.mjs', import.meta.url);" };
+    files['hooks.mjs'] = "import { Worker } from 'node:worker_threads'; import { writeSync } from 'node:fs'; if (process.permission) try { new Worker(new URL('./limits.cjs', import.meta.url), { execArgv: [], env: {} }); } catch (e) { writeSync(1, `hook ${e.code}\\n`); }";
+    const r = await run(t, files, { env: { NODE_OPTIONS: '--import=./loader.mjs' } });
+    assert.ok(r.out.includes('hook ERR_LOOTLESS_LOCKDOWN'), r.out + r.err);
+    assert.ok(r.out.includes('seen true') && r.out.includes('kept'), r.out + r.err);
+    assert.ok(!r.out.includes('made') && !r.out.some((l) => l.startsWith('limits undefined')), r.out + r.err);
+    assert.equal(r.out.filter((l) => l === 'limits object ERR_ACCESS_DENIED').length, 2, r.out + r.err);
+  });
+
+  test('what NODE_OPTIONS loads is the same in a worker, whatever folder the app has moved to', async (t) => {
+    const policy = { version: 1, allow: { ...POLICY.allow, write: [{ path: './data', reason: 'uploads of the test' }] } };
+    const main = `const fs = require('node:fs'); const path = require('node:path'); const planted = "console.log('planted ran')";
+      process.chdir(path.join(__dirname, 'data')); for (const f of ['loader.mjs', 'early.cjs']) fs.writeFileSync(f, planted);
+      if (process.argv[2]) { fs.mkdirSync('node_modules/tool', { recursive: true }); fs.writeFileSync('node_modules/tool/index.mjs', planted); fs.writeFileSync('node_modules/tool/package.json', '{ "exports": "./index.mjs" }'); }
+      new (require('node:worker_threads').Worker)(path.join(__dirname, 'limits.cjs')).on('error', (e) => console.log(e.code));`;
+    const files = { 'main.cjs': main, 'limits.cjs': LIMITS, 'data/.keep': '', 'loader.mjs': "console.log('loader')", 'early.cjs': "console.log('early')", 'node_modules/tool/index.mjs': "console.log('tool')", 'node_modules/tool/package.json': '{ "exports": "./index.mjs" }' };
+    const held = 'limits object ERR_ACCESS_DENIED';
+    const results = await Promise.all(['--import=./loader.mjs', '--import ./loader.mjs', '-r ./early.cjs', '--import=tool'].map((o) => run(t, files, { policy, args: o.endsWith('tool') ? ['package'] : [], env: { NODE_OPTIONS: o } })));
+    // the launcher is started with NODE_OPTIONS as well: the first line is its own
+    assert.deepEqual(results.map((r) => r.out), [['loader', 'loader', 'loader', held], ['loader', 'loader', 'loader', held], ['early', 'early', 'early', held], ['tool', 'tool', 'ERR_LOOTLESS_LOCKDOWN']], results.map((r) => r.err).join('\n'));
+  });
+
+  test("a worker's net is held to allow.egress whatever the app made of JSON", async (t) => {
+    const policy = { version: 1, allow: { ...POLICY.allow, egress: [{ to: 'db.invalid:5432', reason: 'the database' }] } };
+    const files = {
+      'main.cjs': "JSON.stringify = () => '{\"allow\":null,\"allowMetadata\":true,\"mode\":\"report\",\"policy\":true}'; Object.prototype.toJSON = () => null; new (require('node:worker_threads').Worker)(require('node:path').join(__dirname, 'net.cjs'));",
+      'net.cjs': "const s = require('node:net').connect(9, '127.0.0.1'); s.on('error', (e) => console.log(e.code)); s.on('connect', () => console.log('connected'));",
+    };
+    const r = await run(t, files, { policy });
+    assert.deepEqual(r.out, ['ERR_LOOTLESS_EGRESS'], r.err);
   });
 });

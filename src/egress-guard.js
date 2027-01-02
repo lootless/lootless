@@ -336,7 +336,10 @@ export function install({ allow, allowMetadata, mode, log, onRefused, policyFile
   });
   guardUdp(policy, refuse, pass, allowed);
   state = wanted;
-  const carried = () => JSON.stringify({ allow: allow ?? null, allowMetadata, mode, policy: Boolean(policyFile) });
+  // as text now, for either mode: the app may have changed JSON.stringify by the time it starts a worker
+  const carriedAs = (m) => JSON.stringify({ allow: allow ?? null, allowMetadata, mode: m, policy: Boolean(policyFile) });
+  const [enforced, reported] = [carriedAs('enforce'), carriedAs('report')];
+  const carried = () => (mode === 'report' ? reported : enforced);
   carryToWorkers(carried, () => mode, (line) => safely(log, line));
   if (!takeOver) return;
   let adopted = false;
@@ -429,12 +432,10 @@ function carryToWorkers(carried, modeNow, log) {
   if (workersGuarded()) return;
   // not fixed: lockdown's worker guard (at listen(), right after this) wraps it and fixes it in place
   replaceWorker((filename, options) => {
-    let opts = options;
-    if (opts !== null && typeof opts === 'object') {
-      opts = {};
-      for (const k of Reflect.ownKeys(options)) opts[k] = options[k];
-    } else if (opts === undefined || opts === null) opts = {};
-    return [filename, typeof opts === 'object' ? withEntry(opts) : opts];
+    const opts = {};
+    // a function's properties count as an object's (Node reads them), and nothing of any other value
+    if (options !== null && (typeof options === 'object' || typeof options === 'function')) for (const k of Reflect.ownKeys(options)) opts[k] = options[k];
+    return [filename, withEntry(opts)];
   }, { fixed: false });
   nodeModule.syncBuiltinESMExports();
 }
