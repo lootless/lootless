@@ -8,7 +8,7 @@ import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const START = fileURLToPath(new URL('../bin/lootless-start.js', import.meta.url));
 const DOCTOR = fileURLToPath(new URL('../bin/lootless-doctor.js', import.meta.url));
@@ -470,4 +470,20 @@ describe("Node's ways past the permission model", () => {
       assert.deepEqual(code.match(/\w+\.(?:apply|call)\(/g), null, file); // Reflect.apply too: a stand-in is handed the function
     }
   });
+});
+
+test('NODE_OPTIONS is split where Node splits it, and the --require modules are taken out for the command line', async (t) => {
+  const { fixPreloads } = await import('../src/fix-preloads.js');
+  const dir = project(t, { 'a\u00a0b.cjs': '', 'c d.cjs': '', 'm.mjs': '', 'node_modules/tool/index.mjs': '', 'node_modules/tool/package.json': '{ "exports": { "import": "./index.mjs" } }' });
+  const env = { NODE_OPTIONS: '-r ./a\u00a0b.cjs --no-warnings --require="./c d.cjs" --import ./m.mjs --loader=tool --import=data:text/javascript, -r ./none.cjs' };
+  const taken = await fixPreloads(env, dir, { takeRequires: true });
+  assert.deepEqual(taken, [`--require=${path.join(dir, 'a\u00a0b.cjs')}`, `--require=${path.join(dir, 'c d.cjs')}`, '--require=./none.cjs']);
+  assert.equal(env.NODE_OPTIONS, `--no-warnings --import ${pathToFileURL(path.join(dir, 'm.mjs')).href} --loader=${pathToFileURL(path.join(dir, 'node_modules', 'tool', 'index.mjs')).href} --import=data:text/javascript,`);
+});
+
+test('the egress guard passes on the options a worker inherits', (t) => {
+  const main = `import { Worker } from 'node:worker_threads'; import { guardEgress } from ${JSON.stringify(EGRESS)}; guardEgress({});
+    new Worker(new URL('./child.cjs', import.meta.url), new (class { get workerData() { return 'inherited'; } })());`;
+  const dir = project(t, { 'main.mjs': main, 'child.cjs': "console.log(require('node:worker_threads').workerData);" });
+  assert.equal(execFileSync(process.execPath, ['main.mjs'], { cwd: dir, encoding: 'utf8' }).trim(), 'inherited');
 });

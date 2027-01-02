@@ -80,7 +80,7 @@ export const policyNeeds = (policy) => ({
   webStorage: true,
 });
 
-/** NODE_OPTIONS split as Node splits it: on spaces, with "double quotes" grouping and \ escaping inside them. */
+/** NODE_OPTIONS split as Node splits it: on spaces (and nothing else), with "double quotes" grouping and \ escaping inside them. */
 export function split(text) {
   const out = [];
   let cur = null;
@@ -89,7 +89,7 @@ export function split(text) {
     if (c === '"') {
       cur ??= '';
       for (k++; k < text.length && text[k] !== '"'; k++) cur += text[k] === '\\' && k + 1 < text.length ? text[++k] : text[k];
-    } else if (/\s/.test(c)) {
+    } else if (c === ' ') {
       if (cur !== null) out.push(cur);
       cur = null;
     } else cur = (cur ?? '') + c;

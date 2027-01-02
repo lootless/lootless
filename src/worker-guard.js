@@ -11,7 +11,7 @@
 // and not a file in a directory the app may write. The options are copied once and the copy is checked and passed on,
 // so an option read twice (a getter) cannot say one thing to the check and another to Node; what is passed on is frozen,
 // with the file as a string, since Node can hand it to code of the app before it reads it. The worker sees to it as well
-// that it starts from a file (src/worker-start.cjs). Installed from the app's
+// that it starts from a file (src/worker-file.cjs). Installed from the app's
 // first line by src/preload.js (with a policy that allows workers) and src/codegen-refusal.js (--allow-worker), and
 // by lockdown at listen(). Applies to Worker as imported later and to named imports (synced); a reference taken
 // before keeps the original.
@@ -76,6 +76,24 @@ const inside = (p, d) => {
   const rel = pathRelative(d, p);
   return rel === '' || !leaves(rel);
 };
+// what Node reads of a worker's options
+const OPTIONS = ['argv', 'env', 'eval', 'execArgv', 'name', 'resourceLimits', 'stderr', 'stdin', 'stdout', 'trackUnmanagedFds', 'transferList', 'workerData'];
+/**
+ * A worker's options as one plain copy, whatever was given: each read once, and none from Object.prototype, which Node
+ * would ask again. Node reads a function's properties as an object's, and nothing of any other value.
+ */
+export function copyOptions(options) {
+  const out = ObjectSetPrototypeOf({}, null);
+  if (options === null || (typeof options !== 'object' && typeof options !== 'function')) return out;
+  const own = ReflectOwnKeys(options);
+  for (let i = 0; i < own.length; i++) out[own[i]] = options[own[i]];
+  // inherited ones (a class's getters, Object.create(defaults)), by the names Node knows
+  for (let from = ObjectGetPrototypeOf(options); from !== null && from !== ObjectPrototype; from = ObjectGetPrototypeOf(from)) {
+    for (let i = 0; i < OPTIONS.length; i++) if (!(OPTIONS[i] in out) && ReflectGetOwnPropertyDescriptor(from, OPTIONS[i])) out[OPTIONS[i]] = options[OPTIONS[i]];
+  }
+  if (out.execArgv === null) out.execArgv = undefined; // the same to Node
+  return out;
+}
 /** The folders the app may write, canonical. */
 export function writableDirs() {
   const out = [];
@@ -105,8 +123,6 @@ const carried = () => {
   const d = ReflectGetOwnPropertyDescriptor(globalThis, CARRY);
   return d ? d.value : null;
 };
-// what Node reads of a worker's options
-const OPTIONS = ['argv', 'env', 'eval', 'execArgv', 'name', 'resourceLimits', 'stderr', 'stdin', 'stdout', 'trackUnmanagedFds', 'transferList', 'workerData'];
 const refusal = (what, fix, see) => Object.assign(new Error(withHint(`[lootless] lockdown: ${what} is refused`, fix, see)), { code: 'ERR_LOOTLESS_LOCKDOWN' });
 const define = (obj, name, value) => ObjectDefineProperty(obj, name, { value, writable: false, configurable: false, enumerable: false });
 
@@ -121,6 +137,7 @@ export function launchEnvironment(source) {
     // the environment is a list of name=value: a name that holds "=" sets another one. And __proto__ would give out names of its own
     if (typeof k !== 'string' || RegExpPrototypeExec(/[=\0]|^__proto__$/, k) || RegExpPrototypeExec(FIXED_ENV, k)) continue;
     if (LAUNCH.started && RegExpPrototypeExec(NATIVE_ENV, k)) continue;
+    if (!ReflectGetOwnPropertyDescriptor(source, k)?.enumerable) continue; // as Node
     // as the text Node would make of it
     const value = source[k];
     out[k] = value === undefined ? value : `${value}`;
@@ -157,21 +174,9 @@ export function guardWorkers({ mode = 'enforce', log = null, preloaded = false }
       const href = hrefOf(filename);
       return StringPrototypeStartsWith(href, 'file:') ? FileURLToPath(href) : new URLCtor(href);
     }
+    if (filename === null || (typeof filename !== 'object' && typeof filename !== 'function')) return filename; // Node's own error
     refuse('a worker from an object that is not a URL or a path', "new Worker(new URL('./worker.js', import.meta.url)), or a path string");
     return filename;
-  };
-  // the options as one plain copy, whatever was given: each read once, and none from Object.prototype, which Node would
-  // ask again. Node reads a function's properties as an object's, and nothing of any other value.
-  const copy = (options) => {
-    const out = ObjectSetPrototypeOf({}, null);
-    if (options === null || (typeof options !== 'object' && typeof options !== 'function')) return out;
-    const own = ReflectOwnKeys(options);
-    for (let i = 0; i < own.length; i++) out[own[i]] = options[own[i]];
-    // inherited ones (a class's getters, Object.create(defaults)), by the names Node knows
-    for (let from = ObjectGetPrototypeOf(options); from !== null && from !== ObjectPrototype; from = ObjectGetPrototypeOf(from)) {
-      for (let i = 0; i < OPTIONS.length; i++) if (!(OPTIONS[i] in out) && ReflectGetOwnPropertyDescriptor(from, OPTIONS[i])) out[OPTIONS[i]] = options[OPTIONS[i]];
-    }
-    return out;
   };
   const check = (filename, options) => {
     if (options.eval) refuse('a worker from a string (eval: true)', "put the worker's code in a file and pass its path or file: URL");
@@ -200,7 +205,7 @@ export function guardWorkers({ mode = 'enforce', log = null, preloaded = false }
   };
   const Worker = replaceWorker((filename, options) => {
     const what = target(filename);
-    const opts = copy(options);
+    const opts = copyOptions(options);
     check(what, opts);
     opts.env = environment(opts.env);
     // without lootless-start's preload in the worker, the egress guard comes in with its entry (src/egress.js)

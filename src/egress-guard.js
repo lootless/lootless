@@ -7,7 +7,7 @@
 import { withHint, SEE, FIX_LINE } from './hints.js';
 import { parseEgressEntry } from './egress-entry.js';
 import { ReflectApply } from './primordials-core.js';
-import { carryEgress, replaceWorker, workersGuarded } from './worker-guard.js';
+import { carryEgress, copyOptions, replaceWorker, workersGuarded } from './worker-guard.js';
 import net from 'node:net';
 import dns from 'node:dns';
 import dgram from 'node:dgram';
@@ -432,10 +432,7 @@ function carryToWorkers(carried, modeNow, log) {
   if (workersGuarded()) return;
   // not fixed: lockdown's worker guard (at listen(), right after this) wraps it and fixes it in place
   replaceWorker((filename, options) => {
-    const opts = {};
-    // a function's properties count as an object's (Node reads them), and nothing of any other value
-    if (options !== null && (typeof options === 'object' || typeof options === 'function')) for (const k of Reflect.ownKeys(options)) opts[k] = options[k];
-    return [filename, withEntry(opts)];
+    return [filename, withEntry(copyOptions(options))];
   }, { fixed: false });
   nodeModule.syncBuiltinESMExports();
 }

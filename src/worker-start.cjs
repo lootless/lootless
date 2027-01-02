@@ -1,16 +1,15 @@
 'use strict';
-// Loaded first in every worker of an app under lootless-start (--require): a worker starts from a file, or not at all.
+// Loaded first under lootless-start (--require) in an app that may start workers or processes: in its main thread, in
+// every worker, in every process it forks, and in the thread Node keeps for module.register().
 //
-// The thread that makes a worker sends it a message with what to run. src/worker-guard.js checks what new Worker() is
-// given, and that message is made after it, by Node, with objects that code in the app can reach. So the worker looks
-// for itself: Node runs a file, and only a file, by way of Module.runMain, in the same turn that loads this module.
-// A string has other ways in, and src/preload.js would not be there for all of them (--import is not run for a string).
+// What NODE_OPTIONS loads comes after this and before src/preload.js, and may look for more files itself: by the current
+// folder, NODE_PATH, or HOME, which code in the app can set for a worker or a process it forks. So nothing loads from a
+// folder the app may write, here as later. lootless-start puts the --require modules of NODE_OPTIONS after this one (on
+// the command line: Node runs those of NODE_OPTIONS before them), and src/worker-file.cjs after those.
 //
-// What NODE_OPTIONS imports comes after this and before src/preload.js, and is looked up from the current folder, which
-// the app may have changed: nothing loads from a folder it may write, here as later. The thread Node keeps for
-// module.register() has no preload of its own, and would start workers without these guards: it starts none.
+// The thread of module.register() gets no preload, and Node has no synchronous hooks there: it is kept from starting
+// threads, by node:worker_threads and by Node's own modules, which have no limits for the asking.
 const workerThreads = require('node:worker_threads');
-const { isMainThread, isInternalThread } = workerThreads;
 
 const refusal = (what, fix) => Object.assign(new Error(`[lootless] lootless-start: ${what} is refused\n  fix: ${fix}`), { code: 'ERR_LOOTLESS_LOCKDOWN' });
 /** Refuses to load files of the folders the app may write. */
@@ -45,7 +44,7 @@ function limitLoads(Module) {
 }
 
 // isInternalThread: Node's own thread for module.register(), which Node's native side knows and a message cannot claim
-if (isInternalThread) {
+if (workerThreads.isInternalThread) {
   const { Worker } = workerThreads;
   class None extends require('node:events') {
     constructor() {
@@ -54,29 +53,5 @@ if (isInternalThread) {
   }
   Object.setPrototypeOf(Worker, None);
   Object.preventExtensions(Worker);
-} else if (!isMainThread) {
-  const Module = require('node:module');
-  const { apply, defineProperty } = Reflect;
-  const refused = () => refusal('a worker that does not start from a file', "put the worker's code in a file and pass its path or file: URL");
-
-  // Node 26's web workers (--experimental-web-worker) run their source in this turn, and not by runMain
-  if ('DedicatedWorkerGlobalScope' in globalThis) throw refused();
-  // Node defines this just before it runs a string as a script, which then fails: the worker ends
-  defineProperty(process, '_eval', { __proto__: null, value: undefined, writable: false, configurable: false, enumerable: false });
-
-  // the other ways (a module from a string or a URL, the loader's thread) load modules before they run anything, in a
-  // later turn. The end of a thread does not stop what is in line there, so until a file starts nothing loads either.
-  const hooks = Module.registerHooks({ resolve() { throw refused(); }, load() { throw refused(); } });
-  const { runMain } = Module;
-  let started = false;
-  Module.runMain = function (...args) {
-    started = true;
-    hooks.deregister();
-    Module.runMain = runMain;
-    limitLoads(Module);
-    return apply(runMain, this, args);
-  };
-  queueMicrotask(() => {
-    if (!started) throw refused();
-  });
-}
+  require('./loader-thread.cjs');
+} else limitLoads(require('node:module'));
